@@ -677,6 +677,46 @@ fn test_kcli_brief_vertical_slice_idf_cochange_pmi_db_fallback_and_budget() {
     assert_eq!(zero_out.status.code(), Some(0));
     let zero_txt = String::from_utf8_lossy(&zero_out.stdout);
     assert!(zero_txt.contains("Next: `kcli find --in refs --part"));
+
+    // 5. `//` multi-query is rejected cleanly by `kcli brief` (exit 2)
+    let multi_bad = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["brief", "天井 // pity"])
+        .output()
+        .expect("brief // rejection");
+    assert_eq!(multi_bad.status.code(), Some(2));
+
+    // 6. Stale OKF anchor shows `[STALE: [^expire] modified by PROJ-700 ...]` instead of generic STALE-ANCHOR fallback
+    let pity_src = fs::read_to_string(root.join("src/service/lottery_pity.rs")).unwrap();
+    write_file(
+        root,
+        "src/service/lottery_pity.rs",
+        &pity_src.replace("pity_limit * 3", "pity_limit * 77"),
+    );
+    git(root, &["add", "src/service/lottery_pity.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-700 break pity anchor"],
+        "2026-02-10T10:00:00Z",
+    );
+    let sync3 = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync"])
+        .output()
+        .expect("sync stale");
+    assert_eq!(sync3.status.code(), Some(0));
+
+    let stale_brief = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["brief", "天井"])
+        .output()
+        .expect("brief stale okf");
+    assert_eq!(stale_brief.status.code(), Some(0));
+    let stale_txt = String::from_utf8_lossy(&stale_brief.stdout);
+    assert!(
+        stale_txt.contains("STALE: [^expire]") && stale_txt.contains("modified by PROJ-700"),
+        "expected detailed STALE-ANCHOR badge citing [^expire] and PROJ-700:\n{stale_txt}"
+    );
 }
 
 #[test]
@@ -782,7 +822,7 @@ fn test_kcli_inspect_resolver_callgraph_blame_why_uncommitted_compare_and_sugges
         why_txt.contains("blame_why_commits:") && why_txt.contains("blame_why_tickets:"),
         "expected --why commits and ticket summary:\n{why_txt}"
     );
-    fs::write(root.join("src/service/lottery_pity.rs"), orig_pity).unwrap();
+    fs::write(root.join("src/service/lottery_pity.rs"), &orig_pity).unwrap();
 
     // 4. Multi-ticket comparison mode (omits doc_only commit and strips common "[PROJ-500] " prefix!)
     let cmp_out = Command::new(kcli_bin())
@@ -889,6 +929,43 @@ fn test_kcli_inspect_resolver_callgraph_blame_why_uncommitted_compare_and_sugges
             && !ref_pre_doc_txt.contains("POST_SNAPSHOT_ONLY_DOC_TOKEN"),
         "expected pre-snapshot doc section at v1_snap:\n{ref_pre_doc_txt}"
     );
+
+    // 7. Ambiguous file basename preserves queried name in header
+    write_file(root, "src/a/dup_target.rs", "pub fn dup_a() {}\n");
+    write_file(root, "src/b/dup_target.rs", "pub fn dup_b() {}\n");
+    let ambig_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "dup_target.rs"])
+        .output()
+        .expect("inspect ambiguous file");
+    assert_eq!(ambig_out.status.code(), Some(0));
+    let ambig_txt = String::from_utf8_lossy(&ambig_out.stdout);
+    assert!(
+        ambig_txt.contains("=== AMBIGUOUS FILE: dup_target.rs (2 matches) ==="),
+        "expected queried target name in AMBIGUOUS FILE header:\n{ambig_txt}"
+    );
+
+    // 8. Per-source OKF staleness highlights stale source with (STALE-ANCHOR) while keeping fresh sources (FRESH)
+    fs::write(
+        root.join("src/service/lottery_pity.rs"),
+        orig_pity.replace("pity_limit * 3", "pity_limit * 88"),
+    )
+    .unwrap();
+    let stale_insp = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "features/gacha-pity"])
+        .output()
+        .expect("inspect stale OKF");
+    assert_eq!(stale_insp.status.code(), Some(0));
+    let stale_insp_txt = String::from_utf8_lossy(&stale_insp.stdout);
+    assert!(
+        stale_insp_txt.contains("[STALE (1 issues)|human_verified]")
+            && stale_insp_txt.contains("[expire]")
+            && stale_insp_txt.contains("(STALE-ANCHOR)")
+            && stale_insp_txt.contains("[mst]")
+            && stale_insp_txt.contains("(FRESH)"),
+        "expected per-source STALE-ANCHOR on expire and FRESH on mst:\n{stale_insp_txt}"
+    );
 }
 
 #[test]
@@ -929,6 +1006,49 @@ fn test_kcli_find_all_axes_dedup_agg_funcs_since_not_and_refs_3stages() {
     assert!(
         multi_txt.contains("Already shown:"),
         "second sub-query should deduplicate previously shown tickets:\n{multi_txt}"
+    );
+
+    // 2b. With `-n 1`, only the 1 rendered ticket (PROJ-300) is marked `Already shown`; truncated Q1 match (PROJ-200) renders details in Query 2
+    let multi_n1 = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "find",
+            "--in",
+            "tickets",
+            "-n",
+            "1",
+            "交換",
+            "//",
+            "抜本刷新|交換ポイント",
+            "--json",
+        ])
+        .output()
+        .expect("find multi // -n 1 --json");
+    assert_eq!(multi_n1.status.code(), Some(0));
+    let multi_j: JsonValue = serde_json::from_slice(&multi_n1.stdout).expect("valid json");
+    let sq = multi_j["sub_queries"].as_array().unwrap();
+    assert_eq!(sq.len(), 2);
+    let q1_shown = sq[0]["result"]["shown"].as_array().unwrap();
+    let q2_shown = sq[1]["result"]["shown"].as_array().unwrap();
+    let q2_already = sq[1]["already_shown_ids"].as_array().unwrap();
+    assert_eq!(q1_shown.len(), 1);
+    assert_eq!(q1_shown[0]["ticket_id"], "PROJ-300");
+    assert_eq!(q2_already.len(), 1);
+    assert_eq!(q2_already[0], "PROJ-300");
+    assert_eq!(q2_shown.len(), 1);
+    assert_eq!(q2_shown[0]["ticket_id"], "PROJ-200");
+
+    // 2c. Cross-axis `//` preserves `already_shown_ids` instead of discarding them
+    let cross_multi = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "pity", "//", "gacha"])
+        .output()
+        .expect("find cross //");
+    assert_eq!(cross_multi.status.code(), Some(0));
+    let cross_m_txt = String::from_utf8_lossy(&cross_multi.stdout);
+    assert!(
+        cross_m_txt.contains("Already shown:"),
+        "cross-axis // must surface already_shown_ids:\n{cross_m_txt}"
     );
 
     // 3. `--in tickets` dense format, `--funcs` notification, `--since`, `--not`, `--no-files`, `Remaining (K):`
@@ -1164,6 +1284,101 @@ fn test_kcli_find_all_axes_dedup_agg_funcs_since_not_and_refs_3stages() {
         String::from_utf8_lossy(&docs_ref_pre.stdout).contains("Pity Conversion"),
         "expected Pity Conversion section in v1_snap docs search"
     );
+
+    // 6c. OKF alias expansion (`PityConfig` -> `設定構造体`) works case-sensitively by default in symbols & refs without `-i`
+    let kb_alias = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "kb",
+            "write",
+            "glossary/pity-cfg",
+            "--type",
+            "Domain Term",
+            "--title",
+            "Pity Config Type",
+            "--aliases",
+            "PityConfig,設定構造体",
+            "--body",
+            "Maps domain config term.",
+        ])
+        .output()
+        .expect("kb write alias glossary");
+    assert_eq!(kb_alias.status.code(), Some(0));
+    let sync_alias = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync"])
+        .output()
+        .expect("sync alias");
+    assert_eq!(sync_alias.status.code(), Some(0));
+
+    let sym_alias = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "symbols", "設定構造体"])
+        .output()
+        .expect("find symbols via alias without -i");
+    assert_eq!(sym_alias.status.code(), Some(0));
+    let sym_alias_txt = String::from_utf8_lossy(&sym_alias.stdout);
+    assert!(
+        sym_alias_txt.contains("PityConfig"),
+        "OKF alias must match CamelCase symbol in --in symbols without -i:\n{sym_alias_txt}"
+    );
+
+    let refs_alias = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "設定構造体"])
+        .output()
+        .expect("find refs via alias without -i");
+    assert_eq!(refs_alias.status.code(), Some(0));
+    let refs_alias_txt = String::from_utf8_lossy(&refs_alias.stdout);
+    assert!(
+        refs_alias_txt.contains("PityConfig"),
+        "OKF alias must match CamelCase identifier in --in refs without -i:\n{refs_alias_txt}"
+    );
+
+    // 6d. `--in tickets --funcs` enforces all AND clauses alongside commit SHA prefix + `--sort relevance`
+    let head_sha7 = git(root, &["rev-parse", "--short=7", "HEAD"]);
+    let sha_and_miss = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "find",
+            "--in",
+            "tickets",
+            "--funcs",
+            &format!("{head_sha7} nonexistent_and_clause_xyz"),
+        ])
+        .output()
+        .expect("find tickets sha and miss");
+    assert_eq!(sha_and_miss.status.code(), Some(0));
+    let sha_and_miss_txt = String::from_utf8_lossy(&sha_and_miss.stdout);
+    assert!(
+        sha_and_miss_txt.contains("(0 hits)"),
+        "commit SHA + nonexistent AND clause must return 0 hits:\n{sha_and_miss_txt}"
+    );
+
+    let sha_and_hit = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "find",
+            "--in",
+            "tickets",
+            "--funcs",
+            &format!("{head_sha7} stage2_caller"),
+        ])
+        .output()
+        .expect("find tickets sha and symbol hit");
+    assert_eq!(sha_and_hit.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&sha_and_hit.stdout).contains("PROJ-600"),
+        "expected PROJ-600 when SHA and changed symbol both match"
+    );
+
+    let rel_sort = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "tickets", "--sort", "relevance", "天井"])
+        .output()
+        .expect("find tickets --sort relevance");
+    assert_eq!(rel_sort.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&rel_sort.stdout).contains("PROJ-"));
 
     let bad_since = Command::new(kcli_bin())
         .current_dir(root)

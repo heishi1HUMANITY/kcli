@@ -383,15 +383,16 @@ pub fn alt_matches_text(
     case_sensitive: bool,
     force_word_boundary_ascii: bool,
 ) -> bool {
+    let eff_case_sensitive = case_sensitive && !alt.is_alias;
     let is_ascii_ident_pat = !alt.term.is_empty()
         && alt
             .term
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_');
     if (alt.word_boundary || force_word_boundary_ascii) && is_ascii_ident_pat {
-        return contains_word_boundary(raw_text, &alt.term, case_sensitive);
+        return contains_word_boundary(raw_text, &alt.term, eff_case_sensitive);
     }
-    if case_sensitive {
+    if eff_case_sensitive {
         raw_text.contains(&alt.term)
     } else {
         raw_text

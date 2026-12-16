@@ -103,7 +103,7 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
         req.axis
     };
 
-    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_by_axis: HashMap<&'static str, HashSet<String>> = HashMap::new();
     let mut sub_queries = Vec::with_capacity(queries.len());
 
     for pq in &queries {
@@ -119,7 +119,8 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
                     &expanded_nots,
                     &req,
                     since_ymd.as_deref(),
-                    &mut seen_ids,
+                    &mut seen_by_axis,
+                    &mut already_shown,
                 )?,
             ),
             Some(FindAxisKind::Tickets) if req.agg => (
@@ -142,7 +143,7 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
                     &expanded_nots,
                     &req,
                     since_ymd.as_deref(),
-                    &mut seen_ids,
+                    seen_by_axis.entry("tickets").or_default(),
                     &mut already_shown,
                 )?),
             ),
@@ -154,7 +155,7 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
                     &exp,
                     &expanded_nots,
                     &req,
-                    &mut seen_ids,
+                    seen_by_axis.entry("refs").or_default(),
                     &mut already_shown,
                 )?),
             ),
@@ -166,7 +167,7 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
                     &exp,
                     &expanded_nots,
                     &req,
-                    &mut seen_ids,
+                    seen_by_axis.entry("symbols").or_default(),
                     &mut already_shown,
                 )?),
             ),
@@ -178,7 +179,7 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
                     &exp,
                     &expanded_nots,
                     &req,
-                    &mut seen_ids,
+                    seen_by_axis.entry("db").or_default(),
                     &mut already_shown,
                 )?),
             ),
@@ -190,7 +191,7 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
                     &exp,
                     &expanded_nots,
                     &req,
-                    &mut seen_ids,
+                    seen_by_axis.entry("docs").or_default(),
                     &mut already_shown,
                 )?),
             ),
@@ -202,7 +203,7 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
                     &exp,
                     &expanded_nots,
                     &req,
-                    &mut seen_ids,
+                    seen_by_axis.entry("okf").or_default(),
                     &mut already_shown,
                 )?),
             ),
@@ -222,6 +223,7 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_cross_axis(
     cfg: &CompiledConfig,
     store: &Store,
@@ -229,7 +231,8 @@ fn run_cross_axis(
     nots: &[ExpandedQuery],
     req: &FindRequest,
     since_ymd: Option<&str>,
-    seen_ids: &mut HashSet<String>,
+    seen_by_axis: &mut HashMap<&'static str, HashSet<String>>,
+    already_shown: &mut Vec<String>,
 ) -> Result<FindAxisResultDto, EngineError> {
     let mut preview_req = req.clone();
     preview_req.limit = Some(3);
@@ -237,7 +240,6 @@ fn run_cross_axis(
     preview_req.agg = false;
 
     let mut sections = Vec::new();
-    let mut dummy_already = Vec::new();
 
     let t = run_tickets_axis(
         cfg,
@@ -246,8 +248,8 @@ fn run_cross_axis(
         nots,
         &preview_req,
         since_ymd,
-        seen_ids,
-        &mut dummy_already,
+        seen_by_axis.entry("tickets").or_default(),
+        already_shown,
     )?;
     sections.push(FindCrossSectionDto {
         axis: "tickets".to_string(),
@@ -265,8 +267,8 @@ fn run_cross_axis(
         exp,
         nots,
         &preview_req,
-        seen_ids,
-        &mut dummy_already,
+        seen_by_axis.entry("refs").or_default(),
+        already_shown,
     )?;
     let ref_items: Vec<String> = if r.stage == "lines" {
         r.line_hits
@@ -301,8 +303,8 @@ fn run_cross_axis(
         exp,
         nots,
         &preview_req,
-        seen_ids,
-        &mut dummy_already,
+        seen_by_axis.entry("symbols").or_default(),
+        already_shown,
     )?;
     sections.push(FindCrossSectionDto {
         axis: "symbols".to_string(),
@@ -325,8 +327,8 @@ fn run_cross_axis(
         exp,
         nots,
         &preview_req,
-        seen_ids,
-        &mut dummy_already,
+        seen_by_axis.entry("db").or_default(),
+        already_shown,
     )?;
     sections.push(FindCrossSectionDto {
         axis: "db".to_string(),
@@ -335,10 +337,12 @@ fn run_cross_axis(
             .shown
             .into_iter()
             .map(|row| {
-                format!(
-                    "[{}] {} (refs: {})",
-                    row.role_label, row.table_name, row.ref_file_count
-                )
+                let role = if row.role_label.is_empty() {
+                    "table"
+                } else {
+                    row.role_label.as_str()
+                };
+                format!("[{role}] {} (refs: {})", row.table_name, row.ref_file_count)
             })
             .collect(),
     });
@@ -349,8 +353,8 @@ fn run_cross_axis(
         exp,
         nots,
         &preview_req,
-        seen_ids,
-        &mut dummy_already,
+        seen_by_axis.entry("docs").or_default(),
+        already_shown,
     )?;
     sections.push(FindCrossSectionDto {
         axis: "docs".to_string(),
@@ -368,8 +372,8 @@ fn run_cross_axis(
         exp,
         nots,
         &preview_req,
-        seen_ids,
-        &mut dummy_already,
+        seen_by_axis.entry("okf").or_default(),
+        already_shown,
     )?;
     sections.push(FindCrossSectionDto {
         axis: "okf".to_string(),
@@ -412,6 +416,7 @@ fn query_matching_tickets(
     };
     let mut fts_scores =
         fts_query_entity_scores(store, "entity_kind = 'ticket'", exp, cols_opt, 1000)?;
+    let mut sha_injected: HashSet<String> = HashSet::new();
 
     // With --funcs, also match commit SHA prefix in commits table
     if with_funcs {
@@ -424,9 +429,15 @@ fn query_matching_tickets(
                     "SELECT DISTINCT ticket_id FROM commits WHERE is_reachable = 1 AND LOWER(commit_sha) LIKE ?1",
                 )?;
                 for tid in stmt.query_map([&pat], |r| r.get::<_, String>(0))?.flatten() {
-                    let e = fts_scores.entry(tid).or_insert(0.0);
-                    if *e < 5.0 {
-                        *e = 5.0;
+                    if let std::collections::hash_map::Entry::Vacant(v) =
+                        fts_scores.entry(tid.clone())
+                    {
+                        v.insert(5.0);
+                        sha_injected.insert(tid);
+                    } else if let Some(s) = fts_scores.get_mut(&tid) {
+                        if *s < 5.0 {
+                            *s = 5.0;
+                        }
                     }
                 }
             }
@@ -436,7 +447,8 @@ fn query_matching_tickets(
     let mut out = Vec::new();
     for (tid, score) in fts_scores {
         let row = store.conn().query_row(
-            "SELECT title, summary, search_body, last_date FROM tickets WHERE ticket_id = ?1",
+            "SELECT title, summary, search_body, last_date, COALESCE(parent_ticket_id, ''), release_targets, pr_numbers
+             FROM tickets WHERE ticket_id = ?1",
             [&tid],
             |r| {
                 Ok((
@@ -444,10 +456,15 @@ fn query_matching_tickets(
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             },
         );
-        let Ok((title, summary, search_body, last_date)) = row else {
+        let Ok((title, summary, search_body, last_date, parent_tid, release_targets, pr_numbers)) =
+            row
+        else {
             continue;
         };
         if let Some(s_date) = since_ymd {
@@ -458,8 +475,9 @@ fn query_matching_tickets(
         }
 
         let mut raw_text = if no_files {
-            // Build text from ticket metadata + commit subjects/bodies WITHOUT file paths.
-            let mut buf = format!("{tid}\n{title}\n{summary}");
+            // Build text from ticket metadata + commit subjects/bodies + release notes WITHOUT file paths.
+            let mut buf =
+                format!("{tid}\n{title}\n{summary}\n{parent_tid}\n{release_targets}\n{pr_numbers}");
             let mut c_stmt = store.conn().prepare(
                 "SELECT commit_sha, subject, body FROM commits WHERE ticket_id = ?1 AND is_reachable = 1",
             )?;
@@ -481,13 +499,34 @@ fn query_matching_tickets(
                     buf.push('\n');
                     buf.push_str(&sha);
                 }
+                if let Some(ref rel_set) = cfg.release_notes_set {
+                    let mut rf_stmt = store.conn().prepare(
+                        "SELECT file_path FROM commit_files
+                         WHERE commit_sha = ?1 AND change_type != 'D'",
+                    )?;
+                    for fpath in rf_stmt
+                        .query_map([&sha], |r| r.get::<_, String>(0))?
+                        .flatten()
+                    {
+                        if !cfg.is_excluded(&fpath) && rel_set.is_match(&fpath) {
+                            if let Ok(Some((_, rel_text))) =
+                                resolve_file_at_ref_ro(cfg, store, &fpath, Some(&sha))
+                            {
+                                buf.push('\n');
+                                for ch in rel_text.chars().take(2000) {
+                                    buf.push(ch);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             buf
         } else {
-            let mut buf = format!("{tid}\n{title}\n{summary}\n{search_body}");
-            if !with_funcs {
-                // Keep search_body without functions, wait -- file paths are included in search_body.
-            } else {
+            let mut buf = format!(
+                "{tid}\n{title}\n{summary}\n{parent_tid}\n{release_targets}\n{pr_numbers}\n{search_body}"
+            );
+            if with_funcs {
                 let mut c_stmt = store.conn().prepare(
                     "SELECT commit_sha FROM commits WHERE ticket_id = ?1 AND is_reachable = 1",
                 )?;
@@ -527,8 +566,8 @@ fn query_matching_tickets(
             }
         }
 
-        if no_files {
-            // Re-verify all clauses match the no-files text (since FTS body_tok includes file_paths).
+        if no_files || sha_injected.contains(&tid) {
+            // Re-verify all clauses match (strips file paths for --no-files, and verifies remaining AND clauses for SHA hits).
             if !matches_all_clauses(&raw_text, &exp.clauses, false, false) {
                 continue;
             }
@@ -619,11 +658,12 @@ fn run_tickets_axis(
     let mut rem_all = Vec::new();
 
     for cand in matched {
-        if !seen_ids.insert(cand.ticket_id.clone()) {
+        if seen_ids.contains(&cand.ticket_id) {
             already_shown.push(cand.ticket_id);
             continue;
         }
         if shown.len() < list_limit {
+            seen_ids.insert(cand.ticket_id.clone());
             let title_trim = cand.title.trim();
             let sum_trim = cand.summary.trim();
             let summary_opt = if sum_trim.is_empty()
@@ -972,11 +1012,6 @@ fn run_refs_axis(
             if matches_all_clauses(line, &exp.clauses, case_sensitive, force_wb)
                 && !matches_any_not(line, nots, case_sensitive)
             {
-                let id_key = format!("{disp}:{line_no}");
-                if !seen_ids.insert(id_key.clone()) {
-                    already_shown.push(id_key);
-                    continue;
-                }
                 let enc = enclosing_symbol_for_line(&parsed.symbols, line_no);
                 raw_hits.push(RawRefHit {
                     display_path: disp.clone(),
@@ -1003,16 +1038,23 @@ fn run_refs_axis(
         } else {
             req.limit.unwrap_or(cfg.raw.limits.default_list_limit)
         };
-        let line_hits = raw_hits
-            .into_iter()
-            .take(cap)
-            .map(|h| FindRefLineDto {
-                display_path: h.display_path,
-                line_no: h.line_no,
-                enclosing_symbol: h.enclosing,
-                line_text: h.line_text,
-            })
-            .collect();
+        let mut line_hits = Vec::new();
+        for h in raw_hits {
+            let id_key = format!("{}:{}", h.display_path, h.line_no);
+            if seen_ids.contains(&id_key) {
+                already_shown.push(id_key);
+                continue;
+            }
+            if line_hits.len() < cap {
+                seen_ids.insert(id_key);
+                line_hits.push(FindRefLineDto {
+                    display_path: h.display_path,
+                    line_no: h.line_no,
+                    enclosing_symbol: h.enclosing,
+                    line_text: h.line_text,
+                });
+            }
+        }
         return Ok(FindRefsDto {
             total_hits,
             stage: stage.to_string(),
@@ -1132,11 +1174,6 @@ fn run_symbols_axis(
             && !matches_any_not(&hay, nots, case_sensitive)
         {
             let disp = cfg.strip_display_prefix(&fp);
-            let id_key = format!("{disp}::{}", s.symbol_qname);
-            if !seen_ids.insert(id_key) {
-                already_shown.push(format!("{disp}::{}", s.symbol_qname));
-                continue;
-            }
             let role_badge = super::classify_role(cfg, &fp).unwrap_or_else(|| "core".to_string());
             matched.push(FindSymbolRowDto {
                 role_badge,
@@ -1156,8 +1193,22 @@ fn run_symbols_axis(
     } else {
         req.limit.unwrap_or(cfg.raw.limits.default_list_limit)
     };
-    let remaining_count = total_hits.saturating_sub(cap);
-    let shown = matched.into_iter().take(cap).collect();
+    let mut eligible = Vec::new();
+    for row in matched {
+        let id_key = format!("{}::{}", row.display_path, row.symbol_qname);
+        if seen_ids.contains(&id_key) {
+            already_shown.push(id_key);
+        } else {
+            eligible.push((id_key, row));
+        }
+    }
+    let eligible_len = eligible.len();
+    let mut shown = Vec::new();
+    for (id_key, row) in eligible.into_iter().take(cap) {
+        seen_ids.insert(id_key);
+        shown.push(row);
+    }
+    let remaining_count = eligible_len.saturating_sub(shown.len());
 
     Ok(FindSymbolsDto {
         total_hits,
@@ -1267,10 +1318,6 @@ fn run_db_axis(
         if !passes_word_and_not_filters(&raw, exp, nots) {
             continue;
         }
-        if !seen_ids.insert(tname.clone()) {
-            already_shown.push(tname);
-            continue;
-        }
         let matched_cols = matched_cols_by_tbl
             .remove(&tname)
             .map(|s| s.into_iter().collect())
@@ -1290,10 +1337,23 @@ fn run_db_axis(
     } else {
         req.limit.unwrap_or(cfg.raw.limits.default_list_limit)
     };
+    let mut eligible = Vec::new();
+    for row in rows {
+        if seen_ids.contains(&row.table_name) {
+            already_shown.push(row.table_name);
+        } else {
+            eligible.push(row);
+        }
+    }
+    let mut shown = Vec::new();
+    for row in eligible.into_iter().take(cap) {
+        seen_ids.insert(row.table_name.clone());
+        shown.push(row);
+    }
     Ok(FindDbDto {
         total_hits,
         db_offline_warning,
-        shown: rows.into_iter().take(cap).collect(),
+        shown,
     })
 }
 
@@ -1381,10 +1441,6 @@ fn run_docs_axis(
         if !passes_word_and_not_filters(&raw, exp, nots) {
             continue;
         }
-        if !seen_ids.insert(sid.clone()) {
-            already_shown.push(sid);
-            continue;
-        }
         let single = body_text.split_whitespace().collect::<Vec<_>>().join(" ");
         let snippet = if req.full {
             single
@@ -1408,10 +1464,20 @@ fn run_docs_axis(
     } else {
         req.limit.unwrap_or(cfg.raw.limits.default_list_limit)
     };
-    Ok(FindDocsDto {
-        total_hits,
-        shown: rows.into_iter().take(cap).collect(),
-    })
+    let mut eligible = Vec::new();
+    for row in rows {
+        if seen_ids.contains(&row.section_id) {
+            already_shown.push(row.section_id);
+        } else {
+            eligible.push(row);
+        }
+    }
+    let mut shown = Vec::new();
+    for row in eligible.into_iter().take(cap) {
+        seen_ids.insert(row.section_id.clone());
+        shown.push(row);
+    }
+    Ok(FindDocsDto { total_hits, shown })
 }
 
 fn run_okf_axis(
@@ -1463,10 +1529,6 @@ fn run_okf_axis(
         if !passes_word_and_not_filters(&raw, exp, nots) {
             continue;
         }
-        if !seen_ids.insert(cid.clone()) {
-            already_shown.push(cid);
-            continue;
-        }
         rows.push(FindOkfRowDto {
             concept_id: cid,
             concept_type: ctype,
@@ -1483,8 +1545,18 @@ fn run_okf_axis(
     } else {
         req.limit.unwrap_or(cfg.raw.limits.default_list_limit)
     };
-    Ok(FindOkfDto {
-        total_hits,
-        shown: rows.into_iter().take(cap).collect(),
-    })
+    let mut eligible = Vec::new();
+    for row in rows {
+        if seen_ids.contains(&row.concept_id) {
+            already_shown.push(row.concept_id);
+        } else {
+            eligible.push(row);
+        }
+    }
+    let mut shown = Vec::new();
+    for row in eligible.into_iter().take(cap) {
+        seen_ids.insert(row.concept_id.clone());
+        shown.push(row);
+    }
+    Ok(FindOkfDto { total_hits, shown })
 }

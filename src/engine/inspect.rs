@@ -705,7 +705,7 @@ fn resolve_file_path(
             matches.into_iter().next().unwrap_or_default(),
             Vec::new(),
         ))),
-        _ => Ok(Some((String::new(), matches))),
+        _ => Ok(Some((spec.trim().to_string(), matches))),
     }
 }
 
@@ -930,6 +930,7 @@ fn resolve_doc(
         }
         if sid.eq_ignore_ascii_case(&spec_l)
             || fp.eq_ignore_ascii_case(&spec_l)
+            || cfg.strip_display_prefix(&fp).eq_ignore_ascii_case(&spec_l)
             || dname.eq_ignore_ascii_case(&spec_l)
             || hpath.to_ascii_lowercase().contains(&spec_l)
         {
@@ -937,6 +938,26 @@ fn resolve_doc(
         }
     }
     Ok(None)
+}
+
+fn extract_issue_source_id(msg: &str) -> Option<&str> {
+    if let Some(pos) = msg.find("[^") {
+        let rest = &msg[pos + 2..];
+        if let Some((sid, _)) = rest.split_once(']') {
+            if !sid.is_empty() {
+                return Some(sid);
+            }
+        }
+    }
+    if let Some(pos) = msg.find("source `[") {
+        let rest = &msg[pos + "source `[".len()..];
+        if let Some((sid, _)) = rest.split_once(']') {
+            if !sid.is_empty() {
+                return Some(sid);
+            }
+        }
+    }
+    None
 }
 
 fn build_okf_item(
@@ -980,12 +1001,10 @@ fn build_okf_item(
     let check_rep = okf::check_bundle(cfg, store, &[cid.to_string()], req.git_ref.as_deref())?;
     let mut source_issues: HashMap<String, String> = HashMap::new();
     for iss in &check_rep.issues {
-        if let Some(rest) = iss.message.strip_prefix("[^") {
-            if let Some((sid, _)) = rest.split_once(']') {
-                source_issues
-                    .entry(sid.to_string())
-                    .or_insert_with(|| iss.code.clone());
-            }
+        if let Some(sid) = extract_issue_source_id(&iss.message) {
+            source_issues
+                .entry(sid.to_string())
+                .or_insert_with(|| iss.code.clone());
         }
     }
     let freshness = if check_rep.issues.is_empty() {
@@ -1118,14 +1137,19 @@ fn build_ticket_item(
             |r| r.get(0),
         )?;
         let mut sym_stmt = store.conn().prepare(
-            "SELECT symbol_qname FROM commit_symbols
-             WHERE commit_sha = ?1
-             ORDER BY (added_lines + deleted_lines) DESC, symbol_qname ASC
-             LIMIT 4",
+            "SELECT cs.file_path, cs.symbol_qname FROM commit_symbols cs
+             WHERE cs.commit_sha = ?1
+             ORDER BY (cs.added_lines + cs.deleted_lines) DESC, cs.symbol_qname ASC",
         )?;
         let top_symbols: Vec<String> = sym_stmt
-            .query_map([&sha], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
+            .query_map([&sha], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .flatten()
+            .filter(|(fp, _)| !cfg.is_excluded(fp))
+            .map(|(_, q)| q)
+            .take(4)
+            .collect();
 
         selected_commits.push(InspectTicketCommitDto {
             sha7,
@@ -1462,6 +1486,7 @@ fn build_db_item(
             ))
         })?
         .flatten()
+        .filter(|(_, sp, _, _, _)| !cfg.is_excluded(sp))
         .map(|(op, sp, tid, sha7, dt)| {
             let who = if !tid.is_empty() {
                 format!("{tid} ({sha7})")
@@ -1475,20 +1500,27 @@ fn build_db_item(
         .collect();
 
     let mut o_stmt = store.conn().prepare(
-        "SELECT DISTINCT s.concept_id, s.resource_uri
+        "SELECT DISTINCT s.concept_id, s.resource_uri, c.file_path
          FROM okf_sources s
          JOIN okf_concepts c ON c.concept_id = s.concept_id
          WHERE LOWER(s.resource_uri) LIKE 'db://%'",
     )?;
     let okf_concepts: Vec<String> = o_stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
         .flatten()
-        .filter(|(_, uri)| {
+        .filter(|(_, _, fp)| !cfg.is_excluded(fp))
+        .filter(|(_, uri, _)| {
             let rest = uri.trim().split_once("://").map(|x| x.1).unwrap_or("");
             let tbl = rest.split('#').next().unwrap_or("").trim();
             tbl.eq_ignore_ascii_case(table_name)
         })
-        .map(|(cid, _)| cid)
+        .map(|(cid, _, _)| cid)
         .collect::<BTreeSet<String>>()
         .into_iter()
         .collect();

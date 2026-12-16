@@ -43,6 +43,11 @@ pub fn run_brief(start_dir: &Path, req: BriefRequest) -> Result<BriefReportDto, 
     }
 
     let queries = parse_multi_query(&req.terms);
+    if queries.len() > 1 {
+        return Err(EngineError::Runtime(
+            "`//` multi-query is only supported by `kcli find`, not `kcli brief`".to_string(),
+        ));
+    }
     let Some(primary) = queries.first() else {
         return Err(EngineError::Runtime(
             "search query cannot be empty".to_string(),
@@ -74,6 +79,7 @@ pub fn run_brief(start_dir: &Path, req: BriefRequest) -> Result<BriefReportDto, 
         remaining_ids,
         remaining_truncated,
     ) = select_history_slots(
+        &cfg,
         &store,
         &matched_tickets,
         core_hist_cap,
@@ -274,12 +280,19 @@ fn collect_okf_hits(
         let badge = match okf::check_bundle(cfg, store, std::slice::from_ref(&cid), git_ref) {
             Ok(rep) if rep.issues.is_empty() => format!("FRESH|{tier}"),
             Ok(rep) => {
-                let first = &rep.issues[0];
-                if first.code == "STALE" {
-                    format!("STALE: {}", summarize_okf_stale(&first.message))
-                } else {
-                    format!("STALE: {} ({})", first.code, tier)
-                }
+                let first = rep
+                    .issues
+                    .iter()
+                    .min_by_key(|iss| match iss.code.as_str() {
+                        "STALE-ANCHOR" | "STALE" => 0,
+                        "UPSTREAM-CHANGED" => 1,
+                        c if c.starts_with("MISSING-") => 2,
+                        "STALE-AFTER" => 3,
+                        "INVALID-OKF" | "INVALID-URI" | "STRUCTURE" => 4,
+                        _ => 5,
+                    })
+                    .unwrap_or(&rep.issues[0]);
+                summarize_okf_issue(&first.code, &first.message, &tier)
             }
             Err(_) => format!("UNKNOWN|{tier}"),
         };
@@ -294,13 +307,53 @@ fn collect_okf_hits(
     Ok((total, hits))
 }
 
-fn summarize_okf_stale(msg: &str) -> String {
-    if let Some(idx) = msg.find("changed in ") {
-        let tail = &msg[idx..];
-        let end = tail.find(" — ").unwrap_or(tail.len());
-        return tail[..end].to_string();
+fn extract_source_tag(msg: &str) -> Option<&str> {
+    if let Some(pos) = msg.find("[^") {
+        let rest = &msg[pos + 2..];
+        if let Some((sid, _)) = rest.split_once(']') {
+            if !sid.is_empty() {
+                return Some(sid);
+            }
+        }
     }
-    msg.chars().take(60).collect()
+    if let Some(pos) = msg.find("source `[") {
+        let rest = &msg[pos + "source `[".len()..];
+        if let Some((sid, _)) = rest.split_once(']') {
+            if !sid.is_empty() {
+                return Some(sid);
+            }
+        }
+    }
+    None
+}
+
+fn summarize_okf_issue(code: &str, msg: &str, tier: &str) -> String {
+    let src_tag = extract_source_tag(msg)
+        .map(|s| format!("[^{s}] "))
+        .unwrap_or_default();
+    let before_cite = msg.split(" — ").next().unwrap_or(msg);
+    match code {
+        "STALE-ANCHOR" | "STALE" => {
+            let detail = if let Some(idx) = before_cite.find("modified by ") {
+                before_cite[idx..].trim_end_matches(')').trim()
+            } else if before_cite.contains("UNCOMMITTED") {
+                "UNCOMMITTED worktree changes"
+            } else {
+                "hash changed"
+            };
+            format!("STALE: {src_tag}{detail} ({tier})")
+        }
+        "UPSTREAM-CHANGED" => {
+            if let Some(pos) = before_cite.find("[UPSTREAM-CHANGED in ") {
+                let rest = &before_cite[pos + "[UPSTREAM-CHANGED in ".len()..];
+                if let Some((branch, _)) = rest.split_once(']') {
+                    return format!("UPSTREAM-CHANGED({branch}): {src_tag}({tier})");
+                }
+            }
+            format!("STALE: UPSTREAM-CHANGED {src_tag}({tier})")
+        }
+        _ => format!("STALE: {code} {src_tag}({tier})"),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -390,6 +443,7 @@ type HistorySlotsResult = (
 );
 
 fn select_history_slots(
+    cfg: &CompiledConfig,
     store: &Store,
     matched: &[MatchedTicket],
     core_cap: usize,
@@ -415,7 +469,7 @@ fn select_history_slots(
 
     for t in by_core.into_iter().take(core_cap) {
         chosen_ids.insert(t.ticket_id.clone());
-        let highlights = fetch_ticket_highlights(store, &t.ticket_id)?;
+        let highlights = fetch_ticket_highlights(cfg, store, &t.ticket_id)?;
         hits.push(BriefHistoryHitDto {
             slot: "core".to_string(),
             ticket_id: t.ticket_id.clone(),
@@ -446,7 +500,7 @@ fn select_history_slots(
     let mut recent_count = 0usize;
     for t in remaining.iter().take(recent_cap) {
         chosen_ids.insert(t.ticket_id.clone());
-        let highlights = fetch_ticket_highlights(store, &t.ticket_id)?;
+        let highlights = fetch_ticket_highlights(cfg, store, &t.ticket_id)?;
         hits.push(BriefHistoryHitDto {
             slot: "recent".to_string(),
             ticket_id: t.ticket_id.clone(),
@@ -478,31 +532,49 @@ fn select_history_slots(
     ))
 }
 
-fn fetch_ticket_highlights(store: &Store, ticket_id: &str) -> Result<Vec<String>, EngineError> {
+fn fetch_ticket_highlights(
+    cfg: &CompiledConfig,
+    store: &Store,
+    ticket_id: &str,
+) -> Result<Vec<String>, EngineError> {
     let mut out = Vec::new();
     let mut stmt = store.conn().prepare(
-        "SELECT cs.symbol_qname
+        "SELECT cs.file_path, cs.symbol_qname
          FROM commit_symbols cs
          JOIN commits c ON c.commit_sha = cs.commit_sha
          WHERE c.ticket_id = ?1 AND c.is_reachable = 1
-         GROUP BY cs.symbol_qname
-         ORDER BY SUM(cs.added_lines + cs.deleted_lines) DESC, cs.symbol_qname ASC
-         LIMIT 2",
+         GROUP BY cs.file_path, cs.symbol_qname
+         ORDER BY SUM(cs.added_lines + cs.deleted_lines) DESC, cs.symbol_qname ASC",
     )?;
-    for sym in stmt
-        .query_map([ticket_id], |r| r.get::<_, String>(0))?
+    for (fp, sym) in stmt
+        .query_map([ticket_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
         .flatten()
     {
-        out.push(sym);
+        if cfg.is_excluded(&fp) {
+            continue;
+        }
+        if !out.contains(&sym) {
+            out.push(sym);
+            if out.len() >= 2 {
+                break;
+            }
+        }
     }
     if out.len() < 2 {
-        let mut d_stmt = store
-            .conn()
-            .prepare("SELECT DISTINCT table_name FROM ddl_events WHERE ticket_id = ?1 LIMIT 2")?;
-        for tbl in d_stmt
-            .query_map([ticket_id], |r| r.get::<_, String>(0))?
+        let mut d_stmt = store.conn().prepare(
+            "SELECT DISTINCT table_name, source_path FROM ddl_events WHERE ticket_id = ?1",
+        )?;
+        for (tbl, sp) in d_stmt
+            .query_map([ticket_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
             .flatten()
         {
+            if cfg.is_excluded(&sp) {
+                continue;
+            }
             if out.len() >= 2 {
                 break;
             }
@@ -661,7 +733,7 @@ fn collect_code_hits(
         .collect();
 
     let mut scored: Vec<CandidateSym> = Vec::new();
-    for (fp, sym) in all_syms {
+    for (fp, sym) in &all_syms {
         let name_hay = format!("{fp} {} {}", sym.symbol_qname, sym.symbol_name);
         let name_hay_low = name_hay.to_ascii_lowercase();
         let full_all_match = passes_word_and_not_filters(&name_hay, expanded, &[])
@@ -719,17 +791,17 @@ fn collect_code_hits(
         let sym_lower = sym.symbol_name.to_ascii_lowercase();
         let caller_files = callers_by_name_lower
             .get(&sym_lower)
-            .map(|files| files.iter().filter(|f| *f != &fp).count())
+            .map(|files| files.iter().filter(|f| *f != fp).count())
             .unwrap_or(0);
         let idf_caller = ((n_files as f64) / (1.0 + caller_files as f64))
             .ln()
             .max(0.01);
         let score = name_match + 2.0 * ((1 + t_cnt) as f64).ln() * idf_caller;
 
-        let role = super::classify_role(cfg, &fp);
+        let role = super::classify_role(cfg, fp);
         scored.push(CandidateSym {
-            file_path: fp,
-            sym,
+            file_path: fp.clone(),
+            sym: sym.clone(),
             role,
             score,
             matched_tickets: t_cnt,
@@ -816,7 +888,22 @@ fn collect_code_hits(
                         && c.role.as_deref() != Some("test")
                 })
                 .cloned()
-                .or_else(|| lookup_worktree_symbol_fallback(cfg, store, &co_fp, &co_qname))
+                .or_else(|| {
+                    if git_ref.is_some() {
+                        all_syms
+                            .iter()
+                            .find(|(fp, sym)| fp == &co_fp && sym.symbol_qname == co_qname)
+                            .map(|(fp, sym)| CandidateSym {
+                                file_path: fp.clone(),
+                                sym: sym.clone(),
+                                role: super::classify_role(cfg, fp),
+                                score: 0.0,
+                                matched_tickets: 0,
+                            })
+                    } else {
+                        lookup_worktree_symbol_fallback(cfg, store, &co_fp, &co_qname)
+                    }
+                })
             {
                 if cand.role.as_deref() != Some("test") {
                     co_note_target = Some((cand, co_label));
