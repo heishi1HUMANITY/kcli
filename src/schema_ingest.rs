@@ -917,7 +917,7 @@ fn unquote_ident(raw: &str) -> String {
         .trim_end_matches('(')
         .trim_end_matches(',')
         .trim();
-    // Strip optional schema prefix like `public."users"` or `` `mydb`.`pity_points` ``
+    // Strip optional schema prefix like `public."users"` or `` `mydb`.`reward_points` ``
     let last_part = split_outside_quotes(trimmed, '.').pop().unwrap_or(trimmed);
     let t = last_part.trim();
     if t.len() >= 2

@@ -1855,7 +1855,7 @@ fn extract_ts_symbols(
         }
     }
 
-    // Handle Go method_declaration with explicit receiver type (e.g. `func (s *PityService) Expire(...)`)
+    // Handle Go method_declaration with explicit receiver type (e.g. `func (s *PointExpiryService) Expire(...)`)
     if lang == "go" && kind == "method_declaration" {
         if let Some(name) = node
             .child_by_field_name("name")
