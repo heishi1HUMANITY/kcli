@@ -16,8 +16,8 @@ use thiserror::Error;
 use walkdir::WalkDir;
 
 use crate::code_intel::{
-    self, git_rev_exists, list_files_at_ref, resolve_parsed_at_ref_ro, sha256_16hex,
-    symbols_by_qname,
+    self, git_rev_exists, hash_symbol_group, list_files_at_ref, resolve_parsed_at_ref_ro,
+    sha256_16hex, symbols_grouped_by_qname,
 };
 use crate::config::{normalize_rel_path, sanitize_repo_rel_path, CompiledConfig, ConfigError};
 use crate::doc_ingest;
@@ -1618,24 +1618,27 @@ fn resolve_source_uri(
                 }
                 if let Some(parsed) = resolve_parsed_at_ref_ro(cfg, store, cand, git_ref)? {
                     if let Some(sym_target) = opt_sym {
-                        let by_q = symbols_by_qname(&parsed);
-                        let matched = by_q.get(sym_target).or_else(|| {
-                            let by_name: Vec<_> = parsed
-                                .symbols
+                        let by_q = symbols_grouped_by_qname(&parsed);
+                        let matched_group = if let Some(syms) = by_q.get(sym_target) {
+                            Some((syms[0].symbol_qname.as_str(), syms.as_slice()))
+                        } else {
+                            let suffix = format!(".{sym_target}");
+                            let by_name: Vec<_> = by_q
                                 .iter()
-                                .filter(|s| {
-                                    s.symbol_name == sym_target
-                                        || s.symbol_qname.ends_with(&format!(".{sym_target}"))
+                                .filter(|(qname, syms)| {
+                                    qname.ends_with(&suffix)
+                                        || syms.iter().any(|s| s.symbol_name == sym_target)
                                 })
                                 .collect();
-                            (by_name.len() == 1).then(|| by_name[0])
-                        });
-                        if let Some(sym) = matched {
+                            (by_name.len() == 1)
+                                .then(|| (by_name[0].0.as_str(), by_name[0].1.as_slice()))
+                        };
+                        if let Some((canonical_qname, syms)) = matched_group {
                             return Ok(SourceResolve::Resolved {
-                                hash: sym.norm_ast_hash.clone(),
+                                hash: hash_symbol_group(syms),
                                 commit_short,
                                 canonical_path: cand.clone(),
-                                canonical_symbol: Some(sym.symbol_qname.clone()),
+                                canonical_symbol: Some(canonical_qname.to_string()),
                             });
                         } else {
                             return Ok(SourceResolve::MissingSymbol {
@@ -1846,9 +1849,9 @@ fn find_code_changes_after(
     // Check if local worktree has uncommitted modification relative to HEAD matching recorded_hash.
     if let Ok(Some(head_parsed)) = resolve_parsed_at_ref_ro(cfg, store, file_path, Some("HEAD")) {
         let head_hash = if let Some(s) = sym {
-            symbols_by_qname(&head_parsed)
+            symbols_grouped_by_qname(&head_parsed)
                 .get(s)
-                .map(|x| x.norm_ast_hash.clone())
+                .map(|syms| hash_symbol_group(syms))
         } else if !head_parsed.symbols.is_empty() {
             let mut parts: Vec<String> = head_parsed
                 .symbols
@@ -2113,7 +2116,7 @@ fn diagnose_missing_code(
             if let Ok(Some(parsed)) = resolve_parsed_at_ref_ro(cfg, store, cand, Some(ref_name)) {
                 let sym_ok = match opt_sym {
                     Some(sym_t) => {
-                        symbols_by_qname(&parsed).contains_key(sym_t)
+                        symbols_grouped_by_qname(&parsed).contains_key(sym_t)
                             || parsed.symbols.iter().any(|s| {
                                 s.symbol_name == sym_t
                                     || s.symbol_qname.ends_with(&format!(".{sym_t}"))

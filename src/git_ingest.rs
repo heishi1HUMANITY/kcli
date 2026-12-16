@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
@@ -12,8 +12,10 @@ use thiserror::Error;
 
 use crate::code_intel::{
     compute_effective_diff_counts, count_effective_lines, effective_normalized_lines,
-    git_cat_file_blob, is_source_code_for_diff, resolve_git_blob_cached, slice_lines,
-    symbols_by_qname, BlobSymbol, CodeIntelError, ParsedBlob, SymbolKind,
+    is_probably_binary, is_source_code_for_diff, load_cached_blob_if_present, myers_diff_hunks,
+    parse_source_in_memory, persist_parsed_blob_on_conn, sha256_16hex, slice_lines,
+    symbols_grouped_by_qname, BlobSymbol, CodeIntelError, GitBlobBatchReader, ParsedBlob,
+    SymbolKind, PARSER_VER,
 };
 use crate::config::{sanitize_repo_rel_path, CompiledConfig, ConfigError};
 use crate::store::{insert_fts_row_on_conn, FtsEntry, Store, StoreError};
@@ -65,6 +67,8 @@ struct DiffFileEntry {
     change_type: String, // "A", "M", "D", "R", "T"
     old_path: Option<String>,
     new_path: String,
+    old_blob_sha: Option<String>,
+    new_blob_sha: Option<String>,
     is_sql_doc: bool,
     is_release_note: bool,
 }
@@ -96,8 +100,6 @@ struct ExistingCommitRow {
     commit_sha: String,
     patch_id: String,
     ticket_id: String,
-    subject: String,
-    body: String,
     commit_kind: String,
     is_reachable: i64,
 }
@@ -360,7 +362,7 @@ pub fn sync_git_history(
             match active_patch_ids.entry(key) {
                 std::collections::hash_map::Entry::Vacant(e) => {
                     if row.commit_kind == "reapply" {
-                        let promoted = infer_base_commit_kind(cfg, store, row)?;
+                        let promoted = infer_base_commit_kind(cfg, store, &row.commit_sha)?;
                         row.commit_kind = promoted.clone();
                         kind_promotions.push((row.commit_sha.clone(), promoted));
                         touched_tickets.insert(row.ticket_id.clone());
@@ -382,7 +384,7 @@ pub fn sync_git_history(
             if row.is_reachable == 1 && row.commit_kind == "reapply" && !row.patch_id.is_empty() {
                 let key = (row.ticket_id.clone(), row.patch_id.clone());
                 if let std::collections::hash_map::Entry::Vacant(e) = active_patch_ids.entry(key) {
-                    let promoted_kind = infer_base_commit_kind(cfg, store, row)?;
+                    let promoted_kind = infer_base_commit_kind(cfg, store, &row.commit_sha)?;
                     e.insert(row.commit_sha.clone());
                     row.commit_kind = promoted_kind.clone();
                     kind_promotions.push((row.commit_sha.clone(), promoted_kind));
@@ -392,15 +394,19 @@ pub fn sync_git_history(
         }
     }
 
-    // Fetch raw commit metadata, compute AST diffs outside TX (since blob caching uses its own TX).
-    let raw_metas = fetch_commit_metadata_batch(&cfg.repo_root, &new_commit_shas)?;
-    let mut prepared_commits = Vec::with_capacity(raw_metas.len());
+    // Batch-fetch commit metadata + raw diff entries, compute AST diffs & patch IDs outside TX
+    // using one persistent `git cat-file --batch` reader and buffered `pending_blobs`.
+    let raw_commits_with_files = fetch_commits_with_diffs_batch(cfg, &new_commit_shas)?;
+    let mut prepared_commits = Vec::with_capacity(raw_commits_with_files.len());
+    let mut blob_ctx = BatchBlobContext::new(&cfg.repo_root, store)?;
 
-    for meta in raw_metas {
+    for (meta, files) in raw_commits_with_files {
         let prepared = prepare_single_commit(
             cfg,
             store,
+            &mut blob_ctx,
             meta,
+            files,
             &mut active_patch_ids,
             &mut commit_patch_ids,
         )?;
@@ -411,18 +417,24 @@ pub fn sync_git_history(
     stats.new_commits = prepared_commits.len();
 
     // Pre-load release branch membership and all release note blob texts OUTSIDE the SQLite transaction
-    // so the commit + ticket + fts_all + indexed_refs write transaction succeeds or rolls back as one unit.
+    // so blob_meta + commit + ticket + fts_all + indexed_refs write transaction succeeds or rolls back as one unit.
     release_ctx.ensure_loaded(&cfg.repo_root)?;
     let release_blob_cache = preload_release_note_blobs(
         cfg,
         store,
+        &mut blob_ctx,
         &touched_tickets,
         &prepared_commits,
         &newly_reactivated,
     )?;
+    let pending_blobs = blob_ctx.into_pending_blobs();
 
     {
         let tx = store.conn().unchecked_transaction()?;
+
+        for parsed in &pending_blobs {
+            persist_parsed_blob_on_conn(&tx, parsed)?;
+        }
 
         for (sha, is_reach) in &reachability_updates {
             tx.execute(
@@ -525,6 +537,7 @@ pub fn sync_git_history(
 fn preload_release_note_blobs(
     cfg: &CompiledConfig,
     store: &Store,
+    blob_ctx: &mut BatchBlobContext,
     touched_tickets: &BTreeSet<String>,
     prepared_commits: &[PreparedCommit],
     newly_reactivated: &HashSet<String>,
@@ -534,13 +547,17 @@ fn preload_release_note_blobs(
         return Ok(cache);
     }
 
-    let mut candidate_files: Vec<(String, String)> = Vec::new();
+    let mut candidate_files: Vec<(String, String, Option<String>)> = Vec::new();
 
     for pc in prepared_commits {
         if touched_tickets.contains(&pc.ticket_id) {
             for f in &pc.files {
                 if f.is_release_note && f.change_type != "D" && !cfg.is_excluded(&f.new_path) {
-                    candidate_files.push((pc.meta.commit_sha.clone(), f.new_path.clone()));
+                    candidate_files.push((
+                        pc.meta.commit_sha.clone(),
+                        f.new_path.clone(),
+                        f.new_blob_sha.clone(),
+                    ));
                 }
             }
         }
@@ -573,17 +590,25 @@ fn preload_release_note_blobs(
                     .map(|s| s.is_match(&fpath))
                     .unwrap_or(false)
             {
-                candidate_files.push((sha, fpath));
+                candidate_files.push((sha, fpath, None));
             }
         }
     }
 
-    for (sha, fpath) in candidate_files {
+    for (sha, fpath, blob_sha_opt) in candidate_files {
         let key = (sha.clone(), fpath.clone());
         if cache.contains_key(&key) {
             continue;
         }
-        if let Ok(bytes) = git_cat_file_blob(&cfg.repo_root, &format!("{sha}:{fpath}")) {
+        let bytes_opt = if let Some(bsha) = blob_sha_opt.as_deref() {
+            blob_ctx.get_blob_bytes(bsha).ok()
+        } else {
+            blob_ctx
+                .get_object_bytes_uncached(&format!("{sha}:{fpath}"))
+                .ok()
+                .flatten()
+        };
+        if let Some(bytes) = bytes_opt {
             cache.insert(key, String::from_utf8_lossy(&bytes).into_owned());
         }
     }
@@ -618,7 +643,7 @@ fn replace_indexed_refs(
 
 fn load_existing_commits(store: &Store) -> Result<Vec<ExistingCommitRow>, GitIngestError> {
     let mut stmt = store.conn().prepare(
-        "SELECT commit_sha, patch_id, ticket_id, subject, body, commit_kind, is_reachable
+        "SELECT commit_sha, patch_id, ticket_id, commit_kind, is_reachable
          FROM commits",
     )?;
     let rows = stmt
@@ -627,10 +652,8 @@ fn load_existing_commits(store: &Store) -> Result<Vec<ExistingCommitRow>, GitIng
                 commit_sha: r.get(0)?,
                 patch_id: r.get(1)?,
                 ticket_id: r.get(2)?,
-                subject: r.get(3)?,
-                body: r.get(4)?,
-                commit_kind: r.get(5)?,
-                is_reachable: r.get(6)?,
+                commit_kind: r.get(3)?,
+                is_reachable: r.get(4)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -714,22 +737,129 @@ fn git_rev_list_stdin(
         .collect())
 }
 
-fn fetch_commit_metadata_batch(
-    repo_root: &Path,
+struct BatchBlobContext {
+    repo_root: PathBuf,
+    reader: Option<GitBlobBatchReader>,
+    valid_blobs: HashSet<String>,
+    pending_blobs: HashMap<String, ParsedBlob>,
+    raw_cache: HashMap<String, Vec<u8>>,
+    raw_order: VecDeque<String>,
+    raw_bytes_total: usize,
+}
+
+impl BatchBlobContext {
+    const MAX_CACHE_ENTRIES: usize = 64;
+    const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+    fn new(repo_root: &Path, store: &Store) -> Result<Self, GitIngestError> {
+        let valid_blobs: HashSet<String> = {
+            let mut stmt = store
+                .conn()
+                .prepare("SELECT blob_sha FROM blob_meta WHERE parser_ver = ?1")?;
+            let rows = stmt
+                .query_map([PARSER_VER], |r| r.get::<_, String>(0))?
+                .collect::<Result<HashSet<_>, _>>()?;
+            rows
+        };
+        Ok(Self {
+            repo_root: repo_root.to_path_buf(),
+            reader: None,
+            valid_blobs,
+            pending_blobs: HashMap::new(),
+            raw_cache: HashMap::new(),
+            raw_order: VecDeque::new(),
+            raw_bytes_total: 0,
+        })
+    }
+
+    fn ensure_reader(&mut self) -> Result<&mut GitBlobBatchReader, GitIngestError> {
+        if self.reader.is_none() {
+            self.reader = Some(GitBlobBatchReader::new(&self.repo_root)?);
+        }
+        Ok(self.reader.as_mut().expect("reader initialized"))
+    }
+
+    fn get_object_bytes_uncached(&mut self, spec: &str) -> Result<Option<Vec<u8>>, GitIngestError> {
+        Ok(self.ensure_reader()?.read_object(spec)?)
+    }
+
+    fn get_blob_bytes(&mut self, blob_sha: &str) -> Result<Vec<u8>, GitIngestError> {
+        if let Some(cached) = self.raw_cache.get(blob_sha) {
+            return Ok(cached.clone());
+        }
+        let bytes = self
+            .ensure_reader()?
+            .read_object(blob_sha)?
+            .ok_or_else(|| GitIngestError::Git(format!("missing git blob `{blob_sha}`")))?;
+        if bytes.len() <= Self::MAX_CACHE_BYTES {
+            while !self.raw_order.is_empty()
+                && (self.raw_cache.len() >= Self::MAX_CACHE_ENTRIES
+                    || self.raw_bytes_total + bytes.len() > Self::MAX_CACHE_BYTES)
+            {
+                if let Some(evict) = self.raw_order.pop_front() {
+                    if let Some(old) = self.raw_cache.remove(&evict) {
+                        self.raw_bytes_total = self.raw_bytes_total.saturating_sub(old.len());
+                    }
+                }
+            }
+            self.raw_bytes_total += bytes.len();
+            self.raw_order.push_back(blob_sha.to_string());
+            self.raw_cache.insert(blob_sha.to_string(), bytes.clone());
+        }
+        Ok(bytes)
+    }
+
+    fn resolve_parsed(
+        &mut self,
+        store: &Store,
+        rel_path: &str,
+        blob_sha: &str,
+    ) -> Result<ParsedBlob, GitIngestError> {
+        if let Some(pending) = self.pending_blobs.get(blob_sha) {
+            return Ok(pending.clone());
+        }
+        if self.valid_blobs.contains(blob_sha) {
+            if let Some(cached) = load_cached_blob_if_present(store, blob_sha)? {
+                return Ok(cached);
+            }
+        }
+        let bytes = self.get_blob_bytes(blob_sha)?;
+        let mut parsed = parse_source_in_memory(rel_path, &bytes);
+        parsed.blob_sha = blob_sha.to_string();
+        self.pending_blobs
+            .insert(blob_sha.to_string(), parsed.clone());
+        Ok(parsed)
+    }
+
+    fn into_pending_blobs(self) -> Vec<ParsedBlob> {
+        self.pending_blobs.into_values().collect()
+    }
+}
+
+fn fetch_commits_with_diffs_batch(
+    cfg: &CompiledConfig,
     commit_shas: &[String],
-) -> Result<Vec<RawCommitMeta>, GitIngestError> {
+) -> Result<Vec<(RawCommitMeta, Vec<DiffFileEntry>)>, GitIngestError> {
     if commit_shas.is_empty() {
         return Ok(Vec::new());
     }
     let mut results = Vec::with_capacity(commit_shas.len());
     for chunk in commit_shas.chunks(250) {
         let mut child = Command::new("git")
-            .args(["-C", &repo_root.to_string_lossy()])
+            .args(["-C", &cfg.repo_root.to_string_lossy()])
             .args([
                 "log",
                 "--no-walk=unsorted",
                 "--stdin",
-                "--format=%x1e%H%x00%aI%x00%s%x00%b%x00%P",
+                "-r",
+                "--root",
+                "-M",
+                "--raw",
+                "--no-abbrev",
+                "-z",
+                "-m",
+                "--first-parent",
+                "--format=%x1e%H%x00%aI%x00%s%x00%b%x00%P%x1f",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -749,26 +879,42 @@ fn fetch_commit_metadata_batch(
             .map_err(|e| GitIngestError::Git(format!("failed waiting for git log: {e}")))?;
         if !out.status.success() {
             return Err(GitIngestError::Git(format!(
-                "git log --no-walk failed: {}",
+                "git log --no-walk --raw failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             )));
         }
 
-        let raw_text = String::from_utf8_lossy(&out.stdout);
-        for rec in raw_text.split('\x1e') {
-            if rec.trim().is_empty() {
+        for rec in out.stdout.split(|&b| b == 0x1e) {
+            if rec.is_empty() {
                 continue;
             }
-            let mut parts = rec.splitn(5, '\0');
-            let Some(sha) = parts.next() else { continue };
-            let Some(author_date_raw) = parts.next() else {
+            let Some(sep_idx) = rec.iter().position(|&b| b == 0x1f) else {
                 continue;
             };
-            let Some(subject) = parts.next() else {
+            let meta_bytes = &rec[..sep_idx];
+            let diff_bytes = &rec[sep_idx + 1..];
+
+            let mut parts = meta_bytes.splitn(5, |&b| b == 0);
+            let Some(sha_b) = parts.next() else { continue };
+            let Some(author_b) = parts.next() else {
                 continue;
             };
-            let Some(body) = parts.next() else { continue };
-            let parents_raw = parts.next().unwrap_or("");
+            let Some(subject_b) = parts.next() else {
+                continue;
+            };
+            let Some(body_b) = parts.next() else {
+                continue;
+            };
+            let parents_b = parts.next().unwrap_or(&[]);
+
+            let commit_sha = String::from_utf8_lossy(sha_b).trim().to_string();
+            if commit_sha.is_empty() {
+                continue;
+            }
+            let author_date_raw = String::from_utf8_lossy(author_b);
+            let subject_raw = String::from_utf8_lossy(subject_b);
+            let body_raw = String::from_utf8_lossy(body_b);
+            let parents_raw = String::from_utf8_lossy(parents_b);
 
             let parents = parents_raw
                 .split_whitespace()
@@ -776,27 +922,246 @@ fn fetch_commit_metadata_batch(
                 .map(str::to_string)
                 .collect();
 
-            results.push(RawCommitMeta {
-                commit_sha: sha.trim().to_string(),
-                author_date: normalize_author_date_utc(author_date_raw),
-                subject: subject.trim_end_matches(['\r', '\n']).to_string(),
-                body: body.trim_matches(['\r', '\n']).to_string(),
+            let meta = RawCommitMeta {
+                commit_sha,
+                author_date: normalize_author_date_utc(&author_date_raw),
+                subject: subject_raw.trim_end_matches(['\r', '\n']).to_string(),
+                body: body_raw.trim_matches(['\r', '\n']).to_string(),
                 parents,
-            });
+            };
+
+            let files = parse_raw_diff_bytes(cfg, diff_bytes);
+            results.push((meta, files));
         }
     }
     Ok(results)
 }
 
+fn is_regular_file_mode(mode: &str) -> bool {
+    matches!(mode.trim(), "100644" | "100755")
+}
+
+fn is_valid_blob_sha(sha: &str) -> Option<String> {
+    let clean = sha.trim();
+    if clean.len() >= 40 && !clean.bytes().all(|b| b == b'0') {
+        Some(clean.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_raw_diff_bytes(cfg: &CompiledConfig, diff_bytes: &[u8]) -> Vec<DiffFileEntry> {
+    let tokens: Vec<String> = diff_bytes
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+
+    let mut entries = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        let header = &tokens[i];
+        i += 1;
+        let trimmed_lead = header.trim_start_matches(['\r', '\n']);
+        if !trimmed_lead.starts_with(':') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed_lead
+            .trim_start_matches(':')
+            .split_whitespace()
+            .collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let old_mode = parts[0];
+        let new_mode = parts[1];
+        let old_sha = parts[2];
+        let new_sha = parts[3];
+        let status_raw = parts[4];
+        let kind_char = status_raw.chars().next().unwrap_or('M');
+        let old_reg = is_regular_file_mode(old_mode);
+        let new_reg = is_regular_file_mode(new_mode);
+        let old_sha_opt = if old_reg {
+            is_valid_blob_sha(old_sha)
+        } else {
+            None
+        };
+        let new_sha_opt = if new_reg {
+            is_valid_blob_sha(new_sha)
+        } else {
+            None
+        };
+
+        match kind_char {
+            'R' | 'C' => {
+                if i + 1 >= tokens.len() {
+                    break;
+                }
+                let raw_old = &tokens[i];
+                let raw_new = &tokens[i + 1];
+                i += 2;
+
+                if !old_reg && !new_reg {
+                    continue;
+                }
+                let old_san = sanitize_repo_rel_path(raw_old);
+                let new_san = sanitize_repo_rel_path(raw_new);
+                let old_norm = old_san.unwrap_or_default();
+                let new_norm = new_san.unwrap_or_default();
+
+                let old_usable = old_reg && !old_norm.is_empty() && !cfg.is_excluded(&old_norm);
+                let new_usable = new_reg && !new_norm.is_empty() && !cfg.is_excluded(&new_norm);
+                if !old_usable && !new_usable {
+                    continue;
+                }
+
+                if kind_char == 'R' {
+                    if !old_usable && new_usable {
+                        push_diff_entry(
+                            cfg,
+                            &mut entries,
+                            &mut seen_paths,
+                            "A",
+                            None,
+                            new_norm,
+                            None,
+                            new_sha_opt,
+                        );
+                    } else if old_usable && !new_usable {
+                        push_diff_entry(
+                            cfg,
+                            &mut entries,
+                            &mut seen_paths,
+                            "D",
+                            Some(old_norm.clone()),
+                            old_norm,
+                            old_sha_opt,
+                            None,
+                        );
+                    } else {
+                        push_diff_entry(
+                            cfg,
+                            &mut entries,
+                            &mut seen_paths,
+                            "R",
+                            Some(old_norm),
+                            new_norm,
+                            old_sha_opt,
+                            new_sha_opt,
+                        );
+                    }
+                } else if new_usable {
+                    let old_opt = if old_usable { Some(old_norm) } else { None };
+                    let old_blob = if old_opt.is_some() { old_sha_opt } else { None };
+                    push_diff_entry(
+                        cfg,
+                        &mut entries,
+                        &mut seen_paths,
+                        "A",
+                        old_opt,
+                        new_norm,
+                        old_blob,
+                        new_sha_opt,
+                    );
+                }
+            }
+            _ => {
+                if i >= tokens.len() {
+                    break;
+                }
+                let raw_path = &tokens[i];
+                i += 1;
+
+                // Skip pure gitlink (`160000`) / symlink (`120000`) entries.
+                if !old_reg && !new_reg {
+                    continue;
+                }
+                let Some(path_norm) = sanitize_repo_rel_path(raw_path) else {
+                    continue;
+                };
+                if path_norm.is_empty() || cfg.is_excluded(&path_norm) {
+                    continue;
+                }
+
+                let effective_type = if !old_reg && new_reg {
+                    "A"
+                } else if old_reg && !new_reg {
+                    "D"
+                } else {
+                    match kind_char {
+                        'A' => "A",
+                        'D' => "D",
+                        'T' => "T",
+                        _ => "M",
+                    }
+                };
+                let (old_opt, old_blob, new_blob) = match effective_type {
+                    "A" => (None, None, new_sha_opt),
+                    "D" => (Some(path_norm.clone()), old_sha_opt, None),
+                    _ => (Some(path_norm.clone()), old_sha_opt, new_sha_opt),
+                };
+                push_diff_entry(
+                    cfg,
+                    &mut entries,
+                    &mut seen_paths,
+                    effective_type,
+                    old_opt,
+                    path_norm,
+                    old_blob,
+                    new_blob,
+                );
+            }
+        }
+    }
+
+    entries
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_diff_entry(
+    cfg: &CompiledConfig,
+    entries: &mut Vec<DiffFileEntry>,
+    seen: &mut HashSet<String>,
+    change_type: &str,
+    old_path: Option<String>,
+    new_path: String,
+    old_blob_sha: Option<String>,
+    new_blob_sha: Option<String>,
+) {
+    if new_path.is_empty() || !seen.insert(new_path.clone()) {
+        return;
+    }
+    let is_release_note = cfg
+        .release_notes_set
+        .as_ref()
+        .map(|s| s.is_match(&new_path))
+        .unwrap_or(false);
+    let lower = new_path.to_ascii_lowercase();
+    let is_sql_doc = lower.ends_with(".sql") && (is_release_note || cfg.is_doc_only(&new_path));
+
+    entries.push(DiffFileEntry {
+        change_type: change_type.to_string(),
+        old_path,
+        new_path,
+        old_blob_sha,
+        new_blob_sha,
+        is_sql_doc,
+        is_release_note,
+    });
+}
+
 fn prepare_single_commit(
     cfg: &CompiledConfig,
     store: &Store,
+    blob_ctx: &mut BatchBlobContext,
     meta: RawCommitMeta,
+    files: Vec<DiffFileEntry>,
     active_patch_ids: &mut HashMap<(String, String), String>,
     commit_patch_ids: &mut HashMap<String, String>,
 ) -> Result<PreparedCommit, GitIngestError> {
-    let files = collect_commit_diff_files(cfg, &meta.commit_sha, meta.parents.len())?;
-    let patch_id = compute_commit_patch_id(&cfg.repo_root, &meta.commit_sha, &files, None)?;
+    let patch_id = compute_patch_id_from_blobs(blob_ctx, &files, false)?;
 
     let pr_number = extract_pr_number(cfg, &meta.subject, &meta.body);
     let ticket_id = extract_ticket_id(cfg, &meta.subject, &meta.body, &pr_number, &meta.commit_sha);
@@ -811,12 +1176,7 @@ fn prepare_single_commit(
     {
         if let Some(parent_pid) = commit_patch_ids.get(&meta.parents[0]) {
             if !parent_pid.is_empty() {
-                let rev_pid = compute_commit_patch_id(
-                    &cfg.repo_root,
-                    &meta.commit_sha,
-                    &files,
-                    Some(&meta.parents[0]),
-                )?;
+                let rev_pid = compute_patch_id_from_blobs(blob_ctx, &files, true)?;
                 !rev_pid.is_empty() && &rev_pid == parent_pid
             } else {
                 false
@@ -832,8 +1192,8 @@ fn prepare_single_commit(
         "reapply".to_string()
     } else if is_revert_commit(&meta.subject, &meta.body) || is_reverse_of_parent {
         "revert".to_string()
-    } else if !files.is_empty()
-        && files
+    } else if files.is_empty()
+        || files
             .iter()
             .all(|f| cfg.is_doc_only(&f.new_path) || f.is_sql_doc)
     {
@@ -852,7 +1212,6 @@ fn prepare_single_commit(
     // Extract symbol diffs for single-parent and root commits (skip clean multi-parent merge commits).
     let mut symbol_diffs = Vec::new();
     if meta.parents.len() <= 1 {
-        let parent_rev = meta.parents.first().map(|s| s.as_str());
         for f in &files {
             if !is_source_code_for_diff(cfg, &f.new_path)
                 && !f
@@ -863,7 +1222,7 @@ fn prepare_single_commit(
             {
                 continue;
             }
-            let mut file_syms = diff_file_symbols(cfg, store, &meta.commit_sha, parent_rev, f)?;
+            let mut file_syms = diff_file_symbols(cfg, store, blob_ctx, f)?;
             symbol_diffs.append(&mut file_syms);
         }
     }
@@ -876,6 +1235,9 @@ fn prepare_single_commit(
             .and_modify(|existing| {
                 existing.added_lines += entry.added_lines;
                 existing.deleted_lines += entry.deleted_lines;
+                if existing.change_kind == "rename" && entry.change_kind == "mod" {
+                    existing.change_kind = "mod";
+                }
             })
             .or_insert(entry);
     }
@@ -911,303 +1273,128 @@ fn prepare_single_commit(
     })
 }
 
-fn compute_commit_patch_id(
-    repo_root: &Path,
-    commit_sha: &str,
+fn compute_patch_id_from_blobs(
+    blob_ctx: &mut BatchBlobContext,
     files: &[DiffFileEntry],
-    reverse_to_parent: Option<&str>,
+    reverse: bool,
 ) -> Result<String, GitIngestError> {
     if files.is_empty() {
         return Ok(String::new());
     }
 
-    let mut pathspecs: BTreeSet<String> = BTreeSet::new();
+    let mut per_file_hashes = Vec::new();
     for f in files {
-        pathspecs.insert(f.new_path.clone());
-        if let Some(ref old_p) = f.old_path {
-            pathspecs.insert(old_p.clone());
-        }
-    }
-    let ordered_paths: Vec<String> = pathspecs.into_iter().collect();
-
-    let mut combined_diff = Vec::new();
-    for chunk in ordered_paths.chunks(300) {
-        let mut cmd = Command::new("git");
-        cmd.args(["-C", &repo_root.to_string_lossy(), "--literal-pathspecs"]);
-        if let Some(parent_sha) = reverse_to_parent {
-            cmd.args(["diff", "-p", commit_sha, parent_sha]);
+        let canon_old = f.old_path.as_deref().unwrap_or(f.new_path.as_str());
+        let canon_new = f.new_path.as_str();
+        let (a_path, a_sha, b_path, b_sha) = if !reverse {
+            (
+                canon_old,
+                f.old_blob_sha.as_deref(),
+                canon_new,
+                f.new_blob_sha.as_deref(),
+            )
         } else {
-            cmd.args(["diff-tree", "--no-commit-id", "-p", "--root", commit_sha]);
+            (
+                canon_new,
+                f.new_blob_sha.as_deref(),
+                canon_old,
+                f.old_blob_sha.as_deref(),
+            )
+        };
+
+        if let (Some(sa), Some(sb)) = (a_sha, b_sha) {
+            if sa == sb {
+                if a_path != b_path {
+                    per_file_hashes.push(sha256_16hex(
+                        format!("R\0{a_path}\0{b_path}\0{sa}").as_bytes(),
+                    ));
+                }
+                continue;
+            }
         }
-        cmd.arg("--");
-        for p in chunk {
-            cmd.arg(p);
-        }
-        let diff_out = cmd
-            .output()
-            .map_err(|e| GitIngestError::Git(format!("failed to invoke git diff-tree -p: {e}")))?;
-        if !diff_out.status.success() {
-            return Err(GitIngestError::Git(format!(
-                "git diff -p {commit_sha} failed: {}",
-                String::from_utf8_lossy(&diff_out.stderr)
-            )));
-        }
-        combined_diff.extend_from_slice(&diff_out.stdout);
-    }
 
-    if combined_diff.is_empty() {
-        return Ok(String::new());
-    }
+        let a_bytes = match a_sha {
+            Some(sha) => blob_ctx.get_blob_bytes(sha)?,
+            None => Vec::new(),
+        };
+        let b_bytes = match b_sha {
+            Some(sha) => blob_ctx.get_blob_bytes(sha)?,
+            None => Vec::new(),
+        };
 
-    let mut patch_child = Command::new("git")
-        .args(["-C", &repo_root.to_string_lossy()])
-        .args(["patch-id", "--stable"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| GitIngestError::Git(format!("failed to spawn git patch-id: {e}")))?;
-
-    if let Some(mut stdin) = patch_child.stdin.take() {
-        stdin
-            .write_all(&combined_diff)
-            .map_err(|e| GitIngestError::Git(format!("failed writing to git patch-id: {e}")))?;
-    }
-
-    let patch_out = patch_child
-        .wait_with_output()
-        .map_err(|e| GitIngestError::Git(format!("failed waiting for git patch-id: {e}")))?;
-    if !patch_out.status.success() {
-        return Err(GitIngestError::Git(format!(
-            "git patch-id failed: {}",
-            String::from_utf8_lossy(&patch_out.stderr)
-        )));
-    }
-
-    let line = String::from_utf8_lossy(&patch_out.stdout);
-    Ok(line
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string())
-}
-
-fn is_regular_file_mode(mode: &str) -> bool {
-    matches!(mode.trim(), "100644" | "100755")
-}
-
-fn collect_commit_diff_files(
-    cfg: &CompiledConfig,
-    commit_sha: &str,
-    parent_count: usize,
-) -> Result<Vec<DiffFileEntry>, GitIngestError> {
-    let mut cmd = Command::new("git");
-    cmd.args(["-C", &cfg.repo_root.to_string_lossy()]);
-    if parent_count > 1 {
-        cmd.args([
-            "diff-tree",
-            "--no-commit-id",
-            "-r",
-            "--first-parent",
-            "-M",
-            "--raw",
-            "-z",
-            commit_sha,
-        ]);
-    } else {
-        cmd.args([
-            "diff-tree",
-            "--no-commit-id",
-            "-r",
-            "--root",
-            "-M",
-            "--raw",
-            "-z",
-            commit_sha,
-        ]);
-    }
-
-    let out = cmd
-        .output()
-        .map_err(|e| GitIngestError::Git(format!("failed to run git diff-tree --raw: {e}")))?;
-    if !out.status.success() {
-        return Err(GitIngestError::Git(format!(
-            "git diff-tree --raw {commit_sha} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )));
-    }
-
-    let tokens: Vec<String> = out
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect();
-
-    let mut entries = Vec::new();
-    let mut seen_paths = HashSet::new();
-    let mut i = 0usize;
-
-    while i < tokens.len() {
-        let header = &tokens[i];
-        i += 1;
-        let parts: Vec<&str> = header.trim_start_matches(':').split_whitespace().collect();
-        if parts.len() < 5 {
+        if is_probably_binary(&a_bytes) || is_probably_binary(&b_bytes) {
+            per_file_hashes.push(sha256_16hex(
+                format!(
+                    "B\0{a_path}\0{b_path}\0{}\0{}",
+                    a_sha.unwrap_or(""),
+                    b_sha.unwrap_or("")
+                )
+                .as_bytes(),
+            ));
             continue;
         }
-        let old_mode = parts[0];
-        let new_mode = parts[1];
-        let status_raw = parts[4];
-        let kind_char = status_raw.chars().next().unwrap_or('M');
-        let old_reg = is_regular_file_mode(old_mode);
-        let new_reg = is_regular_file_mode(new_mode);
 
-        match kind_char {
-            'R' | 'C' => {
-                if i + 1 >= tokens.len() {
-                    break;
-                }
-                let raw_old = &tokens[i];
-                let raw_new = &tokens[i + 1];
-                i += 2;
+        let a_norm: Vec<String> = String::from_utf8_lossy(&a_bytes)
+            .lines()
+            .map(|l| l.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let b_norm: Vec<String> = String::from_utf8_lossy(&b_bytes)
+            .lines()
+            .map(|l| l.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+            .filter(|l| !l.is_empty())
+            .collect();
 
-                if !old_reg && !new_reg {
-                    continue;
-                }
-                let old_san = sanitize_repo_rel_path(raw_old);
-                let new_san = sanitize_repo_rel_path(raw_new);
-                let old_norm = old_san.unwrap_or_default();
-                let new_norm = new_san.unwrap_or_default();
+        let a_refs: Vec<&str> = a_norm.iter().map(String::as_str).collect();
+        let b_refs: Vec<&str> = b_norm.iter().map(String::as_str).collect();
+        let hunks = myers_diff_hunks(&a_refs, &b_refs);
+        if hunks.is_empty() && a_path == b_path {
+            continue;
+        }
 
-                let old_usable = old_reg && !old_norm.is_empty() && !cfg.is_excluded(&old_norm);
-                let new_usable = new_reg && !new_norm.is_empty() && !cfg.is_excluded(&new_norm);
-                if !old_usable && !new_usable {
-                    continue;
-                }
-
-                if kind_char == 'R' {
-                    if !old_usable && new_usable {
-                        push_diff_entry(cfg, &mut entries, &mut seen_paths, "A", None, new_norm);
-                    } else if old_usable && !new_usable {
-                        push_diff_entry(
-                            cfg,
-                            &mut entries,
-                            &mut seen_paths,
-                            "D",
-                            Some(old_norm.clone()),
-                            old_norm,
-                        );
-                    } else {
-                        push_diff_entry(
-                            cfg,
-                            &mut entries,
-                            &mut seen_paths,
-                            "R",
-                            Some(old_norm),
-                            new_norm,
-                        );
-                    }
-                } else if new_usable {
-                    let old_opt = if old_usable { Some(old_norm) } else { None };
-                    push_diff_entry(cfg, &mut entries, &mut seen_paths, "A", old_opt, new_norm);
-                }
+        let mut hunk_buf = format!("F\0{a_path}\0{b_path}\n");
+        for (dels, adds) in hunks {
+            hunk_buf.push_str("@@\n");
+            for d in dels {
+                hunk_buf.push('-');
+                hunk_buf.push_str(d);
+                hunk_buf.push('\n');
             }
-            _ => {
-                if i >= tokens.len() {
-                    break;
-                }
-                let raw_path = &tokens[i];
-                i += 1;
-
-                // Skip pure gitlink (`160000`) / symlink (`120000`) entries.
-                if !old_reg && !new_reg {
-                    continue;
-                }
-                let Some(path_norm) = sanitize_repo_rel_path(raw_path) else {
-                    continue;
-                };
-                if path_norm.is_empty() || cfg.is_excluded(&path_norm) {
-                    continue;
-                }
-
-                let effective_type = if !old_reg && new_reg {
-                    "A"
-                } else if old_reg && !new_reg {
-                    "D"
-                } else {
-                    match kind_char {
-                        'A' => "A",
-                        'D' => "D",
-                        'T' => "T",
-                        _ => "M",
-                    }
-                };
-                let old_opt = if effective_type == "A" {
-                    None
-                } else {
-                    Some(path_norm.clone())
-                };
-                push_diff_entry(
-                    cfg,
-                    &mut entries,
-                    &mut seen_paths,
-                    effective_type,
-                    old_opt,
-                    path_norm,
-                );
+            for a in adds {
+                hunk_buf.push('+');
+                hunk_buf.push_str(a);
+                hunk_buf.push('\n');
             }
         }
+        per_file_hashes.push(sha256_16hex(hunk_buf.as_bytes()));
     }
 
-    Ok(entries)
-}
-
-fn push_diff_entry(
-    cfg: &CompiledConfig,
-    entries: &mut Vec<DiffFileEntry>,
-    seen: &mut HashSet<String>,
-    change_type: &str,
-    old_path: Option<String>,
-    new_path: String,
-) {
-    if new_path.is_empty() || !seen.insert(new_path.clone()) {
-        return;
+    if per_file_hashes.is_empty() {
+        return Ok(String::new());
     }
-    let is_release_note = cfg
-        .release_notes_set
-        .as_ref()
-        .map(|s| s.is_match(&new_path))
-        .unwrap_or(false);
-    let lower = new_path.to_ascii_lowercase();
-    let is_sql_doc = lower.ends_with(".sql") && (is_release_note || cfg.is_doc_only(&new_path));
-
-    entries.push(DiffFileEntry {
-        change_type: change_type.to_string(),
-        old_path,
-        new_path,
-        is_sql_doc,
-        is_release_note,
-    });
+    per_file_hashes.sort();
+    Ok(sha256_16hex(per_file_hashes.join("\n").as_bytes()))
 }
 
 fn diff_file_symbols(
     cfg: &CompiledConfig,
     store: &Store,
-    commit_sha: &str,
-    parent_rev: Option<&str>,
+    blob_ctx: &mut BatchBlobContext,
     file: &DiffFileEntry,
 ) -> Result<Vec<SymbolDiffEntry>, GitIngestError> {
-    let old_parsed = match (parent_rev, &file.old_path) {
-        (Some(prev), Some(old_p)) if is_source_code_for_diff(cfg, old_p) => {
-            resolve_git_blob_cached(cfg, store, old_p, prev)?
+    let old_parsed = match (&file.old_path, &file.old_blob_sha) {
+        (Some(old_p), Some(old_sha)) if is_source_code_for_diff(cfg, old_p) => {
+            Some(blob_ctx.resolve_parsed(store, old_p, old_sha)?)
         }
         _ => None,
     };
-    let new_parsed = if file.change_type != "D" && is_source_code_for_diff(cfg, &file.new_path) {
-        resolve_git_blob_cached(cfg, store, &file.new_path, commit_sha)?
-    } else {
-        None
+    let new_parsed = match &file.new_blob_sha {
+        Some(new_sha)
+            if file.change_type != "D" && is_source_code_for_diff(cfg, &file.new_path) =>
+        {
+            Some(blob_ctx.resolve_parsed(store, &file.new_path, new_sha)?)
+        }
+        _ => None,
     };
 
     let is_file_rename = file.change_type == "R";
@@ -1219,24 +1406,26 @@ fn diff_file_symbols(
         }
     }
 
-    let old_map = old_parsed
+    let old_groups = old_parsed
         .as_ref()
-        .map(symbols_by_qname)
+        .map(symbols_grouped_by_qname)
         .unwrap_or_default();
-    let new_map = new_parsed
+    let new_groups = new_parsed
         .as_ref()
-        .map(symbols_by_qname)
+        .map(symbols_grouped_by_qname)
         .unwrap_or_default();
 
     let mut lazy_old_text: Option<String> = None;
     let mut lazy_new_text: Option<String> = None;
 
-    let old_text_loader = |cache: &mut Option<String>| -> Result<String, GitIngestError> {
+    let load_old_text = |cache: &mut Option<String>,
+                         bctx: &mut BatchBlobContext|
+     -> Result<String, GitIngestError> {
         if let Some(txt) = cache.as_ref() {
             return Ok(txt.clone());
         }
         if let Some(p) = &old_parsed {
-            let bytes = git_cat_file_blob(&cfg.repo_root, &p.blob_sha)?;
+            let bytes = bctx.get_blob_bytes(&p.blob_sha)?;
             let txt = String::from_utf8_lossy(&bytes).into_owned();
             *cache = Some(txt.clone());
             Ok(txt)
@@ -1244,12 +1433,14 @@ fn diff_file_symbols(
             Ok(String::new())
         }
     };
-    let new_text_loader = |cache: &mut Option<String>| -> Result<String, GitIngestError> {
+    let load_new_text = |cache: &mut Option<String>,
+                         bctx: &mut BatchBlobContext|
+     -> Result<String, GitIngestError> {
         if let Some(txt) = cache.as_ref() {
             return Ok(txt.clone());
         }
         if let Some(p) = &new_parsed {
-            let bytes = git_cat_file_blob(&cfg.repo_root, &p.blob_sha)?;
+            let bytes = bctx.get_blob_bytes(&p.blob_sha)?;
             let txt = String::from_utf8_lossy(&bytes).into_owned();
             *cache = Some(txt.clone());
             Ok(txt)
@@ -1262,51 +1453,133 @@ fn diff_file_symbols(
     let mut pure_added: Vec<&BlobSymbol> = Vec::new();
     let mut pure_deleted: Vec<&BlobSymbol> = Vec::new();
 
-    for (qname, new_sym) in &new_map {
-        if let Some(old_sym) = old_map.get(qname) {
-            if !eligible_symbol_for_diff(old_sym, old_parsed.as_ref())
-                && !eligible_symbol_for_diff(new_sym, new_parsed.as_ref())
-            {
-                continue;
+    for (qname, new_syms) in &new_groups {
+        let new_elig: Vec<&BlobSymbol> = new_syms
+            .iter()
+            .filter(|s| eligible_symbol_for_diff(s, new_parsed.as_ref()))
+            .collect();
+        if let Some(old_syms) = old_groups.get(qname) {
+            let old_elig: Vec<&BlobSymbol> = old_syms
+                .iter()
+                .filter(|s| eligible_symbol_for_diff(s, old_parsed.as_ref()))
+                .collect();
+            let mut old_used = vec![false; old_elig.len()];
+            let mut new_used = vec![false; new_elig.len()];
+
+            // 1. Pair identical `norm_ast_hash` overloads 1-to-1 first.
+            for (ni, new_sym) in new_elig.iter().enumerate() {
+                if let Some(oi) = (0..old_elig.len())
+                    .find(|&i| !old_used[i] && old_elig[i].norm_ast_hash == new_sym.norm_ast_hash)
+                {
+                    old_used[oi] = true;
+                    new_used[ni] = true;
+                    if is_file_rename && new_sym.kind == SymbolKind::Callable {
+                        results.push(SymbolDiffEntry {
+                            file_path: file.new_path.clone(),
+                            symbol_qname: new_sym.symbol_qname.clone(),
+                            symbol_name: new_sym.symbol_name.clone(),
+                            change_kind: "rename",
+                            added_lines: 0,
+                            deleted_lines: 0,
+                        });
+                    }
+                }
             }
-            if old_sym.norm_ast_hash == new_sym.norm_ast_hash {
-                if is_file_rename && new_sym.kind == SymbolKind::Callable {
+
+            // 2. Pair remaining unmatched overloads by signature first, then positional order.
+            let mut pairs: Vec<(usize, usize)> = Vec::new();
+            for (ni, new_sym) in new_elig.iter().enumerate() {
+                if new_used[ni] {
+                    continue;
+                }
+                if let Some(oi) = (0..old_elig.len())
+                    .find(|&i| !old_used[i] && old_elig[i].signature == new_sym.signature)
+                {
+                    old_used[oi] = true;
+                    new_used[ni] = true;
+                    pairs.push((oi, ni));
+                }
+            }
+            let rem_old: Vec<usize> = (0..old_elig.len()).filter(|&i| !old_used[i]).collect();
+            let rem_new: Vec<usize> = (0..new_elig.len()).filter(|&i| !new_used[i]).collect();
+            for (&oi, &ni) in rem_old.iter().zip(rem_new.iter()) {
+                old_used[oi] = true;
+                new_used[ni] = true;
+                pairs.push((oi, ni));
+            }
+
+            for (oi, ni) in pairs {
+                let old_sym = old_elig[oi];
+                let new_sym = new_elig[ni];
+                let old_txt = load_old_text(&mut lazy_old_text, blob_ctx)?;
+                let new_txt = load_new_text(&mut lazy_new_text, blob_ctx)?;
+                let old_slice = symbol_non_callable_slice(&old_txt, old_sym, old_parsed.as_ref());
+                let new_slice = symbol_non_callable_slice(&new_txt, new_sym, new_parsed.as_ref());
+                let (added, deleted) = compute_effective_diff_counts(&old_slice, &new_slice);
+                let wrapper_container = container_wraps_callables(new_sym, new_parsed.as_ref())
+                    || container_wraps_callables(old_sym, old_parsed.as_ref());
+                if added == 0 && deleted == 0 && wrapper_container {
+                    continue;
+                }
+                results.push(SymbolDiffEntry {
+                    file_path: file.new_path.clone(),
+                    symbol_qname: new_sym.symbol_qname.clone(),
+                    symbol_name: new_sym.symbol_name.clone(),
+                    change_kind: "mod",
+                    added_lines: added,
+                    deleted_lines: deleted,
+                });
+            }
+
+            // 3. Any remaining unmatched symbols in same qname are added/removed overloads.
+            for (ni, new_sym) in new_elig.iter().enumerate() {
+                if new_used[ni] {
+                    continue;
+                }
+                let new_txt = load_new_text(&mut lazy_new_text, blob_ctx)?;
+                let slice = symbol_non_callable_slice(&new_txt, new_sym, new_parsed.as_ref());
+                let added = count_effective_lines(&slice) as i64;
+                if added > 0 || new_sym.kind == SymbolKind::Callable {
                     results.push(SymbolDiffEntry {
                         file_path: file.new_path.clone(),
                         symbol_qname: new_sym.symbol_qname.clone(),
                         symbol_name: new_sym.symbol_name.clone(),
-                        change_kind: "rename",
-                        added_lines: 0,
+                        change_kind: "mod",
+                        added_lines: added,
                         deleted_lines: 0,
                     });
                 }
-                continue;
             }
-
-            let old_txt = old_text_loader(&mut lazy_old_text)?;
-            let new_txt = new_text_loader(&mut lazy_new_text)?;
-            let old_slice = symbol_non_callable_slice(&old_txt, old_sym, old_parsed.as_ref());
-            let new_slice = symbol_non_callable_slice(&new_txt, new_sym, new_parsed.as_ref());
-            let (added, deleted) = compute_effective_diff_counts(&old_slice, &new_slice);
-            if added == 0 && deleted == 0 {
-                continue;
+            for (oi, old_sym) in old_elig.iter().enumerate() {
+                if old_used[oi] {
+                    continue;
+                }
+                let old_txt = load_old_text(&mut lazy_old_text, blob_ctx)?;
+                let slice = symbol_non_callable_slice(&old_txt, old_sym, old_parsed.as_ref());
+                let deleted = count_effective_lines(&slice) as i64;
+                if deleted > 0 || old_sym.kind == SymbolKind::Callable {
+                    results.push(SymbolDiffEntry {
+                        file_path: file.new_path.clone(),
+                        symbol_qname: old_sym.symbol_qname.clone(),
+                        symbol_name: old_sym.symbol_name.clone(),
+                        change_kind: "mod",
+                        added_lines: 0,
+                        deleted_lines: deleted,
+                    });
+                }
             }
-            results.push(SymbolDiffEntry {
-                file_path: file.new_path.clone(),
-                symbol_qname: new_sym.symbol_qname.clone(),
-                symbol_name: new_sym.symbol_name.clone(),
-                change_kind: "mod",
-                added_lines: added,
-                deleted_lines: deleted,
-            });
-        } else if eligible_symbol_for_diff(new_sym, new_parsed.as_ref()) {
-            pure_added.push(new_sym);
+        } else {
+            pure_added.extend(new_elig);
         }
     }
 
-    for (qname, old_sym) in &old_map {
-        if !new_map.contains_key(qname) && eligible_symbol_for_diff(old_sym, old_parsed.as_ref()) {
-            pure_deleted.push(old_sym);
+    for (qname, old_syms) in &old_groups {
+        if !new_groups.contains_key(qname) {
+            pure_deleted.extend(
+                old_syms
+                    .iter()
+                    .filter(|s| eligible_symbol_for_diff(s, old_parsed.as_ref())),
+            );
         }
     }
 
@@ -1327,14 +1600,14 @@ fn diff_file_symbols(
                 break;
             }
             if new_body_opt.is_none() {
-                let new_txt = new_text_loader(&mut lazy_new_text)?;
+                let new_txt = load_new_text(&mut lazy_new_text, blob_ctx)?;
                 let body_slice = slice_lines(&new_txt, new_sym.start_line + 1, new_sym.end_line);
                 new_body_opt = Some(effective_normalized_lines(&body_slice));
             }
             if let Some(new_body) = new_body_opt.as_ref() {
                 if new_body.len() >= 2 {
                     if old_body_cache[del_idx].is_none() {
-                        let old_txt = old_text_loader(&mut lazy_old_text)?;
+                        let old_txt = load_old_text(&mut lazy_old_text, blob_ctx)?;
                         let body_slice =
                             slice_lines(&old_txt, old_sym.start_line + 1, old_sym.end_line);
                         old_body_cache[del_idx] = Some(effective_normalized_lines(&body_slice));
@@ -1357,7 +1630,7 @@ fn diff_file_symbols(
                 deleted_lines: 0,
             });
         } else {
-            let new_txt = new_text_loader(&mut lazy_new_text)?;
+            let new_txt = load_new_text(&mut lazy_new_text, blob_ctx)?;
             let slice = symbol_non_callable_slice(&new_txt, new_sym, new_parsed.as_ref());
             let added = count_effective_lines(&slice) as i64;
             if added > 0 || new_sym.kind == SymbolKind::Callable {
@@ -1378,7 +1651,7 @@ fn diff_file_symbols(
         if matched_del_idx.contains(&del_idx) {
             continue;
         }
-        let old_txt = old_text_loader(&mut lazy_old_text)?;
+        let old_txt = load_old_text(&mut lazy_old_text, blob_ctx)?;
         let slice = symbol_non_callable_slice(&old_txt, old_sym, old_parsed.as_ref());
         let deleted = count_effective_lines(&slice) as i64;
         if deleted > 0 || old_sym.kind == SymbolKind::Callable {
@@ -1394,6 +1667,20 @@ fn diff_file_symbols(
     }
 
     Ok(results)
+}
+
+fn container_wraps_callables(sym: &BlobSymbol, parsed: Option<&ParsedBlob>) -> bool {
+    if sym.kind != SymbolKind::Container {
+        return false;
+    }
+    let Some(p) = parsed else {
+        return false;
+    };
+    p.symbols.iter().any(|child| {
+        child.kind == SymbolKind::Callable
+            && child.start_line >= sym.start_line
+            && child.end_line <= sym.end_line
+    })
 }
 
 fn eligible_symbol_for_diff(sym: &BlobSymbol, parsed: Option<&ParsedBlob>) -> bool {
@@ -1467,7 +1754,10 @@ fn extract_pr_number(cfg: &CompiledConfig, subject: &str, body: &str) -> Option<
     for hay in [subject, body] {
         if let Some(caps) = re.captures(hay) {
             let val = caps
-                .get(1)
+                .iter()
+                .skip(1)
+                .flatten()
+                .next()
                 .or_else(|| caps.get(0))
                 .map(|m| m.as_str().trim().to_string())
                 .unwrap_or_default();
@@ -1543,21 +1833,26 @@ fn is_revert_commit(subject: &str, body: &str) -> bool {
 fn infer_base_commit_kind(
     cfg: &CompiledConfig,
     store: &Store,
-    row: &ExistingCommitRow,
+    commit_sha: &str,
 ) -> Result<String, GitIngestError> {
-    if is_revert_commit(&row.subject, &row.body) {
+    let (subject, body): (String, String) = store.conn().query_row(
+        "SELECT subject, body FROM commits WHERE commit_sha = ?1",
+        [commit_sha],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if is_revert_commit(&subject, &body) {
         return Ok("revert".to_string());
     }
     let mut stmt = store
         .conn()
         .prepare("SELECT file_path, is_sql_doc FROM commit_files WHERE commit_sha = ?1")?;
     let files = stmt
-        .query_map([&row.commit_sha], |r| {
+        .query_map([commit_sha], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    if !files.is_empty()
-        && files
+    if files.is_empty()
+        || files
             .iter()
             .all(|(p, is_sql)| cfg.is_doc_only(p) || *is_sql)
     {

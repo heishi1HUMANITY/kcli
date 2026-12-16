@@ -19,7 +19,7 @@ state  = ["user_*", "account_*"]
 
 [history]
 ticket_patterns = ["(?i)\\b([A-Z][A-Z0-9_]+-\\d+)\\b"]
-pr_merge_pattern = "(?i)(?:Merge pull request #|\\(#)(\\d+)\\)?"
+pr_merge_pattern = "(?i)(?:Merge pull request #(\\d+)|\\(#(\\d+)\\)\"?\\s*$)"
 parent_ticket_pattern = "(?i)parent(?:_ticket)?:\\s*([A-Z][A-Z0-9_]+-\\d+)"
 strip_title_patterns = ["^\\[(?:STG|DEV|PROD)\\]\\s*"]
 release_branches = ["origin/main", "origin/staging", "origin/develop"]
