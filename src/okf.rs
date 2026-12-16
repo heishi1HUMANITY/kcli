@@ -3741,3 +3741,187 @@ pub fn import_bundle(cfg: &CompiledConfig, src: &Path) -> Result<MutationOutcome
         refreshed_count: imported_cids.len(),
     })
 }
+
+#[derive(Debug, Clone)]
+pub struct FrontmatterHeaderInfo {
+    pub concept_type: Option<String>,
+    pub migrated_from: Option<String>,
+}
+
+/// Inspect existing Markdown frontmatter without modifying anything on disk.
+pub fn inspect_frontmatter_header(raw: &str) -> Option<FrontmatterHeaderInfo> {
+    match split_frontmatter(raw) {
+        FrontmatterSplit::Valid { mapping, .. } => {
+            let concept_type = yaml_get_str(&mapping, "type").map(ToString::to_string);
+            let migrated_from =
+                yaml_get_str(&mapping, "x-kcli-migrated-from").map(ToString::to_string);
+            if concept_type.is_some() || migrated_from.is_some() {
+                Some(FrontmatterHeaderInfo {
+                    concept_type,
+                    migrated_from,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MigratedConceptRequest {
+    pub concept_id: String,
+    pub concept_type: String,
+    pub title: String,
+    pub desc: Option<String>,
+    pub tags: Vec<String>,
+    pub aliases: Vec<String>,
+    pub verified_at_rfc: Option<String>,
+    pub legacy_branch: Option<String>,
+    pub migrated_from: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrateWriteOutcome {
+    Created,
+    Updated,
+    SkippedExistingNative,
+}
+
+/// Losslessly create or update a migrated OKF v0.3 concept file, preserving unknown custom keys
+/// and optional existing footnote-annotated bodies/sources during idempotent re-runs.
+pub fn write_migrated_concept(
+    cfg: &CompiledConfig,
+    req: MigratedConceptRequest,
+) -> Result<MigrateWriteOutcome, OkfError> {
+    let cid = normalize_concept_arg(cfg, &req.concept_id, false)?;
+    let _ = ensure_bundle_dir_safe(cfg)?;
+    let abs_path = concept_abs_path(cfg, &cid)?;
+    let exists = abs_path.is_file();
+
+    let (mut mapping, existing_body) = if exists {
+        let raw = fs::read_to_string(&abs_path)?;
+        match split_frontmatter(&raw) {
+            FrontmatterSplit::Valid { mapping, body, .. } => (mapping, body),
+            FrontmatterSplit::NoFrontmatter => (Mapping::new(), raw),
+            FrontmatterSplit::InvalidYaml(msg) => {
+                return Err(OkfError::InvalidInput(format!(
+                    "cannot migrate over `{cid}` with invalid YAML frontmatter: {msg}"
+                )));
+            }
+        }
+    } else {
+        (Mapping::new(), String::new())
+    };
+
+    if exists
+        && yaml_get_str(&mapping, "type").is_some()
+        && yaml_get_str(&mapping, "x-kcli-migrated-from").is_none()
+    {
+        return Ok(MigrateWriteOutcome::SkippedExistingNative);
+    }
+
+    mapping.insert(yaml_key("type"), yaml_key(req.concept_type.trim()));
+    if !req.title.trim().is_empty() {
+        mapping.insert(yaml_key("title"), yaml_key(req.title.trim()));
+    } else if !mapping.contains_key(yaml_key("title")) {
+        mapping.insert(yaml_key("title"), yaml_key(&cid));
+    }
+    if let Some(ref desc) = req.desc {
+        let d = desc.trim();
+        if !d.is_empty() {
+            mapping.insert(yaml_key("description"), yaml_key(d));
+        }
+    }
+
+    if !req.tags.is_empty() {
+        let mut merged = if exists {
+            yaml_get_string_list(&mapping, "tags")
+        } else {
+            Vec::new()
+        };
+        for t in req.tags {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !merged.iter().any(|x| x == trimmed) {
+                merged.push(trimmed.to_string());
+            }
+        }
+        let seq = merged.into_iter().map(YamlValue::String).collect();
+        mapping.insert(yaml_key("tags"), YamlValue::Sequence(seq));
+    }
+
+    if !req.aliases.is_empty() {
+        let mut merged = if exists {
+            yaml_get_string_list(&mapping, "x-kcli-aliases")
+        } else {
+            Vec::new()
+        };
+        for a in req.aliases {
+            let trimmed = a.trim();
+            if !trimmed.is_empty() && !merged.iter().any(|x| x == trimmed) {
+                merged.push(trimmed.to_string());
+            }
+        }
+        let seq = merged.into_iter().map(YamlValue::String).collect();
+        mapping.insert(yaml_key("x-kcli-aliases"), YamlValue::Sequence(seq));
+    }
+
+    if !mapping.contains_key(yaml_key("status")) {
+        mapping.insert(yaml_key("status"), yaml_key("stable"));
+    }
+
+    mapping.insert(
+        yaml_key("x-kcli-migrated-from"),
+        yaml_key(req.migrated_from.trim()),
+    );
+    if let Some(ref branch) = req.legacy_branch {
+        let br = branch.trim();
+        if !br.is_empty() {
+            mapping.insert(yaml_key("x-kcli-legacy-branch"), yaml_key(br));
+        }
+    }
+
+    if let Some(ref verified_at) = req.verified_at_rfc {
+        let existing_ver = match mapping.get(yaml_key("verified")) {
+            Some(YamlValue::Sequence(s)) => s.clone(),
+            _ => Vec::new(),
+        };
+        if existing_ver.is_empty() {
+            let mut ev = Mapping::new();
+            ev.insert(yaml_key("by"), yaml_key("human:legacy-migration"));
+            ev.insert(yaml_key("at"), yaml_key(verified_at));
+            mapping.insert(
+                yaml_key("verified"),
+                YamlValue::Sequence(vec![YamlValue::Mapping(ev)]),
+            );
+        }
+    }
+
+    if !mapping.contains_key(yaml_key("generated")) {
+        let now_rfc = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut gen_map = Mapping::new();
+        gen_map.insert(yaml_key("by"), yaml_key("kcli/1.0"));
+        gen_map.insert(yaml_key("at"), yaml_key(&now_rfc));
+        mapping.insert(yaml_key("generated"), YamlValue::Mapping(gen_map));
+    }
+
+    let has_sources = matches!(
+        mapping.get(yaml_key("sources")),
+        Some(YamlValue::Sequence(s)) if !s.is_empty()
+    );
+    let out_body = if exists && has_sources && existing_body.contains("[^") {
+        existing_body
+    } else {
+        req.body
+    };
+
+    let rendered = render_frontmatter_and_body(&mapping, &out_body)?;
+    atomic_write_file(&abs_path, rendered.as_bytes())?;
+
+    Ok(if exists {
+        MigrateWriteOutcome::Updated
+    } else {
+        MigrateWriteOutcome::Created
+    })
+}

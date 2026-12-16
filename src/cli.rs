@@ -234,6 +234,8 @@ pub struct SyncArgs {
     pub status: bool,
     #[arg(long, conflicts_with_all = ["full", "status"])]
     pub migrate_legacy: bool,
+    #[arg(long, requires = "migrate_legacy", value_name = "DIR")]
+    pub from: Option<PathBuf>,
     #[arg(long)]
     pub json: bool,
 }
@@ -303,7 +305,13 @@ fn dispatch(command: Option<Command>, start_dir: &Path) -> Result<String, Engine
                     Ok(format::render_sync_status(&status))
                 }
             } else if args.migrate_legacy {
-                Err(engine::not_implemented("kcli sync --migrate-legacy"))
+                let report = engine::sync_migrate_legacy(start_dir, args.from.as_deref())?;
+                if args.json {
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| EngineError::Runtime(e.to_string()))
+                } else {
+                    Ok(format::render_migrate_legacy_report(&report))
+                }
             } else if args.full {
                 let report = engine::sync_full(start_dir)?;
                 if args.json {

@@ -1458,3 +1458,44 @@ pub fn render_find(report: &FindReportDto) -> String {
     }
     out.join("\n")
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MigrateLegacyReportDto {
+    pub okf_bundle: String,
+    pub glossary_created: usize,
+    pub glossary_updated: usize,
+    pub features_created: usize,
+    pub features_updated: usize,
+    pub sources_discovered: usize,
+    pub concept_ids: Vec<String>,
+    pub skipped_files: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+pub fn render_migrate_legacy_report(r: &MigrateLegacyReportDto) -> String {
+    let mut out = vec![
+        format!("Legacy Migration -> OKF bundle `{}`:", r.okf_bundle),
+        format!(
+            "  Glossary: {} created, {} updated",
+            r.glossary_created, r.glossary_updated
+        ),
+        format!(
+            "  Features: {} created, {} updated (sources auto-discovered: {})",
+            r.features_created, r.features_updated, r.sources_discovered
+        ),
+    ];
+    if !r.concept_ids.is_empty() {
+        out.push(format!("  Concepts: {}", r.concept_ids.join(", ")));
+    }
+    if !r.skipped_files.is_empty() {
+        out.push(format!(
+            "  Skipped ({}): {}",
+            r.skipped_files.len(),
+            r.skipped_files.join(", ")
+        ));
+    }
+    for w in &r.warnings {
+        out.push(format!("  [warn] {w}"));
+    }
+    out.join("\n")
+}

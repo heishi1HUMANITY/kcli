@@ -1,11 +1,13 @@
 pub mod brief;
 pub mod find;
 pub mod inspect;
+pub mod migrate;
 pub mod query;
 
 pub use brief::{run_brief, BriefRequest};
 pub use find::{run_find, FindAxisKind, FindRequest, FindSortKind};
 pub use inspect::{run_inspect, InspectRequest};
+pub use migrate::sync_migrate_legacy;
 
 use std::fs;
 use std::path::Path;
@@ -223,6 +225,36 @@ pub fn ensure_index_fresh(cfg: &CompiledConfig) -> Result<bool, EngineError> {
             Ok(false)
         }
     }
+}
+
+pub(crate) fn sync_incremental_locked(
+    cfg: &CompiledConfig,
+    store: &Store,
+) -> Result<(), EngineError> {
+    let sigs = compute_signatures(cfg)?;
+    let git_stats = git_ingest::sync_git_history(cfg, store)?;
+    let _worktree_files_indexed = code_intel::sync_worktree_code(cfg, store)?;
+    let _schema_stats = schema_ingest::sync_schemas(cfg, store, true)?;
+
+    let docs_dirty = store.get_meta("sig_docs")?.as_deref() != Some(sigs.docs.as_str());
+    if docs_dirty {
+        doc_ingest::sync_docs(cfg, store)?;
+    }
+    let okf_dirty = store.get_meta("sig_okf")?.as_deref() != Some(sigs.okf.as_str());
+    if okf_dirty {
+        okf::sync_okf(cfg, store)?;
+    }
+
+    let pmi_missing = store.get_meta("pmi_built")?.is_none();
+    let schema_dirty = store.get_meta("sig_schema")?.as_deref() != Some(sigs.schema.as_str());
+    if !git_stats.skipped || schema_dirty || pmi_missing {
+        cooccur::rebuild_pmi(cfg, store)?;
+        store.set_meta("pmi_built", "1")?;
+    }
+
+    persist_signatures(store, &sigs)?;
+    store.touch_sync_timestamp(0)?;
+    Ok(())
 }
 
 pub fn sync_incremental(start_dir: &Path) -> Result<SyncReportDto, EngineError> {

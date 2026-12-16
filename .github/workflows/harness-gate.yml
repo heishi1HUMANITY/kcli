@@ -26,3 +26,7 @@ jobs:
       # protected base branch or an external store into $RUNNER_TEMP before running verify.py.
       # Run protected-surface kit.py ci-verify (schemas/ci-policy.schema.json) separately.
       - run: python .agent-harness/verify.py
+      - name: Build release binary and smoke check
+        run: |
+          cargo build --release --locked
+          ./target/release/kcli --help >/dev/null
