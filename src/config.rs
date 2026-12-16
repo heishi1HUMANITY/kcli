@@ -488,7 +488,9 @@ impl CompiledConfig {
     }
 
     pub fn is_excluded(&self, rel_path: &str) -> bool {
-        let norm = normalize_rel_path(rel_path);
+        let Some(norm) = sanitize_repo_rel_path(rel_path) else {
+            return true;
+        };
         if norm.is_empty() {
             return false;
         }
@@ -584,16 +586,36 @@ pub fn discover_repo_root(start_dir: &Path) -> Result<PathBuf, ConfigError> {
     Err(ConfigError::RepoNotFound(start))
 }
 
+/// Sanitize and lexically normalize a repository-relative path.
+/// Returns `None` if the path escapes the repository root via `..`, contains null bytes,
+/// or uses a filesystem prefix/root escape.
+pub fn sanitize_repo_rel_path(path: &str) -> Option<String> {
+    if path.contains('\0') {
+        return None;
+    }
+    let replaced = path.replace('\\', "/");
+    // Reject Windows drive prefixes (e.g. "C:/...") or UNC-style prefixes
+    let bytes = replaced.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop()?;
+            continue;
+        }
+        stack.push(seg);
+    }
+    Some(stack.join("/"))
+}
+
 pub fn normalize_rel_path(path: &str) -> String {
-    let mut s = path.replace('\\', "/");
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_string();
-    }
-    s = s.trim_start_matches('/').to_string();
-    while s.ends_with('/') {
-        s.pop();
-    }
-    s
+    sanitize_repo_rel_path(path).unwrap_or_default()
 }
 
 fn resolve_rel_or_abs(root: &Path, path_str: &str) -> PathBuf {
