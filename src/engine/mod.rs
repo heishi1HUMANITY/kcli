@@ -1,3 +1,12 @@
+pub mod brief;
+pub mod find;
+pub mod inspect;
+pub mod query;
+
+pub use brief::{run_brief, BriefRequest};
+pub use find::{run_find, FindAxisKind, FindRequest, FindSortKind};
+pub use inspect::{run_inspect, InspectRequest};
+
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -33,6 +42,12 @@ pub enum EngineError {
 
     #[error("{0}")]
     Runtime(String),
+}
+
+impl From<rusqlite::Error> for EngineError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Store(StoreError::Sqlite(e))
+    }
 }
 
 impl From<code_intel::CodeIntelError> for EngineError {
@@ -493,16 +508,61 @@ pub fn not_implemented(feature: &str) -> EngineError {
     ))
 }
 
-fn open_ro_for_kb(cfg: &CompiledConfig) -> Result<Store, EngineError> {
-    let _ = ensure_index_fresh(cfg)?;
+pub(crate) fn open_ro_for_query(cfg: &CompiledConfig) -> Result<(Store, bool), EngineError> {
+    let sync_in_progress = ensure_index_fresh(cfg)?;
     let idx_path = cfg.index_path();
     if idx_path.is_file() {
         let store = Store::open_ro(&idx_path)?;
         if store.is_initialized()? {
-            return Ok(store);
+            return Ok((store, sync_in_progress));
         }
     }
-    Ok(Store::open_in_memory()?)
+    Ok((Store::open_in_memory()?, sync_in_progress))
+}
+
+fn open_ro_for_kb(cfg: &CompiledConfig) -> Result<Store, EngineError> {
+    let (store, _) = open_ro_for_query(cfg)?;
+    Ok(store)
+}
+
+pub(crate) fn classify_role(cfg: &CompiledConfig, file_path: &str) -> Option<String> {
+    cfg.classify_code_role(file_path)
+        .or_else(|| cfg.classify_code_role(&cfg.strip_display_prefix(file_path)))
+        .map(ToString::to_string)
+}
+
+pub(crate) fn load_doc_sections_at_ref(
+    cfg: &CompiledConfig,
+    store: &Store,
+    rev: &str,
+) -> Result<Vec<crate::doc_ingest::ParsedDocSection>, EngineError> {
+    if cfg.docs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for rel in code_intel::list_files_at_ref(cfg, Some(rev))? {
+        if cfg.is_excluded(&rel) {
+            continue;
+        }
+        let Some(doc_cfg) = cfg.docs.iter().find(|d| d.glob.is_match(&rel)) else {
+            continue;
+        };
+        let Ok(Some((_, text))) = code_intel::resolve_file_at_ref_ro(cfg, store, &rel, Some(rev))
+        else {
+            continue;
+        };
+        if code_intel::is_probably_binary(text.as_bytes()) {
+            continue;
+        }
+        let low = rel.to_ascii_lowercase();
+        let mut secs = if low.ends_with(".html") || low.ends_with(".htm") {
+            crate::doc_ingest::section_html(doc_cfg, &rel, &text)
+        } else {
+            crate::doc_ingest::section_markdown(doc_cfg, &rel, &text)
+        };
+        out.append(&mut secs);
+    }
+    Ok(out)
 }
 
 fn sync_okf_after_mutation(cfg: &CompiledConfig, store: &Store) -> Result<(), EngineError> {

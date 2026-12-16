@@ -322,9 +322,82 @@ fn dispatch(command: Option<Command>, start_dir: &Path) -> Result<String, Engine
                 }
             }
         }
-        Some(Command::Brief(_)) => Err(engine::not_implemented("kcli brief")),
-        Some(Command::Inspect(_)) => Err(engine::not_implemented("kcli inspect")),
-        Some(Command::Find(_)) => Err(engine::not_implemented("kcli find")),
+        Some(Command::Brief(args)) => {
+            let report = engine::run_brief(
+                start_dir,
+                engine::BriefRequest {
+                    terms: args.terms,
+                    exact: args.exact,
+                    git_ref: args.git_ref,
+                    limit: args.limit,
+                },
+            )?;
+            if args.json {
+                serde_json::to_string_pretty(&report)
+                    .map_err(|e| EngineError::Runtime(e.to_string()))
+            } else {
+                Ok(format::render_brief(&report))
+            }
+        }
+        Some(Command::Inspect(args)) => {
+            let report = engine::run_inspect(
+                start_dir,
+                engine::InspectRequest {
+                    targets: args.targets,
+                    git_ref: args.git_ref,
+                    full: args.full,
+                    grep: args.grep,
+                    why: args.why,
+                },
+            )?;
+            if args.json {
+                serde_json::to_string_pretty(&report)
+                    .map_err(|e| EngineError::Runtime(e.to_string()))
+            } else {
+                Ok(format::render_inspect(&report))
+            }
+        }
+        Some(Command::Find(args)) => {
+            let axis = args.axis.map(|a| match a {
+                FindAxis::Tickets => engine::FindAxisKind::Tickets,
+                FindAxis::Refs => engine::FindAxisKind::Refs,
+                FindAxis::Symbols => engine::FindAxisKind::Symbols,
+                FindAxis::Db => engine::FindAxisKind::Db,
+                FindAxis::Docs => engine::FindAxisKind::Docs,
+                FindAxis::Okf => engine::FindAxisKind::Okf,
+            });
+            let sort = match args.sort {
+                FindSort::Relevance => engine::FindSortKind::Relevance,
+                FindSort::Recent => engine::FindSortKind::Recent,
+            };
+            let report = engine::run_find(
+                start_dir,
+                engine::FindRequest {
+                    terms: args.terms,
+                    axis,
+                    agg: args.agg,
+                    limit: args.limit,
+                    all: args.all,
+                    since: args.since,
+                    not_terms: args.not_terms,
+                    no_files: args.no_files,
+                    funcs: args.funcs,
+                    part: args.part,
+                    lines: args.lines,
+                    ignore_case: args.ignore_case,
+                    sort,
+                    git_ref: args.git_ref,
+                    exact: args.exact,
+                    full: args.full,
+                },
+            )?;
+            if args.json {
+                serde_json::to_string_pretty(&report)
+                    .map_err(|e| EngineError::Runtime(e.to_string()))
+            } else {
+                Ok(format::render_find(&report))
+            }
+        }
         Some(Command::Kb(kb)) => dispatch_kb(kb, start_dir),
     }
 }
