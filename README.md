@@ -1,5 +1,7 @@
 # kcli
 
+**English** | [日本語](README.ja.md)
+
 A fast, offline, single-binary CLI that helps AI coding agents orient in any codebase in one turn and maintain verified project knowledge in **Open Knowledge Format (OKF) v0.3**.
 
 ---
