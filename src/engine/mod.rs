@@ -122,6 +122,7 @@ fn compute_signatures(
             entry.rel_path, entry.mtime_ns, entry.byte_size
         ));
     }
+    code_entries.push(format!("parser_ver:{}", code_intel::PARSER_VER));
     let code = code_intel::sha256_16hex(code_entries.join("\n").as_bytes());
     let schema = schema_ingest::compute_migrations_signature(cfg);
     let docs = doc_ingest::compute_docs_signature_from_entries(cfg, &worktree_entries);

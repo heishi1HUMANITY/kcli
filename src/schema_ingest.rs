@@ -3,10 +3,11 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use mysql::prelude::Queryable;
+use postgres::config::{SslMode, SslNegotiation};
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -14,13 +15,10 @@ use thiserror::Error;
 
 use crate::code_intel::{
     git_cat_file_blob, is_source_code_for_diff, safe_resolve_worktree_path, sha256_16hex,
-    walk_worktree_entries, walk_worktree_entries_in_subdir, WorktreeEntry,
+    walk_worktree_entries_in_subdir, WorktreeEntry,
 };
 use crate::config::{sanitize_repo_rel_path, CompiledConfig, ConfigError, SchemaConfig};
 use crate::store::{insert_fts_row_on_conn, FtsEntry, Store, StoreError};
-
-static IDENT_WORD_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\b").expect("valid regex"));
 static COMMENT_CLAUSE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bCOMMENT\s*(?:=\s*)?'((?:''|\\'|[^'])*)'").expect("regex"));
 static DEFAULT_CLAUSE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -277,12 +275,12 @@ pub fn sync_schemas(
         final_tables.insert(key, (ddl_tbl, source_state));
     }
 
-    // 4. Compute reference file counts across non-excluded worktree code files.
+    // 4. Compute reference file counts across non-excluded worktree code files from SQLite `blob_refs`.
     let table_names: Vec<String> = final_tables
         .values()
         .map(|(t, _)| t.table_name.clone())
         .collect();
-    let ref_counts = count_table_references_in_worktree(cfg, &table_names);
+    let ref_counts = count_table_references_from_store(cfg, store, &table_names)?;
 
     // 5. Build status summary string.
     let db_status = if cfg.raw.schemas.is_empty() {
@@ -669,7 +667,59 @@ fn collect_safe_sql_files(
         .collect())
 }
 
-/// Strip SQL comments cleanly while preserving quoted strings and identifiers.
+fn match_dollar_quote_tag(chars: &[char], start: usize) -> Option<usize> {
+    if start >= chars.len() || chars[start] != '$' {
+        return None;
+    }
+    if start + 1 < chars.len() && chars[start + 1] == '$' {
+        return Some(2);
+    }
+    let first = *chars.get(start + 1)?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    let mut idx = start + 2;
+    while idx < chars.len() {
+        let ch = chars[idx];
+        if ch == '$' {
+            return Some(idx - start + 1);
+        }
+        if !(ch.is_ascii_alphanumeric() || ch == '_') {
+            return None;
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn match_dollar_quote_tag_str(s: &str, start: usize) -> Option<&str> {
+    let rest = s.get(start..)?;
+    let bytes = rest.as_bytes();
+    if bytes.first().copied() != Some(b'$') {
+        return None;
+    }
+    if bytes.get(1).copied() == Some(b'$') {
+        return Some(&rest[..2]);
+    }
+    let first = *bytes.get(1)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut idx = 2usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'$' {
+            return Some(&rest[..=idx]);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Strip SQL comments cleanly while preserving quoted strings, identifiers, and dollar-quoted blocks.
 fn strip_sql_comments(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let chars: Vec<char> = sql.chars().collect();
@@ -678,8 +728,20 @@ fn strip_sql_comments(sql: &str) -> String {
     let mut in_single = false;
     let mut in_double = false;
     let mut in_backtick = false;
+    let mut dollar_tag: Option<Vec<char>> = None;
 
     while i < n {
+        if let Some(ref tag) = dollar_tag {
+            if chars[i..].starts_with(tag.as_slice()) {
+                out.extend(tag.iter());
+                i += tag.len();
+                dollar_tag = None;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
         let ch = chars[i];
         if in_single {
             out.push(ch);
@@ -728,6 +790,16 @@ fn strip_sql_comments(sql: &str) -> String {
             in_backtick = true;
             out.push(ch);
             i += 1;
+        } else if ch == '$' {
+            if let Some(tag_len) = match_dollar_quote_tag(&chars, i) {
+                let tag: Vec<char> = chars[i..i + tag_len].to_vec();
+                out.extend(tag.iter());
+                i += tag_len;
+                dollar_tag = Some(tag);
+            } else {
+                out.push(ch);
+                i += 1;
+            }
         } else if ch == '-' && i + 1 < n && chars[i + 1] == '-' {
             i += 2;
             while i < n && chars[i] != '\n' {
@@ -763,8 +835,20 @@ fn split_sql_statements(clean_sql: &str) -> Vec<String> {
     let mut in_single = false;
     let mut in_double = false;
     let mut in_backtick = false;
+    let mut dollar_tag: Option<Vec<char>> = None;
 
     while i < chars.len() {
+        if let Some(ref tag) = dollar_tag {
+            if chars[i..].starts_with(tag.as_slice()) {
+                cur.extend(tag.iter());
+                i += tag.len();
+                dollar_tag = None;
+            } else {
+                cur.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
         let ch = chars[i];
         if in_single {
             cur.push(ch);
@@ -799,6 +883,15 @@ fn split_sql_statements(clean_sql: &str) -> Vec<String> {
             cur.push(ch);
         } else if ch == '`' {
             in_backtick = true;
+            cur.push(ch);
+        } else if ch == '$' {
+            if let Some(tag_len) = match_dollar_quote_tag(&chars, i) {
+                let tag: Vec<char> = chars[i..i + tag_len].to_vec();
+                cur.extend(tag.iter());
+                i += tag_len;
+                dollar_tag = Some(tag);
+                continue;
+            }
             cur.push(ch);
         } else if ch == ';' {
             let trimmed = cur.trim();
@@ -880,9 +973,23 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
     let mut in_single = false;
     let mut in_double = false;
     let mut in_backtick = false;
+    let mut dollar_tag: Option<&str> = None;
     let mut escaped = false;
+    let mut idx = 0usize;
 
-    for (idx, ch) in s.char_indices() {
+    while idx < s.len() {
+        if let Some(tag) = dollar_tag {
+            if s[idx..].starts_with(tag) {
+                idx += tag.len();
+                dollar_tag = None;
+            } else {
+                let ch = s[idx..].chars().next().expect("valid char");
+                idx += ch.len_utf8();
+            }
+            continue;
+        }
+        let ch = s[idx..].chars().next().expect("valid char");
+        let ch_len = ch.len_utf8();
         if in_single {
             if escaped {
                 escaped = false;
@@ -907,6 +1014,13 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
                 }
                 '"' => in_double = true,
                 '`' => in_backtick = true,
+                '$' => {
+                    if let Some(tag) = match_dollar_quote_tag_str(s, idx) {
+                        dollar_tag = Some(tag);
+                        idx += tag.len();
+                        continue;
+                    }
+                }
                 '(' => depth += 1,
                 ')' => depth = (depth - 1).max(0),
                 ',' if depth == 0 => {
@@ -919,6 +1033,7 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
                 _ => {}
             }
         }
+        idx += ch_len;
     }
     let tail = s[start..].trim();
     if !tail.is_empty() {
@@ -932,10 +1047,23 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
     let mut in_single = false;
     let mut in_double = false;
     let mut in_backtick = false;
+    let mut dollar_tag: Option<&str> = None;
     let mut escaped = false;
+    let mut idx = open_idx;
 
-    for (rel_idx, ch) in s[open_idx..].char_indices() {
-        let idx = open_idx + rel_idx;
+    while idx < s.len() {
+        if let Some(tag) = dollar_tag {
+            if s[idx..].starts_with(tag) {
+                idx += tag.len();
+                dollar_tag = None;
+            } else {
+                let ch = s[idx..].chars().next()?;
+                idx += ch.len_utf8();
+            }
+            continue;
+        }
+        let ch = s[idx..].chars().next()?;
+        let ch_len = ch.len_utf8();
         if in_single {
             if escaped {
                 escaped = false;
@@ -960,6 +1088,13 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
                 }
                 '"' => in_double = true,
                 '`' => in_backtick = true,
+                '$' => {
+                    if let Some(tag) = match_dollar_quote_tag_str(s, idx) {
+                        dollar_tag = Some(tag);
+                        idx += tag.len();
+                        continue;
+                    }
+                }
                 '(' => depth += 1,
                 ')' => {
                     depth -= 1;
@@ -970,6 +1105,7 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
                 _ => {}
             }
         }
+        idx += ch_len;
     }
     None
 }
@@ -1293,6 +1429,9 @@ fn extract_column_type(rest: &str) -> String {
         "AS",
         "ON",
         "CONSTRAINT",
+        "AFTER",
+        "FIRST",
+        "USING",
     ];
 
     let mut type_parts: Vec<String> = Vec::new();
@@ -1356,6 +1495,183 @@ fn extract_column_type(rest: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ColumnPosition {
+    Append,
+    First,
+    After(String),
+}
+
+fn tokenize_top_level_sql(s: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    let len = s.len();
+
+    while i < len {
+        while i < len {
+            let ch = s[i..].chars().next().expect("valid char");
+            if ch.is_whitespace() {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if i >= len {
+            break;
+        }
+
+        let start = i;
+        let mut depth = 0i32;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut in_backtick = false;
+        let mut dollar_tag: Option<&str> = None;
+
+        while i < len {
+            if let Some(tag) = dollar_tag {
+                if s[i..].starts_with(tag) {
+                    i += tag.len();
+                    dollar_tag = None;
+                } else {
+                    let ch = s[i..].chars().next().expect("valid char");
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            let ch = s[i..].chars().next().expect("valid char");
+            let ch_len = ch.len_utf8();
+            if in_single {
+                if ch == '\\' {
+                    i += ch_len;
+                    if i < len {
+                        let next = s[i..].chars().next().expect("valid char");
+                        i += next.len_utf8();
+                    }
+                    continue;
+                }
+                if ch == '\'' {
+                    if i + 1 < len && s.as_bytes()[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+                i += ch_len;
+            } else if in_double {
+                if ch == '"' {
+                    in_double = false;
+                }
+                i += ch_len;
+            } else if in_backtick {
+                if ch == '`' {
+                    in_backtick = false;
+                }
+                i += ch_len;
+            } else {
+                match ch {
+                    '\'' => {
+                        in_single = true;
+                        i += ch_len;
+                    }
+                    '"' => {
+                        in_double = true;
+                        i += ch_len;
+                    }
+                    '`' => {
+                        in_backtick = true;
+                        i += ch_len;
+                    }
+                    '$' => {
+                        if let Some(tag) = match_dollar_quote_tag_str(s, i) {
+                            dollar_tag = Some(tag);
+                            i += tag.len();
+                        } else {
+                            i += ch_len;
+                        }
+                    }
+                    '(' => {
+                        depth += 1;
+                        i += ch_len;
+                    }
+                    ')' => {
+                        depth = (depth - 1).max(0);
+                        i += ch_len;
+                    }
+                    c if c.is_whitespace() && depth == 0 => break,
+                    _ => i += ch_len,
+                }
+            }
+        }
+
+        if i > start {
+            tokens.push(&s[start..i]);
+        }
+    }
+
+    tokens
+}
+
+fn extract_column_position(rest_after_col_name: &str) -> ColumnPosition {
+    let tokens = tokenize_top_level_sql(rest_after_col_name);
+    if tokens.len() >= 2 && tokens[tokens.len() - 2].eq_ignore_ascii_case("AFTER") {
+        let raw_target = tokens[tokens.len() - 1];
+        if !raw_target.starts_with('\'') {
+            let target = unquote_ident(raw_target);
+            if !target.is_empty() {
+                return ColumnPosition::After(target);
+            }
+        }
+    }
+    if tokens
+        .last()
+        .is_some_and(|tok| tok.eq_ignore_ascii_case("FIRST"))
+    {
+        return ColumnPosition::First;
+    }
+    ColumnPosition::Append
+}
+
+fn renumber_ordinals(columns: &mut [ColumnSpec]) {
+    for (idx, col) in columns.iter_mut().enumerate() {
+        col.ordinal_pos = (idx + 1) as i64;
+    }
+}
+
+fn reposition_column(columns: &mut Vec<ColumnSpec>, col_idx: usize, pos: &ColumnPosition) {
+    if col_idx >= columns.len() {
+        return;
+    }
+    match pos {
+        ColumnPosition::Append => {}
+        ColumnPosition::First => {
+            if col_idx != 0 {
+                let col = columns.remove(col_idx);
+                columns.insert(0, col);
+            }
+        }
+        ColumnPosition::After(target) => {
+            if columns[col_idx].column_name.eq_ignore_ascii_case(target) {
+                return;
+            }
+            if columns
+                .iter()
+                .any(|c| c.column_name.eq_ignore_ascii_case(target))
+            {
+                let col = columns.remove(col_idx);
+                if let Some(target_idx) = columns
+                    .iter()
+                    .position(|c| c.column_name.eq_ignore_ascii_case(target))
+                {
+                    columns.insert(target_idx + 1, col);
+                } else {
+                    columns.push(col);
+                }
+            }
+        }
+    }
+    renumber_ordinals(columns);
+}
+
 fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Option<String> {
     static ADD_COL_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?is)^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(.+)$").expect("regex")
@@ -1368,6 +1684,18 @@ fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Op
     static CHANGE_COL_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?is)^CHANGE\s+(?:COLUMN\s+)?([^\s]+)\s+(.+)$").expect("regex")
     });
+    static ALTER_COL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)^ALTER\s+(?:COLUMN\s+)?(.+)$").expect("regex"));
+    static PG_SET_TYPE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)^(?:SET\s+DATA\s+)?TYPE\s+(.+)$").expect("regex"));
+    static PG_SET_NOT_NULL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)^SET\s+NOT\s+NULL\b").expect("regex"));
+    static PG_DROP_NOT_NULL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)^DROP\s+NOT\s+NULL\b").expect("regex"));
+    static PG_SET_DEFAULT_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)^SET\s+DEFAULT\s+(.+)$").expect("regex"));
+    static PG_DROP_DEFAULT_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)^DROP\s+DEFAULT\b").expect("regex"));
     static RENAME_COL_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?is)^RENAME\s+COLUMN\s+([^\s]+)\s+TO\s+([^\s]+)").expect("regex")
     });
@@ -1434,17 +1762,21 @@ fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Op
 
         if let Some(ac) = ADD_COL_RE.captures(ctrim) {
             let def_body = ac[1].trim();
+            let pos = split_first_sql_token(def_body)
+                .map(|(_, after_name)| extract_column_position(after_name))
+                .unwrap_or(ColumnPosition::Append);
             let tbl = state.get_or_insert_empty(&current_table);
-            if let Some(mut new_col) =
-                parse_column_definition(def_body, (tbl.columns.len() + 1) as i64)
+            if let Some(new_col) = parse_column_definition(def_body, (tbl.columns.len() + 1) as i64)
             {
                 if !tbl
                     .columns
                     .iter()
                     .any(|c| c.column_name.eq_ignore_ascii_case(&new_col.column_name))
                 {
-                    new_col.ordinal_pos = (tbl.columns.len() + 1) as i64;
                     tbl.columns.push(new_col);
+                    let new_idx = tbl.columns.len() - 1;
+                    reposition_column(&mut tbl.columns, new_idx, &pos);
+                    renumber_ordinals(&mut tbl.columns);
                 }
             }
             continue;
@@ -1464,26 +1796,32 @@ fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Op
             let tbl = state.get_or_insert_empty(&current_table);
             tbl.columns
                 .retain(|c| !c.column_name.eq_ignore_ascii_case(&col_name));
-            for (idx, c) in tbl.columns.iter_mut().enumerate() {
-                c.ordinal_pos = (idx + 1) as i64;
-            }
+            renumber_ordinals(&mut tbl.columns);
             continue;
         }
 
         if let Some(mc) = MODIFY_COL_RE.captures(ctrim) {
+            let def_body = mc[1].trim();
+            let pos = split_first_sql_token(def_body)
+                .map(|(_, after_name)| extract_column_position(after_name))
+                .unwrap_or(ColumnPosition::Append);
             let tbl = state.get_or_insert_empty(&current_table);
-            if let Some(upd) = parse_column_definition(&mc[1], 1) {
-                for c in &mut tbl.columns {
-                    if c.column_name.eq_ignore_ascii_case(&upd.column_name) {
-                        c.column_type = upd.column_type.clone();
-                        c.is_nullable = upd.is_nullable;
-                        if upd.default_val.is_some() {
-                            c.default_val = upd.default_val.clone();
-                        }
-                        if !upd.column_comment.is_empty() {
-                            c.column_comment = upd.column_comment.clone();
-                        }
+            if let Some(upd) = parse_column_definition(def_body, 1) {
+                if let Some(pos_idx) = tbl
+                    .columns
+                    .iter()
+                    .position(|c| c.column_name.eq_ignore_ascii_case(&upd.column_name))
+                {
+                    let c = &mut tbl.columns[pos_idx];
+                    c.column_type = upd.column_type.clone();
+                    c.is_nullable = upd.is_nullable;
+                    if upd.default_val.is_some() {
+                        c.default_val = upd.default_val.clone();
                     }
+                    if !upd.column_comment.is_empty() {
+                        c.column_comment = upd.column_comment.clone();
+                    }
+                    reposition_column(&mut tbl.columns, pos_idx, &pos);
                 }
             }
             continue;
@@ -1491,17 +1829,59 @@ fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Op
 
         if let Some(cc) = CHANGE_COL_RE.captures(ctrim) {
             let old_c = unquote_ident(&cc[1]);
+            let new_def = cc[2].trim();
+            let pos = split_first_sql_token(new_def)
+                .map(|(_, after_name)| extract_column_position(after_name))
+                .unwrap_or(ColumnPosition::Append);
             let tbl = state.get_or_insert_empty(&current_table);
-            if let Some(upd) = parse_column_definition(&cc[2], 1) {
+            if let Some(upd) = parse_column_definition(new_def, 1) {
+                if let Some(pos_idx) = tbl
+                    .columns
+                    .iter()
+                    .position(|c| c.column_name.eq_ignore_ascii_case(&old_c))
+                {
+                    let c = &mut tbl.columns[pos_idx];
+                    c.column_name = upd.column_name.clone();
+                    c.column_type = upd.column_type.clone();
+                    c.is_nullable = upd.is_nullable;
+                    c.default_val = upd.default_val.clone();
+                    if !upd.column_comment.is_empty() {
+                        c.column_comment = upd.column_comment.clone();
+                    }
+                    reposition_column(&mut tbl.columns, pos_idx, &pos);
+                }
+            }
+            continue;
+        }
+
+        static ALTER_CONSTRAINT_RE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?is)^ALTER\s+CONSTRAINT\b").expect("regex"));
+        if ALTER_CONSTRAINT_RE.is_match(ctrim) {
+            continue;
+        }
+
+        if let Some(ac) = ALTER_COL_RE.captures(ctrim) {
+            if let Some((col_raw, action_rest)) = split_first_sql_token(ac[1].trim()) {
+                let col_name = unquote_ident(col_raw);
+                let action = action_rest.trim();
+                let tbl = state.get_or_insert_empty(&current_table);
                 for c in &mut tbl.columns {
-                    if c.column_name.eq_ignore_ascii_case(&old_c) {
-                        c.column_name = upd.column_name.clone();
-                        c.column_type = upd.column_type.clone();
-                        c.is_nullable = upd.is_nullable;
-                        c.default_val = upd.default_val.clone();
-                        if !upd.column_comment.is_empty() {
-                            c.column_comment = upd.column_comment.clone();
+                    if !c.column_name.eq_ignore_ascii_case(&col_name) {
+                        continue;
+                    }
+                    if let Some(tc) = PG_SET_TYPE_RE.captures(action) {
+                        c.column_type = extract_column_type(&tc[1]);
+                    } else if PG_SET_NOT_NULL_RE.is_match(action) {
+                        c.is_nullable = false;
+                    } else if PG_DROP_NOT_NULL_RE.is_match(action) {
+                        c.is_nullable = true;
+                    } else if let Some(dc) = PG_SET_DEFAULT_RE.captures(action) {
+                        let expr = dc[1].trim();
+                        if !expr.is_empty() {
+                            c.default_val = Some(expr.to_string());
                         }
+                    } else if PG_DROP_DEFAULT_RE.is_match(action) {
+                        c.default_val = None;
                     }
                 }
             }
@@ -1658,14 +2038,259 @@ fn fetch_live_mysql(dsn: &str) -> Result<Vec<TableSpec>, String> {
     Ok(tables_map.into_values().collect())
 }
 
-fn fetch_live_postgres(dsn: &str) -> Result<Vec<TableSpec>, String> {
-    let mut pg_cfg =
-        postgres::Config::from_str(dsn).map_err(|e| format!("invalid PostgreSQL DSN: {e}"))?;
-    pg_cfg.connect_timeout(Duration::from_secs(2));
+pub const PG_COLUMNS_METADATA_SQL: &str = "\
+SELECT c.table_name::text,
+       c.ordinal_position::bigint,
+       c.column_name::text,
+       COALESCE(pg_catalog.format_type(a.atttypid, a.atttypmod), c.data_type)::text,
+       c.is_nullable::text,
+       c.column_default::text,
+       COALESCE(pg_catalog.col_description(cls.oid, COALESCE(a.attnum::int, c.ordinal_position::int)), '')::text
+FROM information_schema.columns c
+LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema
+LEFT JOIN pg_catalog.pg_class cls ON cls.relnamespace = n.oid AND cls.relname = c.table_name
+LEFT JOIN pg_catalog.pg_attribute a
+  ON a.attrelid = cls.oid
+ AND a.attname = c.column_name
+ AND a.attnum > 0
+ AND NOT a.attisdropped
+WHERE c.table_schema = COALESCE(current_schema(), 'public')
+ORDER BY c.table_name, c.ordinal_position";
 
-    let mut client = pg_cfg
-        .connect(postgres::NoTls)
-        .map_err(|e| format!("PostgreSQL offline ({e}); using DDL fallback"))?;
+fn map_unsupported_libpq_sslmode(val: &str) -> Option<&'static str> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "verify-full" | "verify-ca" => Some("require"),
+        "allow" => Some("prefer"),
+        _ => None,
+    }
+}
+
+fn normalize_postgres_dsn_sslmode(dsn: &str) -> Option<String> {
+    let trimmed = dsn.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+        let (before_frag, frag_opt) = match trimmed.split_once('#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (trimmed, None),
+        };
+        let (base, query) = before_frag.split_once('?')?;
+        let mut changed = false;
+        let mut pairs = Vec::new();
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.eq_ignore_ascii_case("sslmode") {
+                    let v_lower = v.trim().to_ascii_lowercase();
+                    let target =
+                        map_unsupported_libpq_sslmode(&v_lower).unwrap_or(match v_lower.as_str() {
+                            "disable" => "disable",
+                            "prefer" => "prefer",
+                            "require" => "require",
+                            _ => "",
+                        });
+                    if !target.is_empty() && (k != "sslmode" || target != v) {
+                        pairs.push(format!("sslmode={target}"));
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            pairs.push(pair.to_string());
+        }
+        if !changed {
+            return None;
+        }
+        let mut rebuilt = format!("{base}?{}", pairs.join("&"));
+        if let Some(frag) = frag_opt {
+            rebuilt.push('#');
+            rebuilt.push_str(frag);
+        }
+        return Some(rebuilt);
+    }
+
+    // Key-value libpq format: `key = value` (optional whitespace around `=`, single-quoted values).
+    let bytes = trimmed.as_bytes();
+    let len = trimmed.len();
+    let mut pos = 0usize;
+    let mut out = String::with_capacity(len);
+    let mut last_copied = 0usize;
+    let mut changed = false;
+
+    while pos < len {
+        while pos < len {
+            let ch = trimmed[pos..].chars().next().expect("valid char");
+            if ch.is_whitespace() {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if pos >= len {
+            break;
+        }
+        let pair_start = pos;
+
+        let key_start = pos;
+        while pos < len {
+            let ch = trimmed[pos..].chars().next().expect("valid char");
+            if ch == '=' || ch.is_whitespace() {
+                break;
+            }
+            pos += ch.len_utf8();
+        }
+        let key = &trimmed[key_start..pos];
+
+        while pos < len {
+            let ch = trimmed[pos..].chars().next().expect("valid char");
+            if ch.is_whitespace() {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if pos >= len || bytes[pos] != b'=' {
+            break;
+        }
+        pos += 1;
+
+        while pos < len {
+            let ch = trimmed[pos..].chars().next().expect("valid char");
+            if ch.is_whitespace() {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        let raw_val_start = pos;
+        if pos < len && bytes[pos] == b'\'' {
+            pos += 1;
+            let mut esc = false;
+            while pos < len {
+                let ch = trimmed[pos..].chars().next().expect("valid char");
+                pos += ch.len_utf8();
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '\'' {
+                    break;
+                }
+            }
+        } else {
+            while pos < len {
+                let ch = trimmed[pos..].chars().next().expect("valid char");
+                if ch.is_whitespace() {
+                    break;
+                }
+                pos += ch.len_utf8();
+            }
+        }
+        let raw_val = &trimmed[raw_val_start..pos];
+
+        if key.eq_ignore_ascii_case("sslmode") {
+            let unquoted = raw_val
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .unwrap_or(raw_val);
+            let v_lower = unquoted.trim().to_ascii_lowercase();
+            let mapped =
+                map_unsupported_libpq_sslmode(&v_lower).unwrap_or(match v_lower.as_str() {
+                    "disable" => "disable",
+                    "prefer" => "prefer",
+                    "require" => "require",
+                    _ => "",
+                });
+            if !mapped.is_empty()
+                && (key != "sslmode" || raw_val != mapped || raw_val_start != key_start + 8)
+            {
+                out.push_str(&trimmed[last_copied..pair_start]);
+                out.push_str("sslmode=");
+                out.push_str(mapped);
+                last_copied = pos;
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        out.push_str(&trimmed[last_copied..]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn prepare_postgres_config(dsn: &str) -> Result<postgres::Config, String> {
+    let mut pg_cfg = match postgres::Config::from_str(dsn) {
+        Ok(cfg) => cfg,
+        Err(orig_err) => {
+            if let Some(normalized) = normalize_postgres_dsn_sslmode(dsn) {
+                postgres::Config::from_str(&normalized)
+                    .map_err(|_| format!("invalid PostgreSQL DSN: {orig_err}"))?
+            } else {
+                return Err(format!("invalid PostgreSQL DSN: {orig_err}"));
+            }
+        }
+    };
+    pg_cfg.connect_timeout(Duration::from_secs(2));
+    Ok(pg_cfg)
+}
+
+fn build_postgres_rustls_connector(
+    direct_alpn: bool,
+) -> Result<tokio_postgres_rustls::MakeRustlsConnect, String> {
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let native = rustls_native_certs::load_native_certs();
+    let _ = roots.add_parsable_certificates(native.certs);
+
+    // Explicit ring provider avoids global install_default state and heavy C/CMake TLS build deps;
+    // rustls 0.23.48+ marks ring::default_provider deprecated solely for lacking post-quantum ML-KEM.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol config error: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    if direct_alpn {
+        tls_cfg.alpn_protocols = vec![b"postgresql".to_vec()];
+    }
+    Ok(tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg))
+}
+
+/// Exposed for unit testing PostgreSQL DSN SSL mode normalization without a live database.
+pub fn prepare_postgres_config_for_test(dsn: &str) -> Result<String, String> {
+    let cfg = prepare_postgres_config(dsn)?;
+    let mode = match cfg.get_ssl_mode() {
+        SslMode::Disable => "disable",
+        SslMode::Prefer => "prefer",
+        SslMode::Require => "require",
+        _ => "other",
+    };
+    Ok(mode.to_string())
+}
+
+/// Exposed for validating pure-Rust `rustls` connector initialization without a live database.
+pub fn validate_postgres_tls_connector_for_test(direct_alpn: bool) -> Result<(), String> {
+    let _ = build_postgres_rustls_connector(direct_alpn)?;
+    Ok(())
+}
+
+fn fetch_live_postgres(dsn: &str) -> Result<Vec<TableSpec>, String> {
+    let pg_cfg = prepare_postgres_config(dsn)?;
+
+    let mut client = match pg_cfg.get_ssl_mode() {
+        SslMode::Disable => pg_cfg.connect(postgres::NoTls),
+        _ => {
+            let direct_alpn = matches!(pg_cfg.get_ssl_negotiation(), SslNegotiation::Direct);
+            let tls = build_postgres_rustls_connector(direct_alpn)
+                .map_err(|e| format!("PostgreSQL TLS init failed ({e}); using DDL fallback"))?;
+            pg_cfg.connect(tls)
+        }
+    }
+    .map_err(|e| format!("PostgreSQL offline ({e}); using DDL fallback"))?;
     let _ = client.batch_execute("SET statement_timeout = 2000");
 
     let table_rows = client
@@ -1756,21 +2381,7 @@ fn fetch_live_postgres(dsn: &str) -> Result<Vec<TableSpec>, String> {
     }
 
     let col_rows = client
-        .query(
-            "SELECT c.table_name::text,
-                    c.ordinal_position::bigint,
-                    c.column_name::text,
-                    c.data_type::text,
-                    c.is_nullable::text,
-                    c.column_default::text,
-                    COALESCE(pg_catalog.col_description(cls.oid, c.ordinal_position::int), '')::text
-             FROM information_schema.columns c
-             LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema
-             LEFT JOIN pg_catalog.pg_class cls ON cls.relnamespace = n.oid AND cls.relname = c.table_name
-             WHERE c.table_schema = COALESCE(current_schema(), 'public')
-             ORDER BY c.table_name, c.ordinal_position",
-            &[],
-        )
+        .query(PG_COLUMNS_METADATA_SQL, &[])
         .map_err(|e| format!("PostgreSQL columns query failed: {e}"))?;
 
     for row in col_rows {
@@ -1930,41 +2541,53 @@ fn fetch_live_sqlite(cfg: &CompiledConfig, dsn: &str) -> Result<Vec<TableSpec>, 
     Ok(tables)
 }
 
-fn count_table_references_in_worktree(
+fn count_table_references_from_store(
     cfg: &CompiledConfig,
+    store: &Store,
     table_names: &[String],
-) -> HashMap<String, usize> {
+) -> Result<HashMap<String, usize>, SchemaIngestError> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     if table_names.is_empty() {
-        return counts;
+        return Ok(counts);
     }
-    let known: HashSet<String> = table_names.iter().map(|t| t.to_ascii_lowercase()).collect();
 
-    let Ok(entries) = walk_worktree_entries(cfg) else {
-        return counts;
-    };
-
-    for entry in entries {
-        let rel = &entry.rel_path;
-        if rel.to_ascii_lowercase().ends_with(".sql") || !is_source_code_for_diff(cfg, rel) {
-            continue;
+    let mut unique_names: BTreeSet<String> = BTreeSet::new();
+    for name in table_names {
+        let lower = name.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            unique_names.insert(lower);
         }
-        let Ok(bytes) = fs::read(&entry.abs_path) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        let mut matched_in_file: HashSet<String> = HashSet::new();
-        for cap in IDENT_WORD_RE.captures_iter(&text) {
-            let word_lower = cap[1].to_ascii_lowercase();
-            if known.contains(&word_lower) {
-                matched_in_file.insert(word_lower);
+    }
+    if unique_names.is_empty() {
+        return Ok(counts);
+    }
+
+    let names: Vec<String> = unique_names.into_iter().collect();
+    for chunk in names.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT DISTINCT r.target_lower, w.file_path
+             FROM blob_refs r
+             JOIN worktree_stat_cache w ON w.blob_sha = r.blob_sha
+             WHERE r.target_lower IN ({placeholders})"
+        );
+        let mut stmt = store.conn().prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (target_lower, file_path) = row?;
+            if file_path.to_ascii_lowercase().ends_with(".sql")
+                || cfg.is_excluded(&file_path)
+                || !is_source_code_for_diff(cfg, &file_path)
+            {
+                continue;
             }
-        }
-        for tbl in matched_in_file {
-            *counts.entry(tbl).or_insert(0) += 1;
+            *counts.entry(target_lower).or_insert(0) += 1;
         }
     }
-    counts
+
+    Ok(counts)
 }
 
 pub fn compute_norm_col_hash(col: &ColumnSpec) -> String {

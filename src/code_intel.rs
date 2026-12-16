@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 
 use ignore::WalkBuilder;
@@ -15,7 +16,22 @@ use tree_sitter::{Language, Node, Parser};
 use crate::config::{normalize_rel_path, sanitize_repo_rel_path, CompiledConfig};
 use crate::store::{Store, StoreError};
 
-pub const PARSER_VER: i64 = 2;
+pub const PARSER_VER: i64 = 3;
+
+static SNAKE_REF_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b").expect("valid regex"));
+static SQL_STMT_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:SELECT|INSERT|UPDATE|DELETE|TRUNCATE|CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+|TEMP\s+)?TABLE|ALTER\s+(?:IGNORE\s+)?TABLE|DROP\s+(?:TEMPORARY\s+|TEMP\s+)?TABLE)\b",
+    )
+    .expect("valid regex")
+});
+static SQL_STRING_TABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\b(?:TRUNCATE(?:\s+TABLE)?|FROM|JOIN|INTO|UPDATE|TABLE)\s+(?:ONLY\s+)?(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?:[`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?\s*\.\s*)?[`"\[]?([A-Za-z_][A-Za-z0-9_]*)[`"\]]?"#,
+    )
+    .expect("valid regex")
+});
 
 #[derive(Debug, Error)]
 pub enum CodeIntelError {
@@ -2409,7 +2425,6 @@ fn collect_non_comment_leaves(node: Node<'_>, source: &[u8], out: &mut Vec<Strin
 fn extract_ts_refs(root: Node<'_>, source: &[u8], symbols: &[BlobSymbol]) -> Vec<BlobRef> {
     let mut refs = Vec::new();
     let mut seen: BTreeSet<(String, String, i64, bool)> = BTreeSet::new();
-    let snake_re = Regex::new(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b").expect("valid regex");
 
     // Sort symbols by span length ascending, preferring Callable over Container on equal spans.
     let mut scopes: Vec<&BlobSymbol> = symbols
@@ -2432,9 +2447,7 @@ fn extract_ts_refs(root: Node<'_>, source: &[u8], symbols: &[BlobSymbol]) -> Vec
         def_lines.insert((sym.start_line, sym.symbol_name.as_str()), true);
     }
 
-    collect_ts_refs_walk(
-        root, source, &scopes, &def_lines, &snake_re, &mut seen, &mut refs,
-    );
+    collect_ts_refs_walk(root, source, &scopes, &def_lines, &mut seen, &mut refs);
     refs
 }
 
@@ -2447,12 +2460,50 @@ fn enclosing_for_line(scopes: &[&BlobSymbol], line_no: i64) -> String {
     String::new()
 }
 
+fn is_sql_noise_keyword(ident: &str) -> bool {
+    matches!(
+        ident.to_ascii_lowercase().as_str(),
+        "select"
+            | "from"
+            | "where"
+            | "set"
+            | "values"
+            | "into"
+            | "join"
+            | "update"
+            | "delete"
+            | "table"
+            | "index"
+            | "dual"
+            | "lateral"
+            | "only"
+            | "if"
+            | "not"
+            | "exists"
+            | "as"
+            | "on"
+            | "using"
+            | "temp"
+            | "temporary"
+            | "or"
+            | "and"
+            | "null"
+            | "default"
+            | "order"
+            | "group"
+            | "having"
+            | "limit"
+            | "union"
+            | "all"
+            | "distinct"
+    )
+}
+
 fn collect_ts_refs_walk(
     node: Node<'_>,
     source: &[u8],
     scopes: &[&BlobSymbol],
     def_lines: &HashMap<(i64, &str), bool>,
-    snake_re: &Regex,
     seen: &mut BTreeSet<(String, String, i64, bool)>,
     out: &mut Vec<BlobRef>,
 ) {
@@ -2502,17 +2553,40 @@ fn collect_ts_refs_walk(
         kind,
         "string_content"
             | "string_fragment"
+            | "multiline_string_fragment"
             | "interpreted_string_literal_content"
+            | "raw_string_literal_content"
+            | "string_literal_content"
+            | "raw_string_content"
+            | "template_string"
+            | "verbatim_string_literal"
+            | "interpreted_string_literal"
+            | "raw_string_literal"
             | "string_literal"
             | "string"
     ) {
         if let Ok(text) = node.utf8_text(source) {
             let enclosing = enclosing_for_line(scopes, line_no);
-            for cap in snake_re.captures_iter(text) {
+            for cap in SNAKE_REF_RE.captures_iter(text) {
                 if let Some(m) = cap.get(1) {
                     let ident = m.as_str();
                     if is_significant_ident(ident) {
                         push_unique_ref(ident, enclosing.clone(), line_no, false, seen, out);
+                    }
+                }
+            }
+            if SQL_STMT_HINT_RE.is_match(text) {
+                let normalized_sql: std::borrow::Cow<'_, str> = if text.contains('\\') {
+                    std::borrow::Cow::Owned(text.replace("\\\"", "\"").replace("\\'", "'"))
+                } else {
+                    std::borrow::Cow::Borrowed(text)
+                };
+                for cap in SQL_STRING_TABLE_RE.captures_iter(&normalized_sql) {
+                    if let Some(m) = cap.get(1) {
+                        let ident = m.as_str();
+                        if is_significant_ident(ident) && !is_sql_noise_keyword(ident) {
+                            push_unique_ref(ident, enclosing.clone(), line_no, false, seen, out);
+                        }
                     }
                 }
             }
@@ -2524,7 +2598,7 @@ fn collect_ts_refs_walk(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_ts_refs_walk(child, source, scopes, def_lines, snake_re, seen, out);
+        collect_ts_refs_walk(child, source, scopes, def_lines, seen, out);
     }
 }
 
