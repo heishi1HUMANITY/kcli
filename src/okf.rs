@@ -1593,6 +1593,24 @@ fn current_head_short_sha(cfg: &CompiledConfig) -> Option<String> {
     }
 }
 
+fn resolve_ref_short_sha(cfg: &CompiledConfig, rev: &str) -> Option<String> {
+    code_intel::validate_git_rev(rev).ok()?;
+    let verify_arg = format!("{rev}^{{commit}}");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&cfg.repo_root)
+        .args(["rev-parse", "--short=7", "--verify", &verify_arg])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
 fn build_code_candidate_paths(cfg: &CompiledConfig, raw_path: &str) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(norm) = sanitize_repo_rel_path(raw_path) {
@@ -1625,7 +1643,10 @@ fn resolve_source_uri(
             "missing URI scheme in `{trimmed}`"
         )));
     };
-    let commit_short = current_head_short_sha(cfg);
+    let commit_short = match git_ref {
+        Some(rev) => resolve_ref_short_sha(cfg, rev),
+        None => current_head_short_sha(cfg),
+    };
 
     match scheme.to_ascii_lowercase().as_str() {
         "http" | "https" => Ok(SourceResolve::ExternalUrl),
@@ -3332,31 +3353,73 @@ pub fn anchor_concepts(
     discover: bool,
     refresh_hashes: bool,
 ) -> Result<MutationOutcome, OkfError> {
+    let target_pairs: Vec<(String, Option<String>)> = if targets.is_empty() {
+        let _ = ensure_bundle_dir_safe(cfg)?;
+        let (list, _, _) = scan_bundle_concepts(cfg);
+        list.into_iter().map(|c| (c.concept_id, None)).collect()
+    } else {
+        targets.iter().map(|t| (t.clone(), None)).collect()
+    };
+    anchor_concepts_with_refs(cfg, store, &target_pairs, discover, refresh_hashes, true)
+}
+
+/// Auto-discover backtick references and populate unhashed anchors for migrated concepts without
+/// overwriting any existing non-empty `x-kcli-hash` (resolving against optional historical baseline).
+pub fn anchor_migrated_concepts(
+    cfg: &CompiledConfig,
+    store: &Store,
+    targets_with_refs: &[(String, Option<String>)],
+) -> Result<MutationOutcome, OkfError> {
+    anchor_concepts_with_refs(cfg, store, targets_with_refs, true, false, false)
+}
+
+fn resolve_with_optional_baseline(
+    cfg: &CompiledConfig,
+    store: &Store,
+    uri: &str,
+    baseline_ref: Option<&str>,
+) -> Result<Option<(String, Option<String>)>, OkfError> {
+    if let Some(rev) = baseline_ref {
+        if let SourceResolve::Resolved {
+            hash, commit_short, ..
+        } = resolve_source_uri(cfg, store, uri, Some(rev))?
+        {
+            return Ok(Some((hash, commit_short)));
+        }
+    }
+    match resolve_source_uri(cfg, store, uri, None)? {
+        SourceResolve::Resolved {
+            hash, commit_short, ..
+        } => Ok(Some((hash, commit_short))),
+        _ => Ok(None),
+    }
+}
+
+fn anchor_concepts_with_refs(
+    cfg: &CompiledConfig,
+    store: &Store,
+    targets_with_refs: &[(String, Option<String>)],
+    discover: bool,
+    refresh_hashes: bool,
+    write_log: bool,
+) -> Result<MutationOutcome, OkfError> {
     let _ = ensure_bundle_dir_safe(cfg)?;
     let do_refresh = refresh_hashes || !discover;
-    let target_ids: Vec<(String, PathBuf)> = if targets.is_empty() {
-        let (list, _, _) = scan_bundle_concepts(cfg);
-        list.into_iter()
-            .map(|c| (c.concept_id, c.abs_path))
-            .collect()
-    } else {
-        let mut v = Vec::new();
-        for t in targets {
-            let cid = normalize_concept_arg(cfg, t, false)?;
-            let p = concept_abs_path(cfg, &cid)?;
-            if !p.is_file() {
-                return Err(OkfError::NotFound(cid));
-            }
-            v.push((cid, p));
+    let mut target_ids: Vec<(String, PathBuf, Option<String>)> = Vec::new();
+    for (t, baseline_ref) in targets_with_refs {
+        let cid = normalize_concept_arg(cfg, t, false)?;
+        let p = concept_abs_path(cfg, &cid)?;
+        if !p.is_file() {
+            return Err(OkfError::NotFound(cid));
         }
-        v
-    };
+        target_ids.push((cid, p, baseline_ref.clone()));
+    }
 
     let mut total_discovered = 0usize;
     let mut total_refreshed = 0usize;
     let mut updated_ids = Vec::new();
 
-    for (cid, abs_path) in target_ids {
+    for (cid, abs_path, baseline_ref) in target_ids {
         let raw = fs::read_to_string(&abs_path)?;
         let FrontmatterSplit::Valid {
             mut mapping,
@@ -3374,33 +3437,36 @@ pub fn anchor_concepts(
 
         let mut changed = false;
 
-        if do_refresh {
-            for item in src_seq.iter_mut() {
-                let Some(smap) = item.as_mapping_mut() else {
-                    continue;
-                };
-                let Some(uri) = yaml_get_str(smap, "resource").map(ToString::to_string) else {
-                    continue;
-                };
-                if let SourceResolve::Resolved {
-                    hash, commit_short, ..
-                } = resolve_source_uri(cfg, store, &uri, None)?
-                {
-                    let prev_hash = yaml_get_str(smap, "x-kcli-hash").map(ToString::to_string);
-                    if prev_hash.as_deref() != Some(hash.as_str()) {
-                        smap.insert(yaml_key("x-kcli-hash"), yaml_key(&hash));
-                        if let Some(c) = commit_short {
-                            smap.insert(yaml_key("x-kcli-commit"), yaml_key(&c));
-                        }
-                        changed = true;
-                    } else if yaml_get_str(smap, "x-kcli-commit").is_none() {
-                        if let Some(c) = commit_short {
-                            smap.insert(yaml_key("x-kcli-commit"), yaml_key(&c));
-                            changed = true;
-                        }
+        for item in src_seq.iter_mut() {
+            let Some(smap) = item.as_mapping_mut() else {
+                continue;
+            };
+            let Some(uri) = yaml_get_str(smap, "resource").map(ToString::to_string) else {
+                continue;
+            };
+            let prev_hash = yaml_get_str(smap, "x-kcli-hash").map(|s| s.trim().to_string());
+            let prev_missing = prev_hash.as_deref().is_none_or(|h| h.is_empty());
+
+            if !do_refresh && !prev_missing {
+                continue;
+            }
+
+            if let Some((hash, commit_short)) =
+                resolve_with_optional_baseline(cfg, store, &uri, baseline_ref.as_deref())?
+            {
+                if prev_hash.as_deref() != Some(hash.as_str()) {
+                    smap.insert(yaml_key("x-kcli-hash"), yaml_key(&hash));
+                    if let Some(c) = commit_short {
+                        smap.insert(yaml_key("x-kcli-commit"), yaml_key(&c));
                     }
-                    total_refreshed += 1;
+                    changed = true;
+                } else if yaml_get_str(smap, "x-kcli-commit").is_none() {
+                    if let Some(c) = commit_short {
+                        smap.insert(yaml_key("x-kcli-commit"), yaml_key(&c));
+                        changed = true;
+                    }
                 }
+                total_refreshed += 1;
             }
         }
 
@@ -3483,11 +3549,14 @@ pub fn anchor_concepts(
                         continue;
                     }
                     anchored.insert_uri(cfg, &uri);
-                    let (hash, commit_short) = match resolve_source_uri(cfg, store, &uri, None)? {
-                        SourceResolve::Resolved {
-                            hash, commit_short, ..
-                        } => (Some(hash), commit_short),
-                        _ => (None, None),
+                    let (hash, commit_short) = match resolve_with_optional_baseline(
+                        cfg,
+                        store,
+                        &uri,
+                        baseline_ref.as_deref(),
+                    )? {
+                        Some((hash, commit_short)) => (Some(hash), commit_short),
+                        None => (None, None),
                     };
                     let mut base_id = slugify_anchor_id(&tok);
                     if base_id.is_empty() {
@@ -3527,7 +3596,7 @@ pub fn anchor_concepts(
     }
 
     let _ = sync_index_md(cfg)?;
-    if !updated_ids.is_empty() {
+    if write_log && !updated_ids.is_empty() {
         let _ = append_log_md(
             cfg,
             "kb anchor",
@@ -4133,9 +4202,10 @@ pub fn write_migrated_concept(
 
     if !mapping.contains_key(yaml_key("generated")) {
         let now_rfc = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let gen_at = req.verified_at_rfc.as_deref().unwrap_or(&now_rfc);
         let mut gen_map = Mapping::new();
         gen_map.insert(yaml_key("by"), yaml_key("kcli/1.0"));
-        gen_map.insert(yaml_key("at"), yaml_key(&now_rfc));
+        gen_map.insert(yaml_key("at"), yaml_key(gen_at));
         mapping.insert(yaml_key("generated"), YamlValue::Mapping(gen_map));
     }
 

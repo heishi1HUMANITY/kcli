@@ -410,7 +410,7 @@ pub fn sync_migrate_legacy(
                 }
             }
 
-            let mut feature_cids = Vec::new();
+            let mut feature_targets: Vec<(String, Option<String>)> = Vec::new();
             for note in feature_notes {
                 let slug = if let Some(existing_slug) = existing_features
                     .by_migrated_from
@@ -436,6 +436,10 @@ pub fn sync_migrate_legacy(
                     push_unique_term(&mut aliases, t);
                 }
 
+                let baseline_ref = note.verified_at_rfc.as_deref().and_then(|v_rfc| {
+                    resolve_legacy_baseline_commit(&cfg, &store, note.ref_branch.as_deref(), v_rfc)
+                });
+
                 match write_migrated_concept(
                     &cfg,
                     MigratedConceptRequest {
@@ -454,12 +458,12 @@ pub fn sync_migrate_legacy(
                     Ok(MigrateWriteOutcome::Created) => {
                         features_created += 1;
                         concept_ids.push(cid.clone());
-                        feature_cids.push(cid);
+                        feature_targets.push((cid, baseline_ref));
                     }
                     Ok(MigrateWriteOutcome::Updated) => {
                         features_updated += 1;
                         concept_ids.push(cid.clone());
-                        feature_cids.push(cid);
+                        feature_targets.push((cid, baseline_ref));
                     }
                     Ok(MigrateWriteOutcome::SkippedExistingNative) => {
                         skipped_files.push(cid);
@@ -470,8 +474,8 @@ pub fn sync_migrate_legacy(
                 }
             }
 
-            let sources_discovered = if !feature_cids.is_empty() {
-                okf::anchor_concepts(&cfg, &store, &feature_cids, true, false)?.discovered_count
+            let sources_discovered = if !feature_targets.is_empty() {
+                okf::anchor_migrated_concepts(&cfg, &store, &feature_targets)?.discovered_count
             } else {
                 0
             };
@@ -501,6 +505,52 @@ pub fn sync_migrate_legacy(
     }
 }
 
+fn resolve_legacy_baseline_commit(
+    cfg: &CompiledConfig,
+    store: &Store,
+    ref_branch: Option<&str>,
+    verified_at_rfc: &str,
+) -> Option<String> {
+    let cutoff = if let Some(date_prefix) = verified_at_rfc.strip_suffix("T00:00:00Z") {
+        format!("{date_prefix}T23:59:59Z")
+    } else {
+        verified_at_rfc.to_string()
+    };
+
+    let target_rev = ref_branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && crate::code_intel::validate_git_rev(b).is_ok())
+        .unwrap_or("HEAD");
+
+    let before_arg = format!("--before={cutoff}");
+    if let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&cfg.repo_root)
+        .args(["rev-list", "-n", "1", &before_arg, target_rev, "--"])
+        .output()
+    {
+        if out.status.success() {
+            let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !sha.is_empty() {
+                return Some(sha);
+            }
+        }
+    }
+
+    store
+        .conn()
+        .query_row(
+            "SELECT commit_sha
+             FROM commits
+             WHERE is_reachable = 1 AND author_date <= ?1
+             ORDER BY author_date DESC, commit_sha ASC
+             LIMIT 1",
+            [&cutoff],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+}
+
 fn validate_explicit_from_dir(
     start_dir: &Path,
     raw_repo_root: &Path,
@@ -524,31 +574,13 @@ fn validate_explicit_from_dir(
         canon_start.join(dir)
     };
 
-    let sys_tmp = std::env::temp_dir();
     let mut clean_abs = PathBuf::new();
     for comp in abs_raw.components() {
         match comp {
             Component::Prefix(pfx) => clean_abs.push(pfx.as_os_str()),
             Component::RootDir => clean_abs.push(comp.as_os_str()),
             Component::CurDir => {}
-            Component::Normal(seg) => {
-                clean_abs.push(seg);
-                let allowed_ancestor = (sys_tmp.starts_with(&clean_abs)
-                    && clean_abs != Path::new("/"))
-                    || raw_repo_root.starts_with(&clean_abs)
-                    || canon_repo_root.starts_with(&clean_abs)
-                    || (dir.is_relative() && canon_start.starts_with(&clean_abs));
-                if !allowed_ancestor {
-                    if let Ok(meta) = fs::symlink_metadata(&clean_abs) {
-                        if meta.file_type().is_symlink() {
-                            return Err(EngineError::Runtime(format!(
-                                "refusing symlinked `--from` directory `{}`",
-                                dir.display()
-                            )));
-                        }
-                    }
-                }
-            }
+            Component::Normal(seg) => clean_abs.push(seg),
             Component::ParentDir => {
                 if !clean_abs.pop() {
                     return Err(EngineError::Runtime(format!(
@@ -574,8 +606,13 @@ fn validate_explicit_from_dir(
             )));
         }
     }
+    let repo_alias_escape = clean_abs.ancestors().skip(1).any(|anc| {
+        anc.canonicalize().ok().as_deref() == Some(canon_repo_root)
+            && has_symlink_escape(anc, &clean_abs)
+    });
     if has_symlink_escape(raw_repo_root, &clean_abs)
         || has_symlink_escape(canon_repo_root, &clean_abs)
+        || repo_alias_escape
     {
         return Err(EngineError::Runtime(format!(
             "refusing symlinked `--from` directory `{}`",
@@ -1136,29 +1173,63 @@ fn merge_glossary_entry(existing: &mut Vec<GlossaryEntry>, incoming: GlossaryEnt
         candidate_keys.insert(a.to_ascii_lowercase());
     }
 
-    for entry in existing.iter_mut() {
-        let matched = candidate_keys.contains(&entry.canonical.to_ascii_lowercase())
-            || entry
-                .aliases
-                .iter()
-                .any(|a| candidate_keys.contains(&a.to_ascii_lowercase()));
-        if matched {
-            push_unique_term(&mut entry.aliases, &incoming.canonical);
-            for a in &incoming.aliases {
-                push_unique_term(&mut entry.aliases, a);
-            }
-            if entry.description.is_none() {
-                entry.description = incoming.description;
-            }
-            for s in incoming.sources {
-                if !entry.sources.contains(&s) {
-                    entry.sources.push(s);
+    let matched_indices: Vec<usize> = existing
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            let matched = candidate_keys.contains(&entry.canonical.to_ascii_lowercase())
+                || entry
+                    .aliases
+                    .iter()
+                    .any(|a| candidate_keys.contains(&a.to_ascii_lowercase()));
+            matched.then_some(idx)
+        })
+        .collect();
+
+    if matched_indices.is_empty() {
+        existing.push(incoming);
+        return;
+    }
+
+    let primary_idx = matched_indices[0];
+    let removed_rev: Vec<GlossaryEntry> = matched_indices[1..]
+        .iter()
+        .copied()
+        .rev()
+        .map(|idx| existing.remove(idx))
+        .collect();
+
+    let primary = &mut existing[primary_idx];
+    let merge_into = |target: &mut GlossaryEntry, other: GlossaryEntry| {
+        push_unique_term(&mut target.aliases, &other.canonical);
+        for a in &other.aliases {
+            push_unique_term(&mut target.aliases, a);
+        }
+        if let Some(d) = other.description {
+            let d_t = d.trim();
+            if !d_t.is_empty() {
+                match target.description.as_mut() {
+                    None => target.description = Some(d_t.to_string()),
+                    Some(prev) => {
+                        if !prev.eq_ignore_ascii_case(d_t) && !prev.contains(d_t) {
+                            prev.push_str(" / ");
+                            prev.push_str(d_t);
+                        }
+                    }
                 }
             }
-            return;
         }
+        for s in other.sources {
+            if !target.sources.contains(&s) {
+                target.sources.push(s);
+            }
+        }
+    };
+
+    merge_into(primary, incoming);
+    for other in removed_rev.into_iter().rev() {
+        merge_into(primary, other);
     }
-    existing.push(incoming);
 }
 
 fn slugify_ascii(raw: &str) -> String {
