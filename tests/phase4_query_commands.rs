@@ -714,8 +714,9 @@ fn test_kcli_brief_vertical_slice_idf_cochange_pmi_db_fallback_and_budget() {
     assert_eq!(stale_brief.status.code(), Some(0));
     let stale_txt = String::from_utf8_lossy(&stale_brief.stdout);
     assert!(
-        stale_txt.contains("STALE: [^expire]") && stale_txt.contains("modified by PROJ-700"),
-        "expected detailed STALE-ANCHOR badge citing [^expire] and PROJ-700:\n{stale_txt}"
+        stale_txt.contains("STALE: [^expire] modified by PROJ-700 (")
+            && stale_txt.contains(") (human_verified)"),
+        "expected detailed STALE-ANCHOR badge citing [^expire] and balanced parens for PROJ-700:\n{stale_txt}"
     );
 }
 
@@ -1049,6 +1050,33 @@ fn test_kcli_find_all_axes_dedup_agg_funcs_since_not_and_refs_3stages() {
     assert!(
         cross_m_txt.contains("Already shown:"),
         "cross-axis // must surface already_shown_ids:\n{cross_m_txt}"
+    );
+
+    // 2d. `--in refs -n 2` when `4 <= total_hits <= 15` respects `-n 2` and only marks those 2 as `Already shown`
+    let refs_n2 = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "find",
+            "--in",
+            "refs",
+            "-n",
+            "2",
+            "expire_exchange_points // expire_exchange_points",
+            "--json",
+        ])
+        .output()
+        .expect("find refs -n 2 // --json");
+    assert_eq!(refs_n2.status.code(), Some(0));
+    let refs_j: JsonValue = serde_json::from_slice(&refs_n2.stdout).expect("json");
+    let rsq = refs_j["sub_queries"].as_array().unwrap();
+    let r1_lines = rsq[0]["result"]["line_hits"].as_array().unwrap();
+    let r2_lines = rsq[1]["result"]["line_hits"].as_array().unwrap();
+    let r2_already = rsq[1]["already_shown_ids"].as_array().unwrap();
+    assert_eq!(r1_lines.len(), 2);
+    assert_eq!(r2_already.len(), 2);
+    assert!(
+        !r2_lines.is_empty(),
+        "truncated refs hits beyond -n 2 must still render in Q2"
     );
 
     // 3. `--in tickets` dense format, `--funcs` notification, `--since`, `--not`, `--no-files`, `Remaining (K):`

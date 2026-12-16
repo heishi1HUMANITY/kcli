@@ -1916,7 +1916,7 @@ fn find_reverse_okf_concepts(
     sym: &BlobSymbol,
 ) -> Result<Vec<String>, EngineError> {
     let mut stmt = store.conn().prepare(
-        "SELECT s.concept_id, s.resource_uri
+        "SELECT s.concept_id, s.resource_uri, c.file_path
          FROM okf_sources s
          JOIN okf_concepts c ON c.concept_id = s.concept_id
          WHERE LOWER(s.resource_uri) LIKE 'code://%'",
@@ -1924,10 +1924,19 @@ fn find_reverse_okf_concepts(
     let mut out = BTreeSet::new();
     let stripped = cfg.strip_display_prefix(file_path);
 
-    for (cid, uri) in stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+    for (cid, uri, fp) in stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
         .flatten()
     {
+        if cfg.is_excluded(&fp) {
+            continue;
+        }
         let rest = uri.trim().split_once("://").map(|x| x.1).unwrap_or("");
         let (rpath, rsym) = match rest.split_once('#') {
             Some((p, s)) => (normalize_rel_path(p), Some(s.trim())),

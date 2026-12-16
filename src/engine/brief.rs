@@ -335,7 +335,8 @@ fn summarize_okf_issue(code: &str, msg: &str, tier: &str) -> String {
     match code {
         "STALE-ANCHOR" | "STALE" => {
             let detail = if let Some(idx) = before_cite.find("modified by ") {
-                before_cite[idx..].trim_end_matches(')').trim()
+                let raw = before_cite[idx..].trim();
+                raw.strip_suffix(')').unwrap_or(raw).trim()
             } else if before_cite.contains("UNCOMMITTED") {
                 "UNCOMMITTED worktree changes"
             } else {

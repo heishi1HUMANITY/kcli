@@ -1033,10 +1033,14 @@ fn run_refs_axis(
     };
 
     if stage == "lines" {
-        let cap = if total_hits <= 15 || req.all {
+        let cap = if req.all {
             usize::MAX
         } else {
-            req.limit.unwrap_or(cfg.raw.limits.default_list_limit)
+            req.limit.unwrap_or(if total_hits <= 15 {
+                usize::MAX
+            } else {
+                cfg.raw.limits.default_list_limit
+            })
         };
         let mut line_hits = Vec::new();
         for h in raw_hits {
