@@ -1,2 +1,35 @@
 # kcli
-Fast, stack-agnostic codebase research &amp; OKF v0.3 knowledge CLI for AI coding agents
+
+AI コーディングエージェントが少ない往復（ターン）と少ないトークンでコードベースを調査し、得られた知見を **Open Knowledge Format (OKF) v0.3** として蓄積・鮮度検証するための、言語・フレームワーク非依存 CLI ツール。
+
+詳細なアーキテクチャおよび実装仕様は **[`docs/SPEC.md`](docs/SPEC.md)** を参照してください。
+
+---
+
+## 特徴
+
+- **初動1往復の縦串ブリーフィング (`kcli brief`):** 1回のコマンド実行で「OKFナレッジ・起点/中核コード・DBスキーマ・本丸/直近チケット」の縦串マップと、コミット履歴から自動学習した「自然言語 ↔ コード識別子」共起ブリッジを返却。
+- **言語・FW非依存のコード解析:** Tree-sitter 共通シンボル抽象（未対応言語は字句フォールバック）＋ 参照グラフトポロジ（Caller IDF）＋ 宣言的プロファイル（[`kcli.toml.example`](kcli.toml.example)）により任意のアーキテクチャに適応。
+- **OKF v0.3 ネイティブ & ピンポイント鮮度検証 (`kcli kb`):** 知識の正本をポータブルな OKF v0.3 Markdown バンドルとして管理し、`x-kcli-*` 拡張アンカーハッシュにより関数やカラム変更時に該当段落だけをピンポイントで鮮度警告。
+- **メカニズムとポリシーの分離:** CLI 側は書き込み制限や隔離フォルダを持たず自由な知識還元を可能にし、権限制御や自動フック（Read / Post-Edit）は各ユーザーのエージェントハーネス側に委ねる設計。
+- **高速・ローカル完結の単一バイナリ:** Rust + SQLite (WAL / FTS5) による外部通信ゼロ・ランタイム依存ゼロの単一バイナリ構成。リベース安全な差分インデックス更新によりコミット直後も数十ミリ秒で応答。
+
+---
+
+## コマンド一覧
+
+| コマンド | 用途 |
+| --- | --- |
+| `kcli brief <語...>` | **【初動調査】** OKF知識・起点/中核コード・データスキーマ・重要履歴を1画面で縦串要約 |
+| `kcli inspect <対象...>` | **【深掘り】** OKF Concept・シンボル・ファイル・DBテーブル・チケットIDを自動判別して一括詳細表示（1-hop Call Graph & Blame 統合） |
+| `kcli find <語...>` | **【網羅検索・集計】** `--in tickets\|refs\|symbols\|db\|docs\|okf` による軸別検索およびホットスポット集計（`--agg`） |
+| `kcli kb <subcommand>` | **【知識蓄積・検証】** OKF v0.3 の作成更新（`write`）、アンカー付与（`anchor`）、同義語管理（`alias`）、鮮度検査（`check`）、共有パック（`pack` / `import`） |
+| `kcli sync [--full\|--status]` | **【管理】** インデックス状態の診断・強制フル再構築（通常はクエリ時に自動差分同期） |
+
+---
+
+## ドキュメント・タスク管理
+
+- **詳細設計書:** [`docs/SPEC.md`](docs/SPEC.md)
+- **設定サンプル:** [`kcli.toml.example`](kcli.toml.example)
+- **実装ロードマップ:** GitHub Issues / Milestones でフェーズ別に管理しています。

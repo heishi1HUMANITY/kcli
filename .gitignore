@@ -1,0 +1,13 @@
+# Rust build artifacts
+/target/
+
+# Local SQLite caches & lock files
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.lock
+.kcli/
+
+# Environment & OS files
+.env
+.DS_Store

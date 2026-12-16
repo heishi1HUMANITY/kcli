@@ -1,0 +1,45 @@
+# kcli.toml — Declarative Project Profile Example
+
+[project]
+name = "app-server"
+index_path = ".git/kcli/index.sqlite"
+okf_bundle = "knowledge"
+
+[paths]
+exclude = ["vendor/**", "node_modules/**", "**/generated/**", "secrets/**"]
+strip_prefixes = ["src/", "internal/app/"]
+
+[roles.code]
+entrypoint = ["**/handler/**", "**/controller/**", "**/batch/**", "**/cmd/**"]
+test       = ["**/*_test.*", "**/tests/**", "**/*.spec.*"]
+
+[roles.data]
+master = ["mst_*", "master_*"]
+state  = ["user_*", "account_*"]
+
+[history]
+ticket_patterns = ["(?i)\\b([A-Z][A-Z0-9_]+-\\d+)\\b"]
+pr_merge_pattern = "(?i)(?:Merge pull request #|\\(#)(\\d+)\\)?"
+parent_ticket_pattern = "(?i)parent(?:_ticket)?:\\s*([A-Z][A-Z0-9_]+-\\d+)"
+strip_title_patterns = ["^\\[(?:STG|DEV|PROD)\\]\\s*"]
+release_branches = ["origin/main", "origin/staging", "origin/develop"]
+release_notes_glob = "releases/**/*.md"
+doc_only_globs = ["releases/**", "docs/**", "**/*.md"]
+downstream_branch = "origin/develop"
+
+[[schemas]]
+driver = "mysql"                     # "mysql" | "postgres" | "sqlite" | "ddl_only"
+dsn_env = "KCLI_DB_DSN"
+migrations_dir = "db/migrations"
+
+[[docs]]
+name = "help"
+glob = "public/help/**/*.{html,md}"
+split_headings = ["h2", "h3", "h4"]
+
+[limits]
+default_list_limit = 20
+tail_ids_limit = 100
+max_okf_concept_chars = 9000
+max_indexed_ticket_body_chars = 20000
+max_commit_functions_tracked = 60
