@@ -42,9 +42,9 @@ pub fn probe_sync_in_progress(lock_path: &Path) -> bool {
     let Ok(file) = File::open(lock_path) else {
         return false;
     };
-    match file.try_lock_shared() {
+    match FileExt::try_lock_shared(&file) {
         Ok(()) => {
-            let _ = file.unlock();
+            let _ = FileExt::unlock(&file);
             false
         }
         Err(err) if is_would_block(&err) => true,
