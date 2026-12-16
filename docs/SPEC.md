@@ -1,24 +1,24 @@
-# 次世代エージェント向け調査・知識基盤 CLI (`kcli`) 詳細設計書（v1.0）
+# Next-Generation Agent Investigation & Knowledge CLI (`kcli`) Specification (v1.0)
 
 ---
 
-## 1. 設計方針と確定スコープ
+## 1. Design Principles and Confirmed Scope
 
-本仕様書は、AI コーディングエージェント向けの調査・知識蓄積 CLI `kcli` のアーキテクチャおよび実装仕様を定める。「省トークン・残りID全列挙による再検索抑止・次の一手案内・対象リポジトリ／DB非改変」の原則を守りつつ、初動調査の往復数・知識蓄積サイクル・言語非依存性・インデックス更新速度を最適化する。
+This specification defines the architecture and implementation contract for `kcli`, an investigation and knowledge-management CLI for AI coding agents. While preserving token efficiency, full listing of remaining IDs to prevent redundant searches, next-step guidance, and strict read-only handling of target repositories and databases, `kcli` optimizes initial orientation turns, knowledge feedback loops, language agnosticism, and incremental index updates.
 
 > [!IMPORTANT]
-> **コアアーキテクチャ原則**
-> 1. **初動1往復主義と5コマンド体系:** **`brief` / `inspect` / `find` / `kb` / `sync`** の5コマンド体系により、初動の横断把握からピンポイント深掘り・知識還元までを最小往復で完結させる。
-> 2. **言語・アーキテクチャ・FW非依存のコア:** Tree-sitter 共通シンボル抽象（未対応言語は字句フォールバック）＋ 参照グラフトポロジ推定 ＋ 宣言的プロファイル（`kcli.toml`）により、特定言語やフレームワークの前提をハードコードしない。
-> 3. **対象データアダプタ:** Git履歴（コミット・PR・リリース説明）、ソースコード、RDBスキーマ（`information_schema` ＋ SQLマイグレーション／リリースSQL）、製品文書（HTML / Markdown）、および知識バンドル（OKF v0.3）の5領域を標準対象とする。
-> 4. **エージェントによる自由な知識書き込み（メカニズムとポリシーの分離）:** 知識フォーマットに **Open Knowledge Format (OKF) v0.3** を採用する。CLI 側は隔離フォルダや承認ロックなどの書き込み制限を一切設けず、エージェントが自由に知識を作成・更新・アンカー付与できる仕組みを提供する。書き込み許可・フック実行・レビュー強制などの制御は**各ユーザーのエージェントハーネス側**に委ねる。
-> 5. **完全ステートレス・ローカル完結・将来サーバー化対応:** セッション記憶による暗黙省略を廃止し常に冪等な出力を返す。外部通信ゼロでローカル単一バイナリとして高速動作しつつ、Engine 層を分離して将来のインデックス同期やセルフホストサーバー化（`serve`）に対応する。
+> **Core Architectural Principles**
+> 1. **1-Turn Orientation & 5-Command System:** Five commands — **`brief` / `inspect` / `find` / `kb` / `sync`** — cover initial cross-cutting orientation, pinpoint deep dives, and knowledge upkeep in minimal turns.
+> 2. **Language-, Architecture-, and Framework-Agnostic Core:** Combines Tree-sitter common symbol abstraction (with lexical fallback for unsupported languages), reference-graph topology inference, and declarative project profiles (`kcli.toml`) without hardcoding language or framework assumptions.
+> 3. **Five Standard Data Adapters:** Git history (commits, PRs, release notes), source code, RDB schemas (`information_schema` + SQL migrations / release SQL), product documentation (HTML / Markdown), and knowledge bundles (OKF v0.3).
+> 4. **Unrestricted Agent Knowledge Writes (Mechanism vs. Policy Separation):** Adopts **Open Knowledge Format (OKF) v0.3**. The CLI imposes no quarantine folders or approval locks, allowing agents to freely create, update, and anchor knowledge. Write permissions, hooks, and review gates are delegated to **each user's agent harness**.
+> 5. **Stateless, Local-First, Future Server-Ready:** Eliminates implicit session-based omission so outputs are always idempotent. Runs locally as a fast single binary with zero external network calls, while isolating the `engine` layer so future index sync or self-hosted server (`serve`) modes can expose it directly.
 
 ---
 
-## 2. システム全体構成とモジュール分割
+## 2. System Architecture and Module Boundaries
 
-実装言語には、SQLite（FTS5込み）と Tree-sitter 各言語パーサを外部依存ゼロの**単一静的バイナリ**として配布でき、ワンショット起動が数ミリ秒で完了する **Rust** を採用する。
+`kcli` is implemented in **Rust**, enabling distribution as a **single static binary** with bundled SQLite (including FTS5) and Tree-sitter parsers, zero runtime dependencies, and millisecond-level one-shot startup.
 
 ```mermaid
 flowchart TB
@@ -69,71 +69,71 @@ flowchart TB
     Toml --> Indexer
 ```
 
-### モジュール責務一覧
+### Module Responsibilities
 
-| モジュール | 主な責務 |
+| Module | Primary Responsibilities |
 | --- | --- |
-| `config` | `kcli.toml` の読み込み、デフォルト値補完、除外パス（`globset`）・ロール分類ルールのコンパイル |
-| `store` | SQLite 接続管理（WAL、`busy_timeout`）、排他ロック（`flock`）、マイグレーション、カスタムトークナイザ |
-| `code_intel` | Tree-sitter による5プリミティブ抽出、字句フォールバック、正規化シンボルハッシュ算出、作業ツリー／`--ref` Blob 解決 |
-| `git_ingest` | ブランチ署名判定、リベース安全な差分コミット取り込み、`patch_id` 重複排除、リリース説明マージ、チケット集計 |
-| `schema_ingest` | Live DB（MySQL / PostgreSQL / SQLite）の `information_schema` 取得、SQL DDL 静的解析、未適用テーブル検出 |
-| `doc_ingest` | HTML（`h2`〜`h4`）および Markdown 見出し単位のセクション分割と正規化ハッシュ算出 |
-| `okf` | OKF v0.3 フロントマターのロスレス読み書き（未知キー保持）、脚注アンカー解決、`index.md` / `log.md` 更新、4層鮮度検査 |
-| `cooccur` | チケット語彙と変更識別子トークンの共起頻度・PMI 算出、クエリ自動拡張 |
-| `engine` | `brief` / `inspect` / `find` / `kb` / `sync` の入出力DTO処理（将来の HTTP / MCP `serve` モードはこの層を直接公開する） |
-| `format` | トークン予算制御、パス短縮、件名共通接頭辞圧縮、ヒット数に応じた段階的縮退、「次の一手」文字列生成 |
+| `config` | Load `kcli.toml`, apply defaults, compile path exclusion rules (`globset`) and role classifiers |
+| `store` | SQLite connection management (WAL, `busy_timeout`), exclusive locking (`flock`), migrations, custom tokenizer |
+| `code_intel` | Tree-sitter 5-primitive extraction, lexical fallback, normalized symbol hashing, worktree / `--ref` blob resolution |
+| `git_ingest` | Branch signature comparison, rebase-safe incremental commit ingestion, `patch_id` deduplication, release-note merging, ticket aggregation |
+| `schema_ingest` | Live DB (`information_schema`) inspection for MySQL / PostgreSQL / SQLite, static SQL DDL parsing, unapplied-table detection |
+| `doc_ingest` | Section splitting by HTML (`h2`–`h4`) and Markdown headings with normalized section hashing |
+| `okf` | Lossless OKF v0.3 frontmatter read/write (preserving unknown keys), footnote anchor resolution, `index.md` / `log.md` sync, 4-layer staleness verification |
+| `cooccur` | Ticket-vocabulary and changed-identifier co-occurrence counts, PMI scoring, automatic query expansion |
+| `engine` | Transport-agnostic DTO orchestration for `brief` / `inspect` / `find` / `kb` / `sync` (exposed directly by future HTTP / MCP `serve` mode) |
+| `format` | Token-budget control, path prefix stripping, shared subject-prefix compression, hit-count-based progressive degradation, `Next:` hint generation |
 
 ---
 
-## 3. 設定ファイル仕様（`kcli.toml`）
+## 3. Configuration File Specification (`kcli.toml`)
 
-リポジトリルート（または環境変数 `KCLI_CONFIG` 指定パス）に配置する。ファイルが存在しない場合でも Git とコード解析のみでゼロコンフィグ動作する。
+Place `kcli.toml` at the repository root (or specify its path via the `KCLI_CONFIG` environment variable). When absent, `kcli` operates zero-config using Git history and code analysis alone.
 
 ```toml
 [project]
 name = "app-server"
-# インデックス保存先（相対パスはリポジトリ基準。作業ツリーを汚さない .git/ 配下等を推奨）
+# Index path (relative to repo root; placing under .git/ keeps the working tree clean)
 index_path = ".git/kcli/index.sqlite"
-# OKF v0.3 バンドルのディレクトリ（リポジトリ外パスも指定可）
+# OKF v0.3 bundle directory (paths outside the repo are also allowed)
 okf_bundle = "knowledge"
 
 [paths]
-# 完全除外パス（他人のコード、自動生成物、機密・閲覧禁止ファイル — いかなるコマンドでも読まない）
+# Total exclusion globs (vendor, generated, secrets — never read by any command)
 exclude = ["vendor/**", "node_modules/**", "**/generated/**", "secrets/**"]
-# 表示時に省略する頻出ディレクトリ接頭辞
+# Frequently occurring directory prefixes stripped from display paths
 strip_prefixes = ["src/", "internal/app/"]
 
 [roles.code]
-# 任意のアーキテクチャ役割ラベル（brief の見出しと優先度に利用。未定義時は参照グラフの Caller IDF で自動推定）
+# Optional architectural role labels (used for brief headings and ranking; auto-inferred via Caller IDF if omitted)
 entrypoint = ["**/handler/**", "**/controller/**", "**/batch/**", "**/cmd/**"]
 test       = ["**/*_test.*", "**/tests/**", "**/*.spec.*"]
 
 [roles.data]
-# テーブル名に対する任意の役割ラベル（例: マスタ系とステート系の分離）
+# Optional table role labels (e.g. separating master/reference tables from user state tables)
 master = ["mst_*", "master_*"]
 state  = ["user_*", "account_*"]
 
 [history]
-# チケットID抽出用正規表現（キャプチャグループ1をIDとする。一致しないコミットは pr:<番号> または commit:<7桁SHA> として登録）
+# Regex patterns for ticket ID extraction (capture group 1 is the ID; unmatched commits become pr:<num> or commit:<7-hex>)
 ticket_patterns = ["(?i)\\b([A-Z][A-Z0-9_]+-\\d+)\\b"]
 pr_merge_pattern = "(?i)(?:Merge pull request #|\\(#)(\\d+)\\)?"
 parent_ticket_pattern = "(?i)parent(?:_ticket)?:\\s*([A-Z][A-Z0-9_]+-\\d+)"
-# 題から除去する定型ノイズ（環境名タグ等の正規表現）
+# Boilerplate noise stripped from titles (e.g. environment tags)
 strip_title_patterns = ["^\\[(?:STG|DEV|PROD)\\]\\s*"]
-# リリース説明ファイル（後ろに書いたブランチの内容を優先して上書き）
+# Release-note sources (later branches override earlier ones)
 release_branches = ["origin/main", "origin/staging", "origin/develop"]
 release_notes_glob = "releases/**/*.md"
-# 「コード変更なし（説明のみ）」とみなすファイルパターン
+# Globs treated as doc-only changes (no code changes)
 doc_only_globs = ["releases/**", "docs/**", "**/*.md"]
-# 鮮度チェック（kb check）時に HEAD に加えて先行変更を監視する最下流統合ブランチ（任意）
+# Optional downstream integration branch monitored alongside HEAD during `kb check`
 downstream_branch = "origin/develop"
 
 [[schemas]]
 # driver: "mysql" | "postgres" | "sqlite" | "ddl_only"
 driver = "mysql"
-dsn_env = "KCLI_DB_DSN"              # 未設定・接続失敗時は警告を出し migrations_dir のDDL解析結果を使用
-migrations_dir = "db/migrations"     # CREATE / ALTER / DROP / RENAME を静的解析
+dsn_env = "KCLI_DB_DSN"              # If unset or unreachable, warns and falls back to migrations_dir DDL
+migrations_dir = "db/migrations"     # Static parser for CREATE / ALTER / DROP / RENAME
 
 [[docs]]
 name = "help"
@@ -150,13 +150,13 @@ max_commit_functions_tracked = 60
 
 ---
 
-## 4. 物理データモデルと排他・トークナイズ設計（`index.sqlite`）
+## 4. Physical Data Model, Concurrency, and Tokenization (`index.sqlite`)
 
-### 4.1 接続プラグマと並列実行時の排他制御
+### 4.1 Connection Pragmas and Concurrent Execution Control
 
-エージェントは複数のサブエージェントや並列ツール呼び出し、Read フックを同時に走らせるため、`SQLITE_BUSY` による失敗を起こさない設計とする。
+Because agents run parallel subagents, concurrent tool calls, and read hooks simultaneously, `kcli` is designed to avoid `SQLITE_BUSY` failures:
 
-- **SQLite PRAGMA 設定:**
+- **SQLite PRAGMAs:**
   ```sql
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
@@ -165,15 +165,15 @@ max_commit_functions_tracked = 60
   PRAGMA busy_timeout = 5000;
   PRAGMA foreign_keys = ON;
   ```
-- **差分更新ロック規約（Non-Blocking Read / Single-Writer Sync）:**
-  1. コマンド起動時、`refs_signature`（Git ブランチ先端群のハッシュ）または `okf_mtime_signature` に変化がある場合のみ `.git/kcli/index.lock` に対して非ブロッキング `flock(LOCK_EX | LOCK_NB)` を試行する。
-  2. ロック取得に成功したプロセスのみが差分インデックス更新トランザクションを実行する。
-  3. 他プロセスが更新中（`EWOULDBLOCK`）の場合、最大 3,000ms 共有待機し、タイムアウトしても完了しなければ直前のコミット済み WAL スナップショットを読んで即座にクエリに応答する（冒頭1行に `[info: index sync in progress]` を添える）。
+- **Incremental Sync Locking (Non-Blocking Read / Single-Writer Sync):**
+  1. On startup, only if `refs_signature` (hash of Git branch tips) or `okf_mtime_signature` changed, attempt a non-blocking `flock(LOCK_EX | LOCK_NB)` on `.git/kcli/index.lock`.
+  2. Only the process that acquires the lock runs the incremental index update transaction.
+  3. If another process holds the lock (`EWOULDBLOCK`), wait up to 3,000 ms for it to finish; if still busy, read the latest committed WAL snapshot and answer the query immediately (prepending `[info: index sync in progress]`).
 
-### 4.2 物理 SQLite DDL
+### 4.2 Physical SQLite DDL
 
 ```sql
--- 1. インデックス状態・ブランチ先端管理
+-- 1. Index metadata & branch tips
 CREATE TABLE index_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -184,11 +184,11 @@ CREATE TABLE indexed_refs (
     tip_sha    TEXT NOT NULL
 );
 
--- 2. コミット・チケット履歴
+-- 2. Commit & ticket history
 CREATE TABLE commits (
     commit_sha      TEXT PRIMARY KEY,
-    patch_id        TEXT NOT NULL,          -- 正規化diffハッシュ（cherry-pick / 再適用判定用）
-    ticket_id       TEXT NOT NULL,          -- 実チケットID または pr:<num> / commit:<short_sha>
+    patch_id        TEXT NOT NULL,          -- Normalized diff hash (for cherry-pick / reapply detection)
+    ticket_id       TEXT NOT NULL,          -- Real ticket ID or pr:<num> / commit:<short_sha>
     author_date     TEXT NOT NULL,          -- ISO 8601 (YYYY-MM-DDTHH:MM:SSZ)
     subject         TEXT NOT NULL,
     body            TEXT NOT NULL,
@@ -196,7 +196,7 @@ CREATE TABLE commits (
     commit_kind     TEXT NOT NULL,          -- 'code' | 'doc_only' | 'revert' | 'reapply'
     is_reachable    INTEGER NOT NULL DEFAULT 1,
     changed_files   INTEGER NOT NULL DEFAULT 0,
-    overflow_funcs  INTEGER NOT NULL DEFAULT 0 -- 60関数を超えた場合の超過関数数
+    overflow_funcs  INTEGER NOT NULL DEFAULT 0 -- Count of functions exceeding the 60-function cap
 );
 CREATE INDEX idx_commits_ticket ON commits(ticket_id, author_date);
 CREATE INDEX idx_commits_patch  ON commits(patch_id);
@@ -205,7 +205,7 @@ CREATE TABLE commit_files (
     commit_sha  TEXT NOT NULL REFERENCES commits(commit_sha) ON DELETE CASCADE,
     file_path   TEXT NOT NULL,
     change_type TEXT NOT NULL,              -- 'A' | 'M' | 'D' | 'R'
-    is_sql_doc  INTEGER NOT NULL DEFAULT 0, -- リリース説明添付SQL等
+    is_sql_doc  INTEGER NOT NULL DEFAULT 0, -- Release-note attached SQL, etc.
     PRIMARY KEY (commit_sha, file_path)
 );
 CREATE INDEX idx_commit_files_path ON commit_files(file_path);
@@ -213,11 +213,11 @@ CREATE INDEX idx_commit_files_path ON commit_files(file_path);
 CREATE TABLE commit_symbols (
     commit_sha      TEXT NOT NULL REFERENCES commits(commit_sha) ON DELETE CASCADE,
     file_path       TEXT NOT NULL,
-    symbol_qname    TEXT NOT NULL,          -- Container.Callable または Callable
+    symbol_qname    TEXT NOT NULL,          -- Container.Callable or Callable
     symbol_name     TEXT NOT NULL,
     change_kind     TEXT NOT NULL,          -- 'add' | 'mod' | 'del' | 'rename'
-    added_lines     INTEGER NOT NULL,       -- コメント・空行・括弧のみを除いた実質追加行
-    deleted_lines   INTEGER NOT NULL,       -- 実質削除行
+    added_lines     INTEGER NOT NULL,       -- Effective added lines (excluding comments/blanks/braces-only)
+    deleted_lines   INTEGER NOT NULL,       -- Effective deleted lines
     PRIMARY KEY (commit_sha, file_path, symbol_qname)
 );
 CREATE INDEX idx_commit_symbols_name ON commit_symbols(symbol_name);
@@ -225,12 +225,12 @@ CREATE INDEX idx_commit_symbols_qname ON commit_symbols(file_path, symbol_qname)
 
 CREATE TABLE tickets (
     ticket_id           TEXT PRIMARY KEY,
-    is_synthetic        INTEGER NOT NULL DEFAULT 0, -- 0: 正規チケット, 1: pr:/commit:
-    title               TEXT NOT NULL,              -- 最大220字・重複/環境タグ整理済み
-    summary             TEXT NOT NULL DEFAULT '',   -- 最大300字（リリース説明由来）
-    search_body         TEXT NOT NULL DEFAULT '',   -- 最大20,000字
+    is_synthetic        INTEGER NOT NULL DEFAULT 0, -- 0: real ticket, 1: pr:/commit:
+    title               TEXT NOT NULL,              -- Up to 220 chars, deduplicated & env-tag stripped
+    summary             TEXT NOT NULL DEFAULT '',   -- Up to 300 chars (from release notes)
+    search_body         TEXT NOT NULL DEFAULT '',   -- Up to 20,000 chars
     parent_ticket_id    TEXT,
-    release_targets     TEXT NOT NULL DEFAULT '',   -- カンマ区切り
+    release_targets     TEXT NOT NULL DEFAULT '',   -- Comma-separated
     pr_numbers          TEXT NOT NULL DEFAULT '',
     first_date          TEXT NOT NULL,
     last_date           TEXT NOT NULL,
@@ -241,7 +241,7 @@ CREATE TABLE tickets (
 CREATE INDEX idx_tickets_parent ON tickets(parent_ticket_id);
 CREATE INDEX idx_tickets_last_date ON tickets(last_date DESC);
 
--- 3. コード解析キャッシュ（Git Blob SHA 単位の不変キャッシュ ＋ 作業ツリー stat マップ）
+-- 3. Code analysis cache (immutable per Git Blob SHA + worktree stat map)
 CREATE TABLE blob_meta (
     blob_sha        TEXT PRIMARY KEY,
     lang            TEXT NOT NULL,
@@ -261,10 +261,10 @@ CREATE TABLE blob_symbols (
     symbol_name     TEXT NOT NULL,
     kind            TEXT NOT NULL,          -- 'container' | 'callable' | 'value'
     start_line      INTEGER NOT NULL,
-    doc_start_line  INTEGER NOT NULL,       -- 直前ドキュメントコメントを含む開始行
+    doc_start_line  INTEGER NOT NULL,       -- Start line including preceding doc comment
     end_line        INTEGER NOT NULL,
     signature       TEXT NOT NULL,
-    norm_ast_hash   TEXT NOT NULL,          -- 16桁hex（正規化トークンSHA-256先頭64bit）
+    norm_ast_hash   TEXT NOT NULL,          -- 16-hex (first 64 bits of normalized token SHA-256)
     PRIMARY KEY (blob_sha, symbol_qname, start_line)
 );
 CREATE INDEX idx_blob_symbols_name ON blob_symbols(symbol_name);
@@ -273,14 +273,14 @@ CREATE TABLE blob_refs (
     blob_sha            TEXT NOT NULL REFERENCES blob_meta(blob_sha) ON DELETE CASCADE,
     target_name         TEXT NOT NULL,
     target_lower        TEXT NOT NULL,
-    enclosing_qname     TEXT NOT NULL DEFAULT '', -- 関数外（トップレベル）は空文字
+    enclosing_qname     TEXT NOT NULL DEFAULT '', -- Empty string for top-level references
     line_no             INTEGER NOT NULL,
     is_definition       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_blob_refs_target ON blob_refs(blob_sha, target_name);
 CREATE INDEX idx_blob_refs_lower  ON blob_refs(blob_sha, target_lower);
 
--- 4. DBスキーマ・DDL変更履歴
+-- 4. DB schema & DDL change history
 CREATE TABLE db_tables (
     table_name      TEXT PRIMARY KEY,
     role_label      TEXT NOT NULL DEFAULT '',   -- 'master' | 'state' | ''
@@ -306,28 +306,28 @@ CREATE TABLE db_columns (
 CREATE TABLE ddl_events (
     table_name      TEXT NOT NULL,
     op_kind         TEXT NOT NULL,              -- 'CREATE' | 'ALTER' | 'DROP' | 'RENAME'
-    source_path     TEXT NOT NULL,              -- マイグレーションまたはリリースSQLパス
+    source_path     TEXT NOT NULL,              -- Migration or release SQL path
     ticket_id       TEXT,
     commit_sha      TEXT,
     event_date      TEXT
 );
 CREATE INDEX idx_ddl_events_table ON ddl_events(table_name);
 
--- 5. 製品文書（ヘルプHTML / Markdown）セクションキャッシュ
+-- 5. Product documentation (HTML / Markdown) section cache
 CREATE TABLE doc_sections (
     section_id      TEXT PRIMARY KEY,           -- '<rel_path>#<heading_slug>'
     doc_name        TEXT NOT NULL,
     file_path       TEXT NOT NULL,
-    heading_path    TEXT NOT NULL,              -- 'h2題 > h3題 > h4題'
+    heading_path    TEXT NOT NULL,              -- 'h2 title > h3 title > h4 title'
     start_line      INTEGER NOT NULL,
     end_line        INTEGER NOT NULL,
     body_text       TEXT NOT NULL,
     norm_sec_hash   TEXT NOT NULL
 );
 
--- 6. OKF v0.3 バンドル索引
+-- 6. OKF v0.3 bundle index
 CREATE TABLE okf_concepts (
-    concept_id      TEXT PRIMARY KEY,           -- バンドル相対パス（.md 除く）
+    concept_id      TEXT PRIMARY KEY,           -- Bundle-relative path without .md
     file_path       TEXT NOT NULL,
     mtime_ns        INTEGER NOT NULL,
     concept_type    TEXT NOT NULL,
@@ -353,7 +353,7 @@ CREATE TABLE okf_sources (
     title           TEXT NOT NULL DEFAULT '',
     recorded_hash   TEXT,
     recorded_commit TEXT,
-    cited_lines     TEXT NOT NULL DEFAULT '',   -- 本文中で [^source_id] を参照している行・見出しJSON
+    cited_lines     TEXT NOT NULL DEFAULT '',   -- JSON of headings/lines citing [^source_id] in body
     PRIMARY KEY (concept_id, source_id)
 );
 
@@ -370,7 +370,7 @@ CREATE TABLE alias_groups (
     PRIMARY KEY (term_lower, group_id)
 );
 
--- 7. 自然言語 <-> コード識別子 自動共起辞書（PMI）
+-- 7. Natural-language <-> code-identifier co-occurrence dictionary (PMI)
 CREATE TABLE term_identifier_pmi (
     nl_term         TEXT NOT NULL,
     ident_token     TEXT NOT NULL,
@@ -380,96 +380,95 @@ CREATE TABLE term_identifier_pmi (
 );
 CREATE INDEX idx_pmi_lookup ON term_identifier_pmi(nl_term, pmi_score DESC);
 
--- 8. 統合 FTS5 全文検索テーブル（事前トークナイズ列を使用）
+-- 8. Unified FTS5 full-text search table (pre-tokenized columns)
 CREATE VIRTUAL TABLE fts_all USING fts5(
     entity_kind UNINDEXED,  -- 'okf' | 'ticket' | 'db_table' | 'db_col' | 'doc'
     entity_id   UNINDEXED,
-    title_tok,              -- 重み 8.0
-    alias_tok,              -- 重み 6.0 (tags / aliases / table_name)
-    summary_tok,            -- 重み 4.0 (description / summary / comments)
-    symbol_tok,             -- 重み 3.0 (changed symbols / files / columns)
-    body_tok,               -- 重み 1.0
+    title_tok,              -- Weight 8.0
+    alias_tok,              -- Weight 6.0 (tags / aliases / table_name)
+    summary_tok,            -- Weight 4.0 (description / summary / comments)
+    symbol_tok,             -- Weight 3.0 (changed symbols / files / columns)
+    body_tok,               -- Weight 1.0
     tokenize = 'unicode61 tokenchars ''_'''
 );
 ```
 
-### 4.3 日本語・識別子ハイブリッドトークナイズ仕様（2文字熟語漏れ防止）
+### 4.3 Hybrid CJK & Identifier Tokenization (Preventing Short-Compound Misses)
 
-標準の SQLite `trigram` トークナイザは3文字未満の日本語（例：「石」「天井」「課金」）でインデックスが効かず、また外部形態素辞書（数十MB）は単一バイナリの軽量性を損なう。そのため、`fts_all` 格納時およびクエリ時に以下の軽量決定論トークナイザを通す。
+SQLite's built-in `trigram` tokenizer misses CJK terms shorter than 3 characters, while shipping an external morphological dictionary (tens of MB) would bloat the single binary. Instead, `kcli` applies a lightweight deterministic pre-tokenizer on both indexing and querying of `fts_all`:
 
-1. **ASCII / 識別子トークン:**
-   `camelCase`, `PascalCase`, `snake_case`, 数字境界で分割し、小文字化した「構成単語」と「元の連結語」を両方出力する。
-   - 例: `ExpireExchangePoints` → `expire`, `exchange`, `points`, `expireexchangepoints`
-2. **日本語（CJK）トークン:**
-   漢字・カタカナの連続文字列（および3文字以上のひらがな連続）を抽出し、**1文字の場合は unigram、2文字以上の場合は隣接 bi-gram 列**に変換する。
-   - 登録時: `期間限定天井` → `期間`, `間限`, `限定`, `定天`, `天井`
-   - 検索時: 検索語 `天井` → `"天井"`、`期限切れ` → フレーズ `"期限 限切 切れ"` に変換して FTS5 に投げることで、辞書ゼロで1文字〜長文まで高速・漏れなく一致させる。
-3. **`=word`（英単語境界一致）および大文字小文字区別:**
-   FTS5 で候補を高速抽出した後、メモリ上で元文字列に対して単語境界（前後が ASCII 英数字・`_` でないこと）または大文字小文字一致のポストフィルタを適用する。
+1. **ASCII / Identifier Tokens:**
+   Splits on `camelCase`, `PascalCase`, `snake_case`, and digit boundaries, emitting both the lowercased constituent words and the original concatenated token.
+   - Example: `ExpireExchangePoints` → `expire`, `exchange`, `points`, `expireexchangepoints`
+2. **CJK Tokens:**
+   Extracts contiguous CJK runs (Han/Kanji, Katakana, and Hiragana runs of 3+ chars) and emits a **unigram for 1-character terms** or **adjacent bigrams for 2+ character terms** (plus unigrams so 1-char queries still match longer compounds).
+   - At query time, a 2-character CJK term becomes a single bigram token and a 3+ character CJK term becomes a quoted bigram phrase for FTS5, achieving dictionary-free recall from single characters to long compounds.
+3. **`=word` (Word-Boundary Match) & Case Sensitivity:**
+   After fast candidate retrieval via FTS5, an in-memory post-filter enforces ASCII word boundaries (not adjacent to `[A-Za-z0-9_]`) or exact case matching against the original text.
 
 ---
 
-## 5. 全コマンドの厳密な入出力・終了コード仕様
+## 5. Command I/O and Exit Code Specification
 
-### 5.1 終了コード規約（全コマンド共通）
+### 5.1 Exit Code Convention (All Commands)
 
-エージェントの Bash 実行ハーネスが「検索結果0件」を「コマンド異常終了」と誤認しないよう、終了コードを明確に分離する。
+Exit codes are strictly separated so an agent's shell harness never mistakes "zero search hits" for a command failure:
 
-| 終了コード | 意味 | 発生するケース |
+| Exit Code | Meaning | When It Occurs |
 | --- | --- | --- |
-| **`0`** | **正常完了** | 検索完了（**ヒット0件の場合も含む**）、`kb check` で全対象が新鮮、`kb` 書き込み成功、`sync` 完了 |
-| **`1`** | **鮮度切れ・検証警告** | `kb check` において鮮度切れアンカー、存在しない参照、または規約警告が検出された場合のみ |
-| **`2`** | **引数・設定・実行エラー** | 不正なフラグ、`kcli.toml` 構文エラー、対象 Git リポジトリ不在、ファイル書き込み権限エラー等 |
+| **`0`** | **Success** | Search completed (**including 0 hits**), `kb check` found all targets fresh, `kb` write succeeded, or `sync` completed |
+| **`1`** | **Staleness / Validation Warning** | Only when `kb check` detects stale anchors, missing references, or OKF convention warnings |
+| **`2`** | **Argument / Config / Runtime Error** | Invalid flags, `kcli.toml` syntax error, missing Git repository, file write permission error, etc. |
 
-### 5.2 検索クエリ共通文法
+### 5.2 Shared Query Syntax
 
-| 記法 | 解釈 |
+| Syntax | Semantics |
 | --- | --- |
-| `語A 語B` | 空白区切りはすべて AND 条件 |
-| `'語A\|語B'` | パイプ区切りは OR 条件 |
-| `=word` | 前後が英数字・アンダースコアでない単語境界一致 |
-| `クエリ1 // クエリ2` | 複数クエリを1回で連続実行（`find`）。先のクエリで詳細行を出した ID は後のクエリでは ID のみ列挙 |
-| 同義語・共起展開 | `alias_groups`（OKF 定義）は全検索で自動展開（`--exact` で無効化）。`term_identifier_pmi`（履歴共起）は `brief` のみ減衰重み付きで自動展開 |
+| `termA termB` | Space-separated terms are combined with AND |
+| `'termA\|termB'` | Pipe-separated terms are combined with OR |
+| `=word` | Word-boundary match (not adjacent to ASCII alphanumeric or `_`) |
+| `query1 // query2` | Execute multiple queries in a single invocation (`find`); IDs already shown in detail by an earlier query are listed by ID only in subsequent queries |
+| Alias & PMI Expansion | `alias_groups` (OKF definitions) expand across all searches (disable with `--exact`). `term_identifier_pmi` (history co-occurrence) expands automatically in `brief` with decayed weight |
 
 ---
 
-### 5.3 コマンド別詳細リファレンス
+### 5.3 Detailed Command Reference
 
-#### (1) 引数なし実行（`kcli`）
-25行以内で全5コマンドの構文、検索記法、現在のリポジトリ名・OKF Concept数・最終インデックス状態を出力して終了コード `0` で抜ける。
+#### (1) No Arguments (`kcli`)
+Prints a concise overview (within 25 lines) showing all 5 command syntaxes, query syntax, current repository name, OKF concept count, and index status, then exits with code `0`.
 
 ---
 
-#### (2) `kcli brief <語...> [options]` — 初動の縦串ブリーフィング
+#### (2) `kcli brief <terms...> [options]` — 1-Turn Vertical Briefing
 
-**オプション:**
-- `--exact`: 同義語および共起識別子（PMI）への自動展開を行わない
-- `--ref <rev>`: コードと製品文書を指定ブランチ／コミット時点で評価する
-- `--limit <N>`: 各セクションの表示上限倍率を調整（既定: 各枠3〜5件、全体約60〜80行以内）
-- `--json`: サーバー／プログラム連携用 JSON 出力
+**Options:**
+- `--exact`: Disable automatic alias and PMI identifier expansion
+- `--ref <rev>`: Evaluate code and product docs at the specified branch/commit
+- `--limit <N>`: Scale per-section display limits (default: 3–5 items per section, ~60–80 lines total)
+- `--json`: Structured JSON output for programmatic / server integration
 
-**ランキングと縦串構築アルゴリズム:**
-1. **クエリ展開:** 入力語 $Q$ から OKF 同義語グループ（重み $1.0$）と、`co_ticket_count >= 3` かつ $\text{PMI} \ge 2.5$ の上位5個の識別子トークン（重み $0.4$）を展開する。
-2. **4セクションの抽出:**
-   - **`[OKF Knowledge]` (最大4件):** `fts_all (entity_kind='okf')` の BM25 上位。その場で対象 Concept のアンカー鮮度を軽量検証し、`[FRESH|human-verified]`, `[FRESH|draft]`, `[STALE: <source_id> changed in <ticket>]` のバッジと1行 `description` を出力。
-   - **`[Entrypoints & Core Code]` (最大6件):** 作業ツリー（または `--ref`）のシンボルから、(a) クエリ語／展開識別子に名前が一致、または (b) 上位ヒットチケット群で変更頻度が高いシンボルを収集。以下のスコアで順位付けし、`entrypoint` ロールから最大2件、中核 `callable`/`value` から最大4件（テストロールは除外または末尾）を行範囲付きで出す：
+**Ranking & Vertical-Slice Pipeline:**
+1. **Query Expansion:** Expands input terms $Q$ with OKF alias groups (weight $1.0$) and up to 5 identifier tokens with `co_ticket_count >= 3` and $\text{PMI} \ge 2.5$ (weight $0.4$).
+2. **Four Sections:**
+   - **`[OKF Knowledge]` (up to 4):** Top BM25 hits in `fts_all (entity_kind='okf')`. Runs lightweight on-the-fly anchor verification and prints badges (`[FRESH|human-verified]`, `[FRESH|draft]`, `[STALE: <source_id> changed in <ticket>]`) with a one-line `description`.
+   - **`[Entrypoints & Core Code]` (up to 6):** Collects symbols from the working tree (or `--ref`) that (a) match query/expanded terms by name or (b) are frequently changed in top matching tickets. Ranks them with:
      $$\text{Score}(s) = \text{NameMatch}(s) + 2.0 \cdot \ln(1 + \text{MatchedTickets}(s)) \cdot \text{IDF}_{\text{caller}}(s)$$
-     ここで $\text{IDF}_{\text{caller}}(s) = \ln\left(\frac{N_{\text{files}}}{1 + \text{CallerFiles}(s)}\right)$ により、どこからでも呼ばれる汎用ロガーやユーティリティを自動的に減衰させる。さらに上位コア関数と高頻度（50%以上かつ3回以上）で同時変更される共起シンボルがあれば1件添える。
-   - **`[Data Schema]` (最大5件):** テーブル名・コメント・列名一致および上位チケットの DDL/SQL 登場テーブルを `role_label`（`master`, `state` 等）付きで出力し、ヒット関連列と参照ファイル数を添える（DB未接続で DDL フォールバック中の場合は `[warn: DB offline, showing migration DDL]` を1行表示）。
-   - **`[Key History]` (Core枠最大3件 ＋ Recent枠最大3件 ＋ 残りID列挙):**
-     - **Core枠（仕様の本丸）:** $\text{BM25} \times \ln(2 + \text{total\_effective\_loc})$ 上位。
-     - **Recent枠（直近の変更）:** Core枠を除いた一致チケットのうち `last_date` が新しい上位。
-     - 残りの一致チケットは `(+N more: ID1 ID2 ...)` として列挙。
-3. **末尾 `Next:` 行:** 上位ヒットした OKF Concept・中核関数・テーブルをまとめて深掘りする `kcli inspect ...` の実行例を1行で提示する。0件時は `--exact` 解除や `find --in refs --part` 等の次の一手を提示する。
+     where $\text{IDF}_{\text{caller}}(s) = \ln\left(\frac{N_{\text{files}}}{1 + \text{CallerFiles}(s)}\right)$ automatically dampens ubiquitous loggers and helpers. Outputs up to 2 `entrypoint` symbols and up to 4 core `callable`/`value` symbols (excluding or demoting `test` roles) with line ranges, plus 1 co-changed symbol if it changes alongside the top core function in $\ge 50\%$ of commits (minimum 3).
+   - **`[Data Schema]` (up to 5):** Outputs matching tables (by name, comment, columns, or DDL/SQL appearances in top tickets) with `role_label` (`master`, `state`, etc.), relevant columns, and referencing file count (prints `[warn: DB offline, showing migration DDL]` if running in DDL fallback mode).
+   - **`[Key History]` (up to 3 Core + up to 3 Recent + remaining IDs):**
+     - **Core (foundational specs):** Top by $\text{BM25} \times \ln(2 + \text{total\_effective\_loc})$.
+     - **Recent (latest changes):** Most recent `last_date` among matching tickets not already in Core.
+     - Remaining matching tickets are listed inline as `(+N more: ID1 ID2 ...)`.
+3. **Trailing `Next:` Line:** Suggests a single `kcli inspect ...` command combining the top OKF concept, core symbol, and table. When 0 hits are found, suggests next steps such as removing `--exact` or running `find --in refs --part`.
 
-**出力例:**
+**Example Output:**
 ```text
-=== BRIEF: "天井 期限切れ" (expanded: pity, exchange_point, expire | --exact to disable) ===
+=== BRIEF: "pity expire" (expanded: exchange_point, ceiling | --exact to disable) ===
 
 [OKF Knowledge] (2 hits)
-* [FRESH|human-verified] features/gacha-pity — ガチャ天井（交換Pt）の期限切れ変換仕様
-  Summary: 開催終了バッチで未使用Ptを overflow_item_id へ変換しメール配布する
-* [STALE: code changed in PROJ-4812] glossary/currency-and-points — ポイント・通貨用語定義
+* [FRESH|human-verified] features/gacha-pity — Pity exchange-point expiration conversion
+  Summary: End-of-event batch converts unused exchange points to overflow_item_id and grants via system mail
+* [STALE: code changed in PROJ-4812] glossary/currency-and-points — Points & currency terminology
 
 [Entrypoints & Core Code] (top 4 of 11 symbols)
 * [entrypoint] handler/lottery_batch.go:28-64 :: LotteryBatchHandler.RunExpire
@@ -483,9 +482,9 @@ CREATE VIRTUAL TABLE fts_all USING fts5(
 * [state]  user_presents (cols: id, user_id, item_type, item_id, reason_code) — refs: 31 files
 
 [Key History] (core: 2, recent: 2 | +14 more: PROJ-4102 PROJ-3980 PROJ-3511 ...)
-* [core]   PROJ-2100 (2025-08-14) ガチャ交換ポイント・期限切れ自動変換機能の実装 [PityService.ExpireExchangePoints, mst_lotteries]
-* [core]   PROJ-3150 (2026-02-03) 複数筐体共通天井ポイント対応 [PityService.ExpireExchangePoints, user_lottery_points]
-* [recent] PROJ-4812 (2026-11-28) メンテ延長時の交換期限グレース期間判定修正 [LotteryBatchHandler.RunExpire]
+* [core]   PROJ-2100 (2025-08-14) Implement pity exchange-point expiration conversion [PityService.ExpireExchangePoints, mst_lotteries]
+* [core]   PROJ-3150 (2026-02-03) Support shared pity points across banners [PityService.ExpireExchangePoints, user_lottery_points]
+* [recent] PROJ-4812 (2026-11-28) Fix grace-period check during maintenance extension [LotteryBatchHandler.RunExpire]
 * [recent] commit:9a4f1c2 (2026-12-10) refactor: split batch lock acquisition [LotteryBatchHandler.RunExpire]
 
 Next: `kcli inspect features/gacha-pity service/lottery_pity.go::ExpireExchangePoints mst_lotteries`
@@ -493,115 +492,115 @@ Next: `kcli inspect features/gacha-pity service/lottery_pity.go::ExpireExchangeP
 
 ---
 
-#### (3) `kcli inspect <対象...> [options]` — 種別自動判別の深掘り
+#### (3) `kcli inspect <targets...> [options]` — Auto-Classified Deep Dive
 
-1回の呼び出しで複数対象（例: `kcli inspect features/gacha PityService.Expire mst_lotteries PROJ-2100`）をスペース区切りで渡せる。
+Accepts multiple space-separated targets in a single call (e.g., `kcli inspect features/gacha PityService.Expire mst_lotteries PROJ-2100`).
 
-**オプション:**
-- `--ref <rev>`: コード・Blame・文書を指定 Git Ref で読む
-- `--full`: 関数の80行制限、チケット本文の3,000字制限、文書節の省略を解除して全文を出す
-- `--grep <語>`: シンボル本体またはファイルアウトラインをその語（一致行±2行）で絞り込む
-- `--why`: シンボル指定時、行別 Blame 集計を標準の上位3件から詳細モード（最大15コミット＋関連5チケット要点）に広げる
+**Options:**
+- `--ref <rev>`: Read code, blame, and docs at the specified Git ref
+- `--full`: Disable truncation limits (80 lines for functions, 3,000 chars for ticket bodies, doc section previews)
+- `--grep <term>`: Filter symbol body or file outline to matching lines (±2 context lines)
+- `--why`: Expand symbol line-blame summary from the default top 3 commits to detailed mode (up to 15 commits + 5 related ticket summaries)
 
-**対象の種別自動判別ルール（上から優先、明示接頭辞 `okf:`, `ticket:`, `commit:`, `db:`, `sym:`, `file:`, `doc:` で強制指定可）:**
-1. `okf_concepts.concept_id` または `knowledge/` 相対パスに完全一致 → **OKF Concept 詳細**
-2. `tickets.ticket_id` に一致 → **チケット詳細**（チケットIDが2件以上渡された場合は自動的に**複数チケット比較要点モード**に切り替わり、各チケットにつき実質コード変更コミット上位4件＋主要変更関数15件に圧縮表示）
-3. 7〜40桁の16進数で Git Commit に一致 → **コミット詳細**（変更関数・実質増減行数・紐づくチケット）
-4. `db_tables.table_name` に完全一致 → **DBテーブル詳細**
-5. `<path>:<start>-<end>` 形式 → **ファイル指定行範囲のソースコード（行番号付き）**
-6. `<path>::<symbol>` 形式、または単一シンボル名 → **コードシンボル詳細**
-   - 関数／メソッド：直前コメント＋本体（80行超は先頭40行＋残りのシグネチャ／制御ブロック要約）、1-hop Callers（最大5件、entrypoint優先）、1-hop Callees（最大5件）、Blame上位3チケット（未コミット編集行は `UNCOMMITTED (N lines)` と明記）、このシンボルを `sources[]` に持つ OKF Concept 一覧。
-   - クラス／構造体／定数／Enum：定義行とメンバ一覧、および主な参照箇所（定義行に `[def]` 印）。
-7. 実在ファイルパス（部分パス・クラス名からの解決も含む、曖昧なら候補一覧） → **ファイル内シンボルアウトライン一覧（行範囲付き）**
-8. いずれにも一致しない場合：全シンボル・テーブル・OKF・ファイル名から編集距離／部分一致で近い候補を最大5件挙げて案内する。
+**Target Auto-Classification Priority (can be forced with explicit prefixes `okf:`, `ticket:`, `commit:`, `db:`, `sym:`, `file:`, `doc:`):**
+1. Exact match on `okf_concepts.concept_id` or `knowledge/`-relative path → **OKF Concept Detail**
+2. Match on `tickets.ticket_id` → **Ticket Detail** (when 2+ ticket IDs are passed, automatically switches to **multi-ticket comparison mode**, compressing each ticket to top 4 code commits + 15 key changed functions)
+3. 7–40 hex characters matching a Git commit → **Commit Detail** (changed functions, effective LOC delta, linked ticket)
+4. Exact match on `db_tables.table_name` → **DB Table Detail**
+5. `<path>:<start>-<end>` format → **Source Line Range (with line numbers)**
+6. `<path>::<symbol>` format or bare symbol name → **Code Symbol Detail**
+   - Functions/methods: preceding doc comment + body (if >80 lines, first 40 lines + summarized signatures/control blocks), 1-hop Callers (up to 5, prioritizing entrypoints), 1-hop Callees (up to 5), top 3 blame tickets (uncommitted lines labeled `UNCOMMITTED (N lines)`), and OKF concepts citing this symbol in `sources[]`.
+   - Classes/structs/constants/enums: definition lines, member list, and key references (definitions marked `[def]`).
+7. Existing file path (including partial path / class-name resolution; lists candidates if ambiguous) → **File Symbol Outline (with line ranges)**
+8. No match: suggests up to 5 closest candidates across symbols, tables, OKF concepts, and file paths via edit distance / substring match.
 
 ---
 
-#### (4) `kcli find <語...> [options]` — 素材指定の網羅検索・集計
+#### (4) `kcli find <terms...> [options]` — Faceted Search & Aggregation
 
-**オプション:**
-- `--in <tickets|refs|symbols|db|docs|okf>`: 検索軸（省略時は各軸のヒット件数と上位3件ずつの横断一覧）
-- `--agg`: `--in tickets` と併用。該当チケット群における「頻出変更ファイル Top 10」「頻出変更関数 Top 10」「関連 SQL/DDL テーブル Top 10」「共起変更ファイルペア Top 5」をそれぞれ代表チケットID 3件付きで集計する
-- `-n <件数>`: 詳細行を出す件数（既定 20）
-- `--all`: 残りID一覧や子チケットの上限（100件）を解除して全件出力
-- `--since YYYY-MM-DD`: 指定日以降に更新があったチケットに限定（`tickets`）
-- `--not <語>`: 指定語（`|` および同義語有効）を含む結果を除外（複数回指定可）
-- `--no-files`: 変更ファイル名を検索対象から外し、題・概要・本文のみで検索（`tickets`）
-- `--funcs`: 変更関数名とコミット SHA も検索対象に含める（`tickets`。未指定時に `--funcs` でヒットが増える場合は末尾に `(+M hits with --funcs)` と1行通知する）
-- `--part`: 識別子の単語一致ではなく部分文字列一致にする（`refs`, `symbols`）
-- `--lines`: ヒット件数が16件以上でも常に行のコード内容を出力する（`refs`）
-- `-i` / `--ignore-case`: `refs` / `symbols` でも大文字小文字を区別しない
-- `--sort <relevance|recent>`: チケット並び順（既定 `recent`、`relevance` で BM25 順）
+**Options:**
+- `--in <tickets|refs|symbols|db|docs|okf>`: Target facet (if omitted, prints hit counts and top 3 hits per facet)
+- `--agg`: Used with `--in tickets`. Aggregates Top 10 changed files, Top 10 changed functions, Top 10 referenced SQL/DDL tables, and Top 5 co-changed file pairs, each with up to 3 representative ticket IDs
+- `-n <count>`: Number of detailed rows to display (default: 20)
+- `--all`: Remove the 100-item cap on remaining ID lists and child tickets
+- `--since YYYY-MM-DD`: Filter tickets updated on or after the date (`tickets`)
+- `--not <term>`: Exclude results matching the term (supports `|` and aliases; repeatable)
+- `--no-files`: Exclude changed file paths from ticket search, matching title/summary/body only (`tickets`)
+- `--funcs`: Include changed function names and commit SHAs in ticket search (`tickets`; when omitted and `--funcs` would yield extra hits, appends `(+M hits with --funcs)`)
+- `--part`: Use substring match instead of whole-identifier match (`refs`, `symbols`)
+- `--lines`: Always print matching source lines even when hits >= 16 (`refs`)
+- `-i` / `--ignore-case`: Case-insensitive matching for `refs` / `symbols`
+- `--sort <relevance|recent>`: Ticket ordering (default: `recent`; `relevance` sorts by BM25)
 - `--ref <rev>` / `--exact` / `--full`
 
-**`--in tickets` の1行フォーマット:**
-`<ID> (<最終作業日>) <題> [— <概要(題と重複なら省略)>] {<検索語一致関数→他関数→テストの順で最大2つ、関数なしならファイル最大3つ>}`
-上位 `-n` 件の下に `Remaining (K): ID_21 ID_22 ...` を出力する。
+**`--in tickets` 1-Line Format:**
+`<ID> (<last_date>) <title> [— <summary (omitted if redundant)>] {<up to 2 functions prioritized by query-match -> other -> test, or up to 3 files if no functions>}`
+Followed by `Remaining (K): ID_21 ID_22 ...` below the top `-n` items.
 
-**`--in refs` の3段階自動縮退フォーマット:**
-- 1〜15件: `<path>:<line> [<EnclosingSymbol>] <トリム済みコード行>`
-- 16〜150件: ファイルごとに1行 `<path>: <FuncA>(12, 45), <FuncB>(88)`
-- 151件以上: ファイルごとに1行 `<path>: <FuncA>×8, <FuncB>×3`
+**`--in refs` 3-Tier Progressive Degradation:**
+- 1–15 hits: `<path>:<line> [<EnclosingSymbol>] <trimmed source line>`
+- 16–150 hits: one line per file `<path>: <FuncA>(12, 45), <FuncB>(88)`
+- 151+ hits: one line per file `<path>: <FuncA>×8, <FuncB>×3`
 
 ---
 
-#### (5) `kcli kb <subcommand>` — OKF v0.3 知識の自由な蓄積・アンカー管理・鮮度検証
+#### (5) `kcli kb <subcommand>` — OKF v0.3 Knowledge Management & Staleness Verification
 
-エージェントは以下2通りのどちらでも自由に知識を蓄積・更新できる（ハーネス側の権限・フック設計に合わせて選択可能）。
-- **方式A（ネイティブファイル編集 ＋ `kb anchor`）:** エージェント自身のファイル編集ツールで `knowledge/**/*.md` を直接作成・編集し、`kcli kb anchor` でアンカーハッシュ計算と `index.md` / `log.md` 同期を行う。
-- **方式B（CLI一発書き込み `kb write` / `kb alias`）:** Bash コマンド1回で OKF ファイル生成・アンカー計算・目次更新まで完結させる。
+Agents can maintain knowledge in either of two ways (choosing whichever fits the user's harness permissions and hooks):
+- **Mode A (Native File Edit + `kb anchor`):** Directly create/edit `knowledge/**/*.md` using file-editing tools, then run `kcli kb anchor` to compute anchor hashes and sync `index.md` / `log.md`.
+- **Mode B (One-Shot CLI `kb write` / `kb alias`):** Create/update OKF files, compute anchor hashes, and refresh indexes in a single shell command.
 
-| サブコマンド | 引数・オプション | 動作詳細 |
+| Subcommand | Arguments & Options | Behavior |
 | --- | --- | --- |
-| **`kb check [concept...]`** | `--quiet-ok`, `--ref <rev>` | 指定 Concept（省略時は全バンドル）の OKF v0.3 準拠チェックと4層鮮度検査を実行。問題があれば詳細を出し `exit 1`。`--quiet-ok` 指定時は異常なしファイルを無出力にする。 |
-| **`kb write <concept-id>`** | `--type <T>` (新規時必須), `--title <S>`, `--desc <S>`, `--tags <t1,t2>`, `--aliases <a1,a2>`, `--source <id=uri>...`, `--status <S>`, `--by <actor>`, `--body <text>` (省略時は標準入力) | OKF v0.3 ファイルを新規作成または更新する。既存ファイル更新時は未知のフロントマターキーを完全保持する。`generated: { by, at }` を自動記録し、指定された `sources[]` の正規化ハッシュを即時計算、`index.md` と `log.md` を同期する。 |
-| **`kb anchor [concept...]`** | `--discover`, `--refresh-hashes` | 既存 Markdown を走査する。`--discover` 時は本文中のバッククォート参照やリンクから未登録の実在シンボル／テーブルを特定して `sources[]` と脚注を自動補完する。`--refresh-hashes` 時は現在のコード／DBハッシュで `x-kcli-hash` を最新化し、`index.md` を再同期する。 |
-| **`kb alias <concept-id> <語...>`** | `--remove` | 対象 Concept の `x-kcli-aliases` に同義語・企画用語を重複なく追加（または削除）し、即座に SQLite の `alias_groups` と FTS5 を更新する。 |
-| **`kb verify <concept-id>`** | `--by <human:id \| process:id>` | 内容確認完了時に `verified[]` へ現在時刻の検証イベントを追記し、同時に `sources[]` のハッシュを現時点に更新する。 |
-| **`kb deprecate <concept-id>`** | `--superseded-by <new-id>` | `status: deprecated`（および移行先 Concept）を設定し、`index.md` と `log.md` に反映する。 |
-| **`kb pack <out.tar.gz>`** / **`kb import <src>`** | `--check` | ファイル手渡し共有用に OKF バンドルをパッケージ出力、または外部から受け取ったフォルダ／アーカイブを展開して現リポジトリに対する `kb check` を実行する。 |
+| **`kb check [concept...]`** | `--quiet-ok`, `--ref <rev>` | Runs OKF v0.3 schema validation and 4-layer staleness checks on specified concepts (or the entire bundle). Exits `1` if issues are found. With `--quiet-ok`, suppresses output for fresh files. |
+| **`kb write <concept-id>`** | `--type <T>` (required on create), `--title <S>`, `--desc <S>`, `--tags <t1,t2>`, `--aliases <a1,a2>`, `--source <id=uri>...`, `--status <S>`, `--by <actor>`, `--body <text>` (reads stdin if omitted) | Creates or updates an OKF v0.3 file. Losslessly preserves unknown frontmatter keys on update. Records `generated: { by, at }`, computes normalized hashes for `sources[]`, and syncs `index.md` and `log.md`. |
+| **`kb anchor [concept...]`** | `--discover`, `--refresh-hashes` | Scans existing Markdown files. `--discover` resolves unregistered backtick/link references to real symbols/tables and adds `sources[]` and footnotes. `--refresh-hashes` refreshes `x-kcli-hash` to current code/DB hashes and resyncs `index.md`. |
+| **`kb alias <concept-id> <terms...>`** | `--remove` | Adds (or removes) deduplicated domain terms/synonyms in `x-kcli-aliases`, immediately updating SQLite `alias_groups` and FTS5. |
+| **`kb verify <concept-id>`** | `--by <human:id \| process:id>` | Appends a timestamped verification entry to `verified[]` and updates `sources[]` hashes to current values. |
+| **`kb deprecate <concept-id>`** | `--superseded-by <new-id>` | Sets `status: deprecated` (and optional `superseded_by`), updating `index.md` and `log.md`. |
+| **`kb pack <out.tar.gz>`** / **`kb import <src>`** | `--check` | Packages an OKF bundle into a tarball for sharing, or imports a directory/archive and optionally runs `kb check` against the current repository. |
 
 ---
 
-#### (6) `kcli sync [--full] [--status] [--migrate-legacy]` — インデックス管理・移行
-- 通常は各クエリコマンドの冒頭でミリ秒単位の差分同期が自動実行されるため手動実行は不要。
-- `kcli sync --full`: `index.sqlite` を破棄して全履歴・全スキーマ・全 Blob キャッシュ・PMI 共起辞書をゼロから再構築する。
-- `kcli sync --status`: インデックス済みコミット数、チケット数、キャッシュ Blob 数、DB接続状態、OKF Concept 数を診断表示する。
-- `kcli sync --migrate-legacy`: 既存の用語集・同義語ファイル・旧形式機能メモから OKF v0.3 バンドルへの初期変換を行う。
+#### (6) `kcli sync [--full] [--status] [--migrate-legacy]` — Index Management & Migration
+- Normally unnecessary to run manually because every query command runs millisecond-level incremental sync automatically.
+- `kcli sync --full`: Discards `index.sqlite` and rebuilds all history, schemas, blob caches, and the PMI dictionary from scratch.
+- `kcli sync --status`: Displays diagnostics (indexed commits, tickets, cached blobs, DB connection state, OKF concept count).
+- `kcli sync --migrate-legacy`: Converts legacy glossaries, synonym files, and feature notes into an OKF v0.3 bundle.
 
 ---
 
-## 6. コアアルゴリズム詳細仕様
+## 6. Core Algorithm Specifications
 
-### 6.1 リベース・ブランチ削除に強い差分 Git インデックス更新
+### 6.1 Rebase- and Branch-Deletion-Safe Incremental Git Indexing
 
-1. `git for-each-ref refs/heads refs/remotes --format="%(refname) %(objectname)"` を取得し、`indexed_refs` テーブルと比較する。完全一致なら **0ms でスキップ**。
-2. 変化した Ref について：
-   - **純粋な前進（Fast-forward: `old_tip` が `new_tip` の祖先）:** `git rev-list <new_tip> --not <all_old_tips>` で新規コミットのみを抽出する。
-   - **リベース／強制プッシュ／ブランチ削除（`old_tip` が非祖先または消滅）:** 新規コミットの取り込みに加え、`git rev-list` で到達不能になった既存コミットの `is_reachable = 0` をマークする。
-3. 新規コミットごとに親コミットとの差分ファイルを取り、除外パスを除いた変更ファイルについて親 Blob と子 Blob の `blob_symbols` を比較（未キャッシュ Blob のみ Tree-sitter パース）し、`norm_ast_hash` が変化した `Callable` / `Container` と実質変更行数を `commit_symbols` に記録する（60関数を超えた分は `overflow_funcs` に件数のみ記録）。
-4. コミット分類（`commit_kind`）：
-   - 全変更ファイルが `doc_only_globs` に一致 → `doc_only`
-   - 件名が `Revert "..."` または親と逆パッチ → `revert`
-   - 同一チケット内に同じ `patch_id` の先行コミットが存在 → `reapply`（cherry-pick 重複も同一チケット内では1件に集約）
-   - それ以外 → `code`
-5. **影響チケットのみ再集計:** 今回コミットが追加または到達不能になった `ticket_id` だけを対象に、`tickets` 行、`fts_all` 行、および `term_identifier_pmi` カウントを差分更新する。これにより通常コミット後の更新は **50〜200ms 以内**で完了する。
+1. Run `git for-each-ref refs/heads refs/remotes --format="%(refname) %(objectname)"` and compare against `indexed_refs`. If identical, **skip in 0 ms**.
+2. For changed refs:
+   - **Fast-forward (`old_tip` is an ancestor of `new_tip`):** Extract only new commits via `git rev-list <new_tip> --not <all_old_tips>`.
+   - **Rebase / Force-push / Branch deletion (`old_tip` is not an ancestor or disappeared):** Ingest new commits and mark unreachable existing commits with `is_reachable = 0`.
+3. For each new commit, diff changed files against its parent (respecting `[paths].exclude`), compare parent vs. child `blob_symbols` (Tree-sitter parsing only uncached blobs), and record `Callable` / `Container` entries whose `norm_ast_hash` changed along with effective line deltas in `commit_symbols` (functions beyond 60 are counted in `overflow_funcs`).
+4. Commit classification (`commit_kind`):
+   - All changed files match `doc_only_globs` → `doc_only`
+   - Subject starts with `Revert "..."` or inverse patch of parent → `revert`
+   - Earlier commit in the same ticket has the same `patch_id` → `reapply` (deduplicates cherry-picks within a ticket)
+   - Otherwise → `code`
+5. **Affected-Ticket Re-Aggregation Only:** Recompute `tickets`, `fts_all`, and `term_identifier_pmi` entries only for `ticket_id`s whose commits were added or became unreachable. Typical post-commit updates complete in **50–200 ms**.
 
-### 6.2 正規化シンボルハッシュ（`norm_ast_hash`）の算出規則
+### 6.2 Normalized Symbol Hash (`norm_ast_hash`) Rules
 
-言語に依存せず「意味のあるコード変更」だけを検知するため、対象シンボルの開始バイト〜終了バイトの AST（字句フォールバック時はテキスト）から以下の手順で 64bit ハッシュを作る。
-1. コメントノード（行コメント・ブロックコメント・Docコメント）をすべて除外する。
-2. 空白・改行・インデントの差異をすべて単一区切りに正規化する。
-3. 単なる区切り括弧のみ（`{`, `}`, `(`, `)`, `;`, `,`）の変更はトークン列として保持しつつ、実質変更行数（`added_lines` / `deleted_lines`）のカウントからはコメント行・空行・括弧のみの行を除外する。
-4. 正規化トークン列を SHA-256 ハッシュ化し、先頭 8 バイトを 16桁 hex 文字列として記録する。
+To detect only semantically meaningful code changes across languages, compute a 64-bit hash from the symbol's byte-range AST (or text in lexical fallback):
+1. Strip all comment nodes (line, block, and doc comments).
+2. Normalize all whitespace, newlines, and indentation differences to a single separator.
+3. Retain punctuation tokens (`{`, `}`, `(`, `)`, `;`, `,`) in the token stream while excluding comment-only, blank, and punctuation-only lines from `added_lines` / `deleted_lines`.
+4. Hash the normalized token stream with SHA-256 and store the first 8 bytes as a 16-character lowercase hex string.
 
-### 6.3 OKF v0.3 フロントマター例と 4層鮮度チェック（`kb check`）
+### 6.3 OKF v0.3 Frontmatter Example and 4-Layer Staleness Check (`kb check`)
 
 ```yaml
 ---
 type: Feature
-title: ガチャ天井（交換ポイント）の期限切れ変換
-description: 開催期間終了時に未使用の交換ポイントを共通アイテムへ変換しメール配布する仕様
+title: Pity Exchange-Point Expiration Conversion
+description: Converts unused exchange points into overflow items and grants them via system mail when an event ends
 tags: [gacha, batch, compensation]
 status: stable
 generated:
@@ -610,67 +609,67 @@ generated:
 verified:
   - by: human:reviewer
     at: 2026-12-16T04:30:00Z
-x-kcli-aliases: [天井, 交換Pt, pity, exchange_point]
+x-kcli-aliases: [pity, ceiling, exchange_point]
 sources:
   - id: expire-fn
     resource: code://service/lottery_pity.go#PityService.ExpireExchangePoints
-    title: 期限切れポイント変換ロジック
+    title: Expired exchange-point conversion logic
     x-kcli-hash: "8f3a19c2e4019b11"
     x-kcli-commit: "7b3e91a"
   - id: mst-table
     resource: db://mst_lotteries#id,close_at,pity_limit,overflow_item_id
-    title: ガチャマスタ定義（天井・変換先カラム）
+    title: Lottery master definition (pity & overflow columns)
     x-kcli-hash: "41b0e92a00c812f4"
   - id: origin-ticket
     resource: ticket://PROJ-2100
-    title: 初期実装チケット
+    title: Initial implementation ticket
 ---
 ```
 
-`sources[].resource` の標準論理 URI 形式は以下の4種とする（標準 URL `https://...` も OKF 仕様通り許容し、ハッシュ検査対象外とする）：
+Four logical URI schemes are supported in `sources[].resource` (standard `https://...` URLs are also allowed per OKF and excluded from hash checks):
 
-| URI 形式 | 対象とハッシュ検査内容 |
+| URI Scheme | Target and Hash Check |
 | --- | --- |
-| `code://<path>#<SymbolQName>` | 指定ファイル内の対象シンボルの `norm_ast_hash`（ファイル全体の場合は `#Symbol` 省略可） |
-| `db://<table>#<col1,col2,...>` | 指定テーブルの対象列群（`#` 省略時は全列）の `norm_col_hash` 連結ハッシュ |
-| `doc://<path>#<heading-slug>` | 製品ヘルプ／文書内の該当見出しセクションの `norm_sec_hash` |
-| `ticket://<ticket-id>` | 根拠チケットへの参照リンク（不変の履歴参照として扱い、チケット実在のみ確認） |
+| `code://<path>#<SymbolQName>` | `norm_ast_hash` of the target symbol in `<path>` (omit `#Symbol` for whole-file hash) |
+| `db://<table>#<col1,col2,...>` | Concatenated `norm_col_hash` of the specified columns (or all columns if `#` is omitted) |
+| `doc://<path>#<heading-slug>` | `norm_sec_hash` of the matching heading section in product docs |
+| `ticket://<ticket-id>` | Immutable history reference (verified for ticket existence only) |
 
-**`kb check` 実行時の検査順序と出力:**
-1. **OKF 準拠検査:** YAML フロントマターのパース可否、`type` 必須キーの存在、予約ファイル（`index.md`, `log.md`）の構造規約を確認。
-2. **明示アンカー検査（HEAD ＋ `downstream_branch`）:**
-   - 作業ツリー（または `--ref`）で各 `sources[]` の現在ハッシュを計算し `x-kcli-hash` と比較する。
-   - 不一致の場合、`x-kcli-commit`（なければ `verified_at` / `generated_at`）以降に対象シンボルまたはテーブルを変更したコミット・チケットを引き、**本文中で `[^<source_id>]` を引用している見出しと行番号**を特定して出力する。
-   - `kcli.toml` に `downstream_branch`（例: `origin/develop`）が設定されている場合、手元 `HEAD` では一致していても下流統合ブランチ側で既にハッシュが変わっていれば `[UPSTREAM-CHANGED in origin/develop]` として事前警告する。
-3. **消失リソースの3分類診断:**
-   対象ファイルやシンボルが現ツリーにない場合、`commit_files` / `commit_symbols` と他ブランチ Tree を照会し、①「別ブランチ `<branch>` に存在」、②「コミット `<sha>` (`<ticket>`) で削除・リネーム」、③「全履歴に存在しない（タイポの可能性＋類似名候補）」を区別して出力する。
-4. **未アンカー参照の補助検査とサイズ警告:**
-   本文バッククォート内の明確なコード／テーブル参照で `sources[]` 未登録のものがあれば、`generated_at` 以降の変更有無を補助通知し、本文が `max_okf_concept_chars`（既定9,000字）を超えていれば分割を促す。
+**`kb check` Verification Layers:**
+1. **OKF Conformance:** Validates YAML frontmatter parsing, required `type` key, and reserved file (`index.md`, `log.md`) conventions.
+2. **Explicit Anchor Verification (HEAD + `downstream_branch`):**
+   - Computes the current hash of each `sources[]` entry in the working tree (or `--ref`) and compares against `x-kcli-hash`.
+   - On mismatch, looks up commits/tickets that modified the target since `x-kcli-commit` (or `verified_at` / `generated_at`) and pinpoints **the exact heading and line numbers citing `[^<source_id>]`** in the body.
+   - If `downstream_branch` (e.g., `origin/develop`) is configured in `kcli.toml`, emits an early `[UPSTREAM-CHANGED in origin/develop]` warning when the target already diverged downstream even if `HEAD` still matches.
+3. **3-Way Missing-Resource Diagnosis:**
+   When a referenced file or symbol is absent from the current tree, inspects `commit_files` / `commit_symbols` and other branches to distinguish: (1) exists on another branch `<branch>`, (2) deleted/renamed in commit `<sha>` (`<ticket>`), or (3) never existed in history (likely typo, with similar-name suggestions).
+4. **Unanchored Reference & Size Checks:**
+   Flags clear backtick code/table references in the body that are missing from `sources[]` if modified since `generated_at`, and warns if the concept exceeds `max_okf_concept_chars` (default 9,000 chars).
 
 ---
 
-## 7. ハーネス統合リファレンスと移行手順
+## 7. Harness Integration Reference and Migration Guide
 
-### 7.1 エージェントハーネスでの接続パターン（推奨構成）
+### 7.1 Agent Harness Integration Pattern (Recommended)
 
-CLI 自体は書き込み制限を持たないフラットな実行バイナリとし、各ユーザーのハーネス（Claude Code, Antigravity, Cursor, Codex 等）側で以下を設定する。
+Because `kcli` is a flat, policy-free binary, configure the following in your agent harness (Claude Code, Antigravity, Cursor, Codex, etc.):
 
-1. **システム指示／スキル（最小テンプレート）:**
+1. **System Instructions / Skill (Minimal Template):**
    ```markdown
-   ## コードベース調査と知識蓄積ルール
-   - 新規箇所の調査を始める際は、個別に grep する前に必ず `kcli brief "<調査したい機能・用語>"` を1回実行して全体地図（OKF知識・起点コード・DB・重要履歴）を取得すること。
-   - 深掘りは `kcli inspect <対象1> <対象2>...` でまとめて行い、網羅検索が必要な場合のみ `kcli find` を使うこと。
-   - 調査で新たに判明した仕様・エッジケース・用語対応は `knowledge/` 配下の OKF ファイル（`kcli kb write` またはファイル編集＋`kcli kb anchor`）へ積極的に記録・更新すること。
+   ## Codebase Investigation and Knowledge Upkeep Rules
+   - Before running ad-hoc `grep` searches in an unfamiliar area, always run `kcli brief "<feature or term>"` once to get a vertical map (OKF knowledge, entrypoint/core code, DB schema, and key history).
+   - Use `kcli inspect <target1> <target2>...` to batch deep dives, and use `kcli find` only when exhaustive search or aggregation is needed.
+   - Actively record and update newly discovered specs, edge cases, and term mappings in OKF files under `knowledge/` (using `kcli kb write`, or editing the file and running `kcli kb anchor`).
    ```
-2. **ハーネス側フック（任意）:**
-   - **Read フック:** `knowledge/**/*.md` 読み込み時に `kcli kb check <path> --quiet-ok` を呼び、標準出力があればコンテキストへ注入（失敗や未導入でもブロックしない）。
-   - **Post-Edit フック（任意）:** エージェントが `knowledge/**/*.md` を直接ファイル編集した直後に `kcli kb anchor <path> --refresh-hashes` を自動実行すれば、アンカーハッシュ更新と `index.md` 同期を意識せずとも常に整合が保たれる。
-   - **権限制御（ハーネス側）:** 自動書き込みを許容するユーザーは `knowledge/**` と `kcli kb *` を自動承認にし、人間確認を挟みたいユーザーはハーネスの Permission 設定で `knowledge/**` への書き込み時のみ確認プロンプトを出す。
+2. **Optional Harness Hooks:**
+   - **Read Hook:** Run `kcli kb check <path> --quiet-ok` when reading `knowledge/**/*.md` and inject any stdout warnings into context (non-blocking if `kcli` is unavailable).
+   - **Post-Edit Hook:** Automatically run `kcli kb anchor <path> --refresh-hashes` after editing `knowledge/**/*.md` to keep anchor hashes and `index.md` synchronized.
+   - **Permissions:** Auto-approve `knowledge/**` and `kcli kb *` for autonomous upkeep, or require confirmation on `knowledge/**` edits for human-in-the-loop review.
 
-### 7.2 既存システムからのマイグレーション手順
+### 7.2 Migrating from Legacy Scripts
 
-1. **プロファイル作成:** 現行スクリプトの除外パス・短縮プレフィックス・チケット正規表現・リリース説明パス・DB接続環境変数を `kcli.toml` に記述する。
-2. **一括データ移行（`kcli sync --migrate-legacy`）:**
-   - 旧同義語ファイル＋用語集表 → `knowledge/glossary/*.md`（`type: Domain Term`, `x-kcli-aliases`）へ変換。
-   - 旧機能メモ（冒頭3行「最終確認日・検索語・参照ブランチ」付き） → `knowledge/features/*.md`（`type: Feature`, `verified`, `tags`）へ変換し、本文中の明確なファイル・関数・テーブル参照を解決して初期 `sources[]`（`x-kcli-hash` 付き）と `index.md` を生成する。
-3. **フルインデックス生成と検収:** `kcli sync --full` を実行し、過去の実タスクで `kcli brief` 1回の出力に期待するメモ・中核関数・テーブル・本丸チケットが揃うことを確認して旧スクリプト群から切り替える。
+1. **Create `kcli.toml`:** Port your exclusion globs, stripped path prefixes, ticket regexes, release-note paths, and DB connection env var into `kcli.toml`.
+2. **Bulk Migration (`kcli sync --migrate-legacy`):**
+   - Legacy synonym files + glossary tables → `knowledge/glossary/*.md` (`type: Domain Term`, `x-kcli-aliases`).
+   - Legacy feature notes (with last-verified date, search keywords, and reference branch headers) → `knowledge/features/*.md` (`type: Feature`, `verified`, `tags`), automatically resolving file/symbol/table references into anchored `sources[]` (`x-kcli-hash`) and generating `index.md`.
+3. **Full Index Build & Verification:** Run `kcli sync --full`, verify that a single `kcli brief` returns expected notes, core functions, tables, and key tickets for real past tasks, and cut over from legacy scripts.
