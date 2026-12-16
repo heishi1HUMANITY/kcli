@@ -144,7 +144,11 @@ impl Default for HistoryConfig {
             strip_title_patterns: vec![r"^\[(?:STG|DEV|PROD)\]\s*".to_string()],
             release_branches: Vec::new(),
             release_notes_glob: None,
-            doc_only_globs: vec!["docs/**".to_string(), "**/*.md".to_string()],
+            doc_only_globs: vec![
+                "releases/**".to_string(),
+                "docs/**".to_string(),
+                "**/*.md".to_string(),
+            ],
             downstream_branch: None,
         }
     }
@@ -491,6 +495,17 @@ impl CompiledConfig {
     }
 
     pub fn index_path(&self) -> PathBuf {
+        let norm_raw = self.raw.project.index_path.trim().replace('\\', "/");
+        let trimmed = norm_raw.trim_start_matches("./");
+        if let Some(sub) = trimmed.strip_prefix(".git/") {
+            if let Some(safe_sub) = sanitize_repo_rel_path(sub) {
+                if !safe_sub.is_empty() {
+                    if let Some(git_dir) = resolve_git_dir(&self.repo_root) {
+                        return git_dir.join(safe_sub);
+                    }
+                }
+            }
+        }
         resolve_rel_or_abs(&self.repo_root, &self.raw.project.index_path)
     }
 
@@ -498,7 +513,9 @@ impl CompiledConfig {
         let idx = self.index_path();
         match idx.parent() {
             Some(parent) => parent.join("index.lock"),
-            None => self.repo_root.join(".git/kcli/index.lock"),
+            None => resolve_git_dir(&self.repo_root)
+                .unwrap_or_else(|| self.repo_root.join(".git"))
+                .join("kcli/index.lock"),
         }
     }
 
@@ -603,6 +620,40 @@ pub fn discover_repo_root(start_dir: &Path) -> Result<PathBuf, ConfigError> {
         cur2 = dir.parent();
     }
     Err(ConfigError::RepoNotFound(start))
+}
+
+/// Resolve the actual `.git` directory for a normal checkout, linked worktree (`git worktree add`),
+/// or submodule where `.git` is a file containing `gitdir: <path>`.
+pub fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
+    let dot_git = repo_root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let raw = fs::read_to_string(&dot_git).ok()?;
+        let cleaned = raw.trim_start_matches('\u{feff}');
+        for line in cleaned.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("gitdir:") {
+                let target = rest.trim();
+                if target.is_empty() || target.contains('\0') {
+                    return None;
+                }
+                let target_path = Path::new(target);
+                let joined = if target_path.is_absolute() {
+                    target_path.to_path_buf()
+                } else {
+                    repo_root.join(target_path)
+                };
+                let resolved = joined.canonicalize().unwrap_or(joined);
+                if resolved.is_dir() {
+                    return Some(resolved);
+                }
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// Sanitize and lexically normalize a repository-relative path.

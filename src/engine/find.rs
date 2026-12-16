@@ -16,8 +16,9 @@ use crate::store::Store;
 
 use super::brief::fts_query_entity_scores;
 use super::query::{
-    collect_all_query_terms, expand_query, matches_all_clauses, matches_any_not, parse_multi_query,
-    parse_not_queries, parse_ymd_strict, passes_word_and_not_filters, ExpandedQuery,
+    collect_all_query_terms, expand_query, matches_all_clauses, matches_any_not,
+    matches_clauses_fts_like, parse_multi_query, parse_not_queries, parse_ymd_strict,
+    passes_word_and_not_filters, ExpandedQuery,
 };
 use super::{open_ro_for_query, EngineError};
 
@@ -568,7 +569,7 @@ fn query_matching_tickets(
 
         if no_files || sha_injected.contains(&tid) {
             // Re-verify all clauses match (strips file paths for --no-files, and verifies remaining AND clauses for SHA hits).
-            if !matches_all_clauses(&raw_text, &exp.clauses, false, false) {
+            if !matches_clauses_fts_like(&raw_text, &exp.clauses, sha_injected.contains(&tid)) {
                 continue;
             }
         }
@@ -1439,7 +1440,7 @@ fn run_docs_axis(
             continue;
         }
         let raw = format!("{sid}\n{doc_name}\n{heading_path}\n{body_text}");
-        if is_ref_mode && !matches_all_clauses(&raw, &exp.clauses, false, false) {
+        if is_ref_mode && !matches_clauses_fts_like(&raw, &exp.clauses, false) {
             continue;
         }
         if !passes_word_and_not_filters(&raw, exp, nots) {

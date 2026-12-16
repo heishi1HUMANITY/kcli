@@ -328,7 +328,7 @@ fn store_ddl_wal_pragmas_and_hybrid_tokenizer() {
     );
     assert_eq!(
         tokenizer::tokenize_for_index("user_lottery_points"),
-        "user lottery points user_lottery_points"
+        "user lottery points user_lottery_points userlotterypoints"
     );
     assert_eq!(
         tokenizer::tokenize_for_index("v2Beta3"),
@@ -642,4 +642,464 @@ fn stress_worker_hook() {
         }
         other => panic!("unknown KCLI_STRESS_ROLE: {other}"),
     }
+}
+
+#[test]
+fn issue22_japanese_okurigana_hiragana_unigrams_snake_case_and_fts_particles() {
+    use kcli::config::HistoryConfig;
+    use kcli::engine::query::{build_fts_match, expand_query, parse_multi_query};
+
+    let parse_single = |q: &str| parse_multi_query(&[q.to_string()]);
+
+    // 1. HistoryConfig default matches SPEC.md §3 & kcli.toml.example (`releases/**` included)
+    let hist = HistoryConfig::default();
+    assert!(
+        hist.doc_only_globs.iter().any(|g| g == "releases/**"),
+        "expected releases/** in default doc_only_globs: {:?}",
+        hist.doc_only_globs
+    );
+
+    // 2. Unified CJK run bi-grams for okurigana & 2-char hiragana
+    assert_eq!(tokenizer::tokenize_for_index("期限切れ"), "期限 限切 切れ");
+    assert_eq!(tokenizer::tokenize_for_index("巻き戻し"), "巻き き戻 戻し");
+    assert_eq!(tokenizer::tokenize_for_index("引き継ぎ"), "引き き継 継ぎ");
+    assert_eq!(tokenizer::tokenize_for_index("くじ"), "くじ");
+    assert_eq!(tokenizer::tokenize_for_index("ずれ"), "ずれ");
+    // 1-char Hiragana alone produces nothing; 1-char Kanji produces unigram
+    assert_eq!(tokenizer::tokenize_for_index("の"), "");
+    assert_eq!(tokenizer::tokenize_for_index("石"), "石");
+
+    assert_eq!(
+        tokenizer::encode_fts_term("期限切れ").as_deref(),
+        Some("\"期限 限切 切れ\"")
+    );
+    assert_eq!(
+        tokenizer::encode_fts_term("巻き戻し").as_deref(),
+        Some("\"巻き き戻 戻し\"")
+    );
+    assert_eq!(
+        tokenizer::encode_fts_term("くじ").as_deref(),
+        Some("\"くじ\"")
+    );
+    assert_eq!(
+        tokenizer::encode_fts_term("ずれ").as_deref(),
+        Some("\"ずれ\"")
+    );
+
+    // Adjacent Japanese + English joins with explicit `" AND "`
+    let ja_en = tokenizer::encode_fts_term("天井ExchangePt").expect("encode ja+en");
+    assert!(
+        ja_en.contains(" AND "),
+        "expected explicit AND in mixed JP/EN compound: {ja_en}"
+    );
+    assert_eq!(
+        tokenizer::tokenize_for_index("expire_exchange_points"),
+        "expire exchange points expire_exchange_points expireexchangepoints"
+    );
+
+    // 3. FTS5 table verification across all 5 columns + phrase adjacency + stopword tolerance
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Store::open_rw(&tmp.path().join("idx.sqlite")).expect("open store");
+
+    store
+        .insert_fts_row(&FtsEntry {
+            entity_kind: "ticket",
+            entity_id: "HIT-OKURI",
+            title: "ガチャくじの天井期限切れと巻き戻し",
+            alias: "天井交換",
+            summary: "タイミングずれの引き継ぎ補正",
+            symbol: "expire_exchange_points",
+            body: "詳細な補足",
+        })
+        .unwrap();
+    store
+        .insert_fts_row(&FtsEntry {
+            entity_kind: "ticket",
+            entity_id: "NON-ADJ",
+            title: "期限と切れ目が別々に存在する文書",
+            alias: "",
+            summary: "",
+            symbol: "",
+            body: "",
+        })
+        .unwrap();
+
+    // Separate rows placing 1-char Kanji compound ONLY in one specific column each
+    for (col_tag, eid, title, alias, summary, symbol, body) in [
+        ("title_tok", "COL-TITLE", "有償石の扱い", "", "", "", ""),
+        ("alias_tok", "COL-ALIAS", "x", "有償石", "", "", ""),
+        ("summary_tok", "COL-SUMMARY", "x", "", "有償石仕様", "", ""),
+        ("symbol_tok", "COL-SYMBOL", "x", "", "", "有償石決済", ""),
+        ("body_tok", "COL-BODY", "x", "", "", "", "有償石付与"),
+    ] {
+        store
+            .insert_fts_row(&FtsEntry {
+                entity_kind: "ticket",
+                entity_id: eid,
+                title,
+                alias,
+                summary,
+                symbol,
+                body,
+            })
+            .unwrap();
+
+        let parsed_stone = &parse_single("石")[0];
+        let match_col =
+            build_fts_match(&parsed_stone.clauses, Some(&[col_tag])).expect("match col");
+        let hits: Vec<String> = store
+            .conn()
+            .prepare("SELECT entity_id FROM fts_all WHERE fts_all MATCH ?1")
+            .unwrap()
+            .query_map([match_col], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            hits.contains(&eid.to_string()),
+            "1-char Kanji `石` must match in column {col_tag}, got {hits:?}"
+        );
+    }
+
+    let query_ids = |q: &str| -> Vec<String> {
+        let parsed = &parse_single(q)[0];
+        let match_expr = build_fts_match(&parsed.clauses, None).expect("build_fts_match non-empty");
+        store
+            .conn()
+            .prepare("SELECT entity_id FROM fts_all WHERE fts_all MATCH ?1 ORDER BY entity_id")
+            .unwrap()
+            .query_map([match_expr], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+
+    // Exact okurigana phrase matches HIT-OKURI and excludes NON-ADJ (`期限と切れ目`)
+    assert_eq!(query_ids("期限切れ"), vec!["HIT-OKURI"]);
+    assert_eq!(query_ids("巻き戻し"), vec!["HIT-OKURI"]);
+    assert_eq!(query_ids("引き継ぎ"), vec!["HIT-OKURI"]);
+    assert_eq!(query_ids("くじ"), vec!["HIT-OKURI"]);
+    assert_eq!(query_ids("ずれ"), vec!["HIT-OKURI"]);
+    // 1-char particle / symbols do NOT zero out the whole query
+    assert_eq!(query_ids("ガチャ くじ"), vec!["HIT-OKURI"]);
+    assert_eq!(query_ids("天井 の 期限切れ"), vec!["HIT-OKURI"]);
+    assert_eq!(query_ids("天井 -> 期限切れ"), vec!["HIT-OKURI"]);
+    // snake_case concatenated lookup
+    assert_eq!(query_ids("expireexchangepoints"), vec!["HIT-OKURI"]);
+    assert_eq!(query_ids("ExpireExchangePoints"), vec!["HIT-OKURI"]);
+    // Pure unindexable query still cleanly returns None
+    assert!(build_fts_match(&parse_single("の")[0].clauses, None).is_none());
+    assert!(build_fts_match(&parse_single("->")[0].clauses, None).is_none());
+
+    // Mixed JP+EN clause
+    let parsed_mixed = &parse_single("天井ExchangePt")[0];
+    let exp = expand_query(&store, parsed_mixed, false, false);
+    let mixed = build_fts_match(&exp.clauses, None).expect("mixed match");
+    assert!(mixed.contains(" AND "), "{mixed}");
+
+    // 4. End-to-end CLI check on git repo with `releases/**`, compounds, particles, and 1-char Kanji `--no-files`
+    let repo = tempfile::tempdir().expect("git repo");
+    let root = repo.path();
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(root, &["init"]);
+    run_git(root, &["config", "user.name", "Test User"]);
+    run_git(root, &["config", "user.email", "test@example.com"]);
+    fs::create_dir_all(root.join("releases")).unwrap();
+    fs::write(root.join("releases/v1.0.md"), "# v1.0 release notes\n").unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/pity.rs"),
+        "pub fn expire_exchange_points() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    run_git(root, &["add", "."]);
+    run_git(
+        root,
+        &[
+            "commit",
+            "-m",
+            "PROJ-10 ガチャくじと有償石の期限切れ時巻き戻し実装",
+        ],
+    );
+
+    // Verify default config uses releases/** as doc_only even without kcli.toml
+    let default_cfg = CompiledConfig::load_from_dir(root).expect("load zero-config");
+    assert!(default_cfg.is_doc_only("releases/v1.0.md"));
+
+    let sync_out = Command::new(kcli_bin())
+        .args(["--repo"])
+        .arg(root)
+        .args(["sync"])
+        .output()
+        .expect("sync");
+    assert_eq!(sync_out.status.code(), Some(EXIT_OK));
+
+    let brief_out = Command::new(kcli_bin())
+        .args(["--repo"])
+        .arg(root)
+        .args(["brief", "ガチャ くじ"])
+        .output()
+        .expect("brief");
+    assert_eq!(brief_out.status.code(), Some(EXIT_OK));
+    assert!(
+        String::from_utf8_lossy(&brief_out.stdout).contains("PROJ-10"),
+        "expected PROJ-10 hit for 2-char hiragana `ガチャ くじ`:\n{}",
+        String::from_utf8_lossy(&brief_out.stdout)
+    );
+
+    let find_particle = Command::new(kcli_bin())
+        .args(["--repo"])
+        .arg(root)
+        .args(["find", "石 の 期限切れ"])
+        .output()
+        .expect("find with particle");
+    assert_eq!(find_particle.status.code(), Some(EXIT_OK));
+    assert!(
+        String::from_utf8_lossy(&find_particle.stdout).contains("PROJ-10"),
+        "expected PROJ-10 hit despite hiragana particle `の`:\n{}",
+        String::from_utf8_lossy(&find_particle.stdout)
+    );
+
+    let find_stone_nofiles = Command::new(kcli_bin())
+        .args(["--repo"])
+        .arg(root)
+        .args(["find", "石", "--no-files"])
+        .output()
+        .expect("find kanji --no-files");
+    assert_eq!(find_stone_nofiles.status.code(), Some(EXIT_OK));
+    assert!(
+        String::from_utf8_lossy(&find_stone_nofiles.stdout).contains("PROJ-10"),
+        "expected PROJ-10 for 1-char Kanji `石` with --no-files:\n{}",
+        String::from_utf8_lossy(&find_stone_nofiles.stdout)
+    );
+
+    let stopword_only = Command::new(kcli_bin())
+        .args(["--repo"])
+        .arg(root)
+        .args(["find", "--", "->"])
+        .output()
+        .expect("find symbol only");
+    assert_eq!(stopword_only.status.code(), Some(EXIT_OK));
+
+    let particle_only = Command::new(kcli_bin())
+        .args(["--repo"])
+        .arg(root)
+        .args(["find", "の"])
+        .output()
+        .expect("find particle only");
+    assert_eq!(particle_only.status.code(), Some(EXIT_OK));
+
+    // 5. `--no-files` and `--in docs --ref HEAD` match FTS tokenization & particle/symbol skipping
+    fs::write(
+        root.join("kcli.toml"),
+        "[[docs]]\nname = \"guide\"\nglob = \"docs/**/*.md\"\nsplit_headings = [\"h2\", \"h3\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(
+        root.join("docs/guide.md"),
+        "# Guide\n\n## LimitSpec\n有償石期限切れ対応 expire_exchange_points 天井 ExchangePt\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/only_filename_secret_token.rs"),
+        "pub fn dummy_helper() -> i32 { 0 }\n",
+    )
+    .unwrap();
+    run_git(root, &["add", "."]);
+    run_git(
+        root,
+        &[
+            "commit",
+            "-m",
+            "PROJ-11 有償石期限切れ対応 expire_exchange_points 天井 ExchangePt",
+        ],
+    );
+
+    let resync = Command::new(kcli_bin())
+        .args(["--repo"])
+        .arg(root)
+        .args(["sync"])
+        .output()
+        .expect("resync");
+    assert_eq!(resync.status.code(), Some(EXIT_OK));
+
+    for q_parts in [
+        vec!["find", "石 の 期限切れ", "--no-files"],
+        vec!["find", "石 -> 期限切れ", "--no-files"],
+        vec!["find", "expireexchangepoints", "--no-files"],
+        vec!["find", "天井ExchangePt", "--no-files"],
+    ] {
+        let out = Command::new(kcli_bin())
+            .args(["--repo"])
+            .arg(root)
+            .args(&q_parts)
+            .output()
+            .expect("find --no-files");
+        assert_eq!(out.status.code(), Some(EXIT_OK));
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            txt.contains("PROJ-11"),
+            "expected PROJ-11 for {:?}, got:\n{}",
+            q_parts,
+            txt
+        );
+    }
+
+    let file_only_hidden = Command::new(kcli_bin())
+        .args(["--repo"])
+        .arg(root)
+        .args(["find", "only_filename_secret_token", "--no-files"])
+        .output()
+        .expect("find filename excluded by --no-files");
+    assert_eq!(file_only_hidden.status.code(), Some(EXIT_OK));
+    assert!(
+        !String::from_utf8_lossy(&file_only_hidden.stdout).contains("PROJ-11"),
+        "--no-files must still exclude matches coming only from file paths:\n{}",
+        String::from_utf8_lossy(&file_only_hidden.stdout)
+    );
+
+    for q_parts in [
+        vec!["find", "石 の 期限切れ", "--in", "docs", "--ref", "HEAD"],
+        vec!["find", "石 -> 期限切れ", "--in", "docs", "--ref", "HEAD"],
+        vec![
+            "find",
+            "expireexchangepoints",
+            "--in",
+            "docs",
+            "--ref",
+            "HEAD",
+        ],
+    ] {
+        let out = Command::new(kcli_bin())
+            .args(["--repo"])
+            .arg(root)
+            .args(&q_parts)
+            .output()
+            .expect("find --in docs --ref HEAD");
+        assert_eq!(out.status.code(), Some(EXIT_OK));
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            txt.contains("docs/guide.md#limitspec"),
+            "expected docs/guide.md#limitspec for {:?}, got:\n{}",
+            q_parts,
+            txt
+        );
+    }
+}
+
+#[test]
+fn issue22_linked_git_worktree_and_submodule_gitdir_file_support() {
+    use kcli::config::resolve_git_dir;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let main_repo = tmp.path().join("main-repo");
+    let wt_dir = tmp.path().join("linked-wt");
+    fs::create_dir_all(&main_repo).unwrap();
+
+    let run_git = |cwd: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    run_git(&main_repo, &["init"]);
+    run_git(&main_repo, &["config", "user.name", "Test"]);
+    run_git(&main_repo, &["config", "user.email", "test@example.com"]);
+    fs::create_dir_all(main_repo.join("src")).unwrap();
+    fs::write(
+        main_repo.join("src/lottery.rs"),
+        "pub fn roll_gacha() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    run_git(&main_repo, &["add", "."]);
+    run_git(&main_repo, &["commit", "-m", "WT-100 ガチャくじ実装"]);
+
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-branch",
+            wt_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        wt_dir.join(".git").is_file(),
+        "worktree .git must be a file"
+    );
+
+    let resolved_wt_gitdir = resolve_git_dir(&wt_dir).expect("resolve worktree gitdir");
+    let wt_cfg = CompiledConfig::load_from_dir(&wt_dir).expect("load cfg in worktree");
+    assert_eq!(
+        wt_cfg.index_path(),
+        resolved_wt_gitdir.join("kcli/index.sqlite")
+    );
+    assert_eq!(
+        wt_cfg.lock_path(),
+        resolved_wt_gitdir.join("kcli/index.lock")
+    );
+
+    // CLI commands inside linked worktree succeed and keep git worktrees clean
+    for args in [
+        vec!["sync"],
+        vec!["sync", "--status"],
+        vec!["brief", "roll_gacha"],
+    ] {
+        let out = Command::new(kcli_bin())
+            .args(["--repo"])
+            .arg(&wt_dir)
+            .args(&args)
+            .output()
+            .expect("run kcli in worktree");
+        assert_eq!(
+            out.status.code(),
+            Some(EXIT_OK),
+            "kcli {:?} failed in worktree:\nstderr={}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    assert!(wt_cfg.index_path().is_file());
+    assert!(wt_cfg.lock_path().is_file());
+    assert!(run_git(&main_repo, &["status", "--porcelain"])
+        .trim()
+        .is_empty());
+    assert!(run_git(&wt_dir, &["status", "--porcelain"])
+        .trim()
+        .is_empty());
+
+    // Relative gitdir: link inside a submodule-like directory also resolves cleanly
+    let rel_mod = tmp.path().join("submod");
+    let rel_target = tmp.path().join("shared-modules/submod");
+    fs::create_dir_all(&rel_mod).unwrap();
+    fs::create_dir_all(&rel_target).unwrap();
+    fs::write(rel_mod.join(".git"), "gitdir: ../shared-modules/submod\n").unwrap();
+    let rel_cfg = CompiledConfig::load_for_repo_root(&rel_mod).expect("load rel gitdir cfg");
+    let rel_canon = rel_target.canonicalize().unwrap();
+    assert_eq!(rel_cfg.index_path(), rel_canon.join("kcli/index.sqlite"));
+    assert_eq!(rel_cfg.lock_path(), rel_canon.join("kcli/index.lock"));
 }

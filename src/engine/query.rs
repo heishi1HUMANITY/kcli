@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDate;
 
-use crate::store::tokenizer::{contains_word_boundary, encode_fts_term, split_ascii_identifier};
+use crate::store::tokenizer::{
+    contains_word_boundary, encode_fts_term, split_ascii_identifier, tokenize_field_for_index,
+    tokens_match_fts_term,
+};
 use crate::store::Store;
 
 /// FTS5 BM25 expression weighted per `SCHEMA_DDL` column order:
@@ -337,7 +340,7 @@ pub fn build_fts_match(clauses: &[AndClause], columns: Option<&[&str]>) -> Optio
             }
         }
         if alt_exprs.is_empty() {
-            return None;
+            continue;
         } else if alt_exprs.len() == 1 {
             parts.push(alt_exprs.into_iter().next().unwrap_or_default());
         } else {
@@ -439,6 +442,46 @@ pub fn matches_all_clauses(
             .iter()
             .any(|alt| alt_matches_text(raw_text, alt, case_sensitive, force_word_boundary_ascii))
     })
+}
+
+/// Evaluate AND-clauses against `raw_text` using the exact same tokenization,
+/// unindexable-clause skipping, and phrase rules as FTS5 (`build_fts_match`).
+pub fn matches_clauses_fts_like(
+    raw_text: &str,
+    clauses: &[AndClause],
+    allow_hex_prefix: bool,
+) -> bool {
+    let tok_buf = tokenize_field_for_index(raw_text);
+    let doc_tokens: Vec<&str> = tok_buf.split_whitespace().collect();
+    let mut active_clauses = 0usize;
+
+    for cl in clauses {
+        if !cl
+            .alts
+            .iter()
+            .any(|alt| encode_fts_term(&alt.term).is_some())
+        {
+            continue;
+        }
+        active_clauses += 1;
+        let matched = cl.alts.iter().any(|alt| {
+            if tokens_match_fts_term(&doc_tokens, &alt.term) == Some(true) {
+                return true;
+            }
+            if allow_hex_prefix {
+                let t = alt.term.trim();
+                if (6..=40).contains(&t.len()) && t.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return alt_matches_text(raw_text, alt, false, false);
+                }
+            }
+            false
+        });
+        if !matched {
+            return false;
+        }
+    }
+
+    active_clauses > 0
 }
 
 pub fn matches_any_not(
