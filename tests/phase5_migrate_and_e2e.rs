@@ -732,6 +732,11 @@ fn test_harness_hook_templates_behavior() {
         "src/lib.rs",
         "pub fn demo_fn(x: i32) -> i32 {\n    x + 1\n}\n",
     );
+    write_file(
+        root,
+        "src/extra.rs",
+        "pub fn helper_fn(x: i32) -> i32 {\n    x * 2\n}\npub fn extra_anchor(x: i32) -> i32 {\n    x + 3\n}\n",
+    );
     git(root, &["add", "."]);
     git_with_date(
         root,
@@ -827,18 +832,55 @@ fn test_harness_hook_templates_behavior() {
         "expected read hook to inject STALE warning on stdout:\n{stale_out}"
     );
 
-    // Also test stale hook via JSON stdin
+    // Also test stale hook via JSON stdin when `jq` is absent (`python3` JSON fallback)
+    #[cfg(unix)]
+    let no_jq_dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().expect("no_jq bin dir");
+        std::os::unix::fs::symlink(kcli_bin(), d.path().join("kcli")).unwrap();
+        for tool in ["bash", "cat", "basename", "dirname", "git", "awk"] {
+            if let Ok(which_out) = Command::new("which").arg(tool).output() {
+                let p = String::from_utf8_lossy(&which_out.stdout)
+                    .trim()
+                    .to_string();
+                if !p.is_empty() {
+                    let _ = std::os::unix::fs::symlink(p, d.path().join(tool));
+                }
+            }
+        }
+        if let Ok(py_out) = Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable, end='')"])
+            .output()
+        {
+            let py_real = String::from_utf8_lossy(&py_out.stdout).trim().to_string();
+            if !py_real.is_empty() {
+                let py_wrapper = d.path().join("python3");
+                fs::write(
+                    &py_wrapper,
+                    format!("#!/bin/sh\nexec \"{py_real}\" \"$@\"\n"),
+                )
+                .unwrap();
+                fs::set_permissions(&py_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        d
+    };
+    #[cfg(unix)]
+    let no_jq_path = no_jq_dir.path().to_str().unwrap().to_string();
+    #[cfg(not(unix))]
+    let no_jq_path = hook_path_env.clone();
+
     let concept_payload = format!(
         r#"{{"tool_input":{{"file_path":"{}"}}}}"#,
         concept_abs.display()
     );
     let mut child2 = Command::new("bash")
         .arg(&read_hook)
-        .env("PATH", &hook_path_env)
+        .env("PATH", &no_jq_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn read hook stale stdin");
+        .expect("spawn read hook stale stdin without jq");
     child2
         .stdin
         .take()
@@ -847,31 +889,178 @@ fn test_harness_hook_templates_behavior() {
         .unwrap();
     let res2 = child2.wait_with_output().unwrap();
     assert_eq!(res2.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&res2.stdout).contains("[STALE]"));
+    assert!(
+        String::from_utf8_lossy(&res2.stdout).contains("[STALE]"),
+        "expected python3 fallback in read hook to detect [STALE] without jq:\n{}",
+        String::from_utf8_lossy(&res2.stdout)
+    );
 
-    // 4. Post-Edit hook refreshes hash non-blocking (exit 0) -> Read hook becomes silent again!
-    let anchor_hook = Command::new("bash")
+    // 4. Post-Edit hook adds unhashed/newly cited anchors safely via `--discover`
+    // WITHOUT wiping existing `[STALE]` warnings on `[^s1]`!
+    let existing_demo = fs::read_to_string(&concept_abs).unwrap();
+    let edited_demo = existing_demo.replacen(
+        "sources:\n",
+        "sources:\n- id: s2\n  resource: code://src/extra.rs#extra_anchor\n",
+        1,
+    ) + "\nAlso calls `helper_fn`.\n";
+    fs::write(&concept_abs, edited_demo).unwrap();
+
+    let mut child_post = Command::new("bash")
         .arg(&post_edit_hook)
+        .env("PATH", &no_jq_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn post-edit hook stdin without jq");
+    child_post
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(concept_payload.as_bytes())
+        .unwrap();
+    let anchor_hook = child_post.wait_with_output().unwrap();
+    assert_eq!(anchor_hook.status.code(), Some(0));
+
+    let demo_after_post = fs::read_to_string(&concept_abs).unwrap();
+    assert!(
+        demo_after_post.contains("code://src/extra.rs#helper_fn"),
+        "expected post-edit hook to discover new `helper_fn` anchor:\n{demo_after_post}"
+    );
+    assert!(
+        demo_after_post.matches("x-kcli-hash:").count() >= 3,
+        "expected s1 (kept stale), s2 (filled), and helper_fn (discovered) to have hashes:\n{demo_after_post}"
+    );
+
+    let still_stale = Command::new("bash")
+        .arg(&read_hook)
         .arg(&concept_abs)
         .env("PATH", &hook_path_env)
         .output()
-        .expect("post-edit-okf-anchor");
-    assert_eq!(anchor_hook.status.code(), Some(0));
+        .expect("read-okf-check after safe post-edit discover");
+    assert_eq!(still_stale.status.code(), Some(0));
+    let still_stale_txt = String::from_utf8_lossy(&still_stale.stdout);
+    assert!(
+        still_stale_txt.contains("[STALE]") && still_stale_txt.contains("[^s1]"),
+        "safe post-edit hook must NOT silently clear existing [STALE] warning on `s1`:\n{still_stale_txt}"
+    );
+
+    // Explicit `--refresh-hashes` clears the stale hash and makes read hook silent again
+    let explicit_refresh = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "anchor", "features/demo", "--refresh-hashes"])
+        .output()
+        .expect("explicit refresh");
+    assert_eq!(explicit_refresh.status.code(), Some(0));
 
     let after_anchor = Command::new("bash")
         .arg(&read_hook)
         .arg(&concept_abs)
         .env("PATH", &hook_path_env)
         .output()
-        .expect("read-okf-check after anchor");
+        .expect("read-okf-check after explicit refresh");
     assert_eq!(after_anchor.status.code(), Some(0));
     assert!(
         String::from_utf8_lossy(&after_anchor.stdout)
             .trim()
             .is_empty(),
-        "expected read hook to return empty stdout after post-edit anchor refresh, got:\n{}",
+        "expected read hook to return empty stdout after explicit anchor refresh, got:\n{}",
         String::from_utf8_lossy(&after_anchor.stdout)
     );
+
+    // 5. Custom `[project].okf_bundle = "docs/kb"` is respected while files outside `docs/kb` are ignored
+    let custom_dir = init_git_repo();
+    let custom_root = custom_dir.path();
+    write_file(
+        custom_root,
+        "kcli.toml",
+        "[project]\nname = \"custom-bundle-hook\"\nokf_bundle = \"docs/kb\"\n",
+    );
+    write_file(
+        custom_root,
+        "src/lib.rs",
+        "pub fn custom_op(v: i32) -> i32 { v + 1 }\npub fn custom_sub(v: i32) -> i32 { v + 2 }\n",
+    );
+    git(custom_root, &["add", "."]);
+    git_with_date(
+        custom_root,
+        &["commit", "-m", "CB-1 init"],
+        "2026-01-01T10:00:00Z",
+    );
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(custom_root)
+            .args(["sync"])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(custom_root)
+            .args([
+                "kb",
+                "write",
+                "features/custom",
+                "--type",
+                "Feature",
+                "--title",
+                "Custom Bundle Concept",
+                "--source",
+                "s1=code://src/lib.rs#custom_op",
+                "--body",
+                "Calls `custom_op`[^s1] and `custom_sub`.\n",
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+
+    let custom_concept = custom_root.join("docs/kb/features/custom.md");
+    write_file(
+        custom_root,
+        "src/lib.rs",
+        "pub fn custom_op(v: i32) -> i32 { v + 99 }\npub fn custom_sub(v: i32) -> i32 { v + 2 }\n",
+    );
+    let custom_read = Command::new("bash")
+        .arg(&read_hook)
+        .arg(&custom_concept)
+        .env("PATH", &hook_path_env)
+        .output()
+        .unwrap();
+    assert_eq!(custom_read.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&custom_read.stdout).contains("[STALE]"),
+        "expected read hook to support custom okf_bundle `docs/kb`:\n{}",
+        String::from_utf8_lossy(&custom_read.stdout)
+    );
+
+    let custom_post = Command::new("bash")
+        .arg(&post_edit_hook)
+        .arg(&custom_concept)
+        .env("PATH", &hook_path_env)
+        .output()
+        .unwrap();
+    assert_eq!(custom_post.status.code(), Some(0));
+    let custom_md_after = fs::read_to_string(&custom_concept).unwrap();
+    assert!(custom_md_after.contains("code://src/lib.rs#custom_sub"));
+
+    write_file(
+        custom_root,
+        "knowledge/ignored_outside.md",
+        "---\ntype: Feature\ntitle: Outside\n---\nNot inside docs/kb.\n",
+    );
+    let outside_res = Command::new("bash")
+        .arg(&read_hook)
+        .arg(custom_root.join("knowledge/ignored_outside.md"))
+        .env("PATH", &hook_path_env)
+        .output()
+        .unwrap();
+    assert_eq!(outside_res.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&outside_res.stdout)
+        .trim()
+        .is_empty());
 }
 
 #[test]
@@ -1218,4 +1407,494 @@ Calculates via `calc_rate`.
     assert_eq!(st.status.code(), Some(0));
     let st_json: JsonValue = serde_json::from_slice(&st.stdout).unwrap();
     assert!(st_json["last_sync_ms"].is_u64());
+}
+
+#[test]
+fn issue28_migrate_freshness_trust_tier_transitive_glossary_and_symlink_parent() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"[project]
+name = "issue28-migrate"
+okf_bundle = "knowledge"
+
+[paths]
+strip_prefixes = ["src/"]
+
+[history]
+ticket_patterns = ['PROJ-\d+']
+doc_only_globs = ["docs/**"]
+"#,
+    );
+
+    // Baseline commit C1 (2025-11-10) before legacy verification date (2025-11-20)
+    write_file(
+        root,
+        "src/pity.rs",
+        "pub fn expire_points(n: i32) -> i32 {\n    n + 1\n}\n",
+    );
+    write_file(
+        root,
+        "src/stable.rs",
+        "pub fn keep_stable(n: i32) -> i32 {\n    n * 10\n}\n",
+    );
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-10 baseline logic"],
+        "2025-11-10T10:00:00Z",
+    );
+    let c1_sha = git(root, &["rev-parse", "--short=7", "HEAD"]);
+
+    // Subsequent commit C2 (2026-01-15) mutates `expire_points` AFTER legacy verification date,
+    // while leaving `keep_stable` untouched.
+    write_file(
+        root,
+        "src/pity.rs",
+        "pub fn expire_points(n: i32) -> i32 {\n    if n < 0 { return 0; }\n    n + 42\n}\n",
+    );
+    // Transitive 3-way glossary + synonym bridge
+    write_file(
+        root,
+        "docs/legacy/glossary.md",
+        "# Legacy Glossary\n\n| 用語 | 別名 | 説明 |\n| --- | --- | --- |\n| AlphaTerm | alpha_alias | Alpha description |\n| BetaTerm | beta_alias | Beta description |\n",
+    );
+    write_file(
+        root,
+        "docs/legacy/synonyms.txt",
+        "bridge_term: alpha_alias, beta_alias, gamma_alias\n",
+    );
+    write_file(
+        root,
+        "docs/legacy/pity_note.md",
+        "# 天井ポイント期限\n- 最終確認日: 2025-11-20\n- 検索語: pity, expire\n- 参照ブランチ: main\n\nCalls `expire_points` when season ends.\n",
+    );
+    write_file(
+        root,
+        "docs/legacy/stable_note.md",
+        "# 固定ルール仕様\n- 最終確認日: 2025-11-20\n- 検索語: stable\n- 参照ブランチ: main\n\nCalls `keep_stable` safely.\n",
+    );
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &[
+            "commit",
+            "-m",
+            "PROJ-20 update expire_points after verified date",
+        ],
+        "2026-01-15T10:00:00Z",
+    );
+    let c2_sha = git(root, &["rev-parse", "--short=7", "HEAD"]);
+
+    let mig = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync", "--migrate-legacy", "--json"])
+        .output()
+        .expect("sync --migrate-legacy");
+    assert_eq!(mig.status.code(), Some(0));
+    let mig_j: JsonValue = serde_json::from_slice(&mig.stdout).expect("json");
+
+    // 1. Transitive 3-way glossary + synonym merge yields ONE unified concept with all 6 terms & both descriptions
+    assert_eq!(
+        mig_j["glossary_created"], 1,
+        "expected transitive bridge to collapse glossary entries into 1 concept: {mig_j}"
+    );
+    let gl_path = root.join("knowledge/glossary/alphaterm.md");
+    let gl_md = fs::read_to_string(&gl_path).unwrap();
+    for tok in [
+        "AlphaTerm",
+        "alpha_alias",
+        "BetaTerm",
+        "beta_alias",
+        "bridge_term",
+        "gamma_alias",
+        "Alpha description",
+        "Beta description",
+    ] {
+        assert!(
+            gl_md.contains(tok),
+            "missing `{tok}` in merged glossary:\n{gl_md}"
+        );
+    }
+
+    // 2. Migrated feature notes preserve `human_verified` trust_tier and baseline C1 commit SHA
+    let pity_md = fs::read_to_string(root.join("knowledge/features/pity-note.md")).unwrap();
+    assert!(
+        pity_md.contains(&format!("x-kcli-commit: {c1_sha}")),
+        "expected legacy baseline commit {c1_sha} stamped in pity-note.md:\n{pity_md}"
+    );
+
+    let okf_find = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "okf", "expire", "--json"])
+        .output()
+        .expect("find okf");
+    assert_eq!(okf_find.status.code(), Some(0));
+    let okf_j: JsonValue = serde_json::from_slice(&okf_find.stdout).expect("json");
+    assert_eq!(
+        okf_j["sub_queries"][0]["result"]["shown"][0]["trust_tier"], "human_verified",
+        "legacy verified concept must retain human_verified trust tier: {okf_j}"
+    );
+
+    let stable_find = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "okf", "keep_stable", "--json"])
+        .output()
+        .expect("find stable okf");
+    let st_okf_j: JsonValue = serde_json::from_slice(&stable_find.stdout).expect("json");
+    assert_eq!(
+        st_okf_j["sub_queries"][0]["result"]["shown"][0]["trust_tier"],
+        "human_verified"
+    );
+
+    // 3. Immediate `kb check` catches pre-migration staleness on `pity-note` (C2 modified `expire_points` after 2025-11-20)
+    // while unchanged `stable-note` stays FRESH (exit 0).
+    let chk_stale = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check", "features/pity-note"])
+        .output()
+        .expect("kb check pity-note");
+    assert_eq!(chk_stale.status.code(), Some(1));
+    let chk_txt = String::from_utf8_lossy(&chk_stale.stdout);
+    assert!(
+        chk_txt.contains("[STALE]")
+            && chk_txt.contains("expire_points")
+            && chk_txt.contains(&c2_sha),
+        "expected immediate [STALE] citing C2 ({c2_sha}) after --migrate-legacy:\n{chk_txt}"
+    );
+
+    let chk_fresh = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check", "features/stable-note"])
+        .output()
+        .expect("kb check stable-note");
+    assert_eq!(
+        chk_fresh.status.code(),
+        Some(0),
+        "unchanged note verified on 2025-11-20 must pass kb check:\n{}",
+        String::from_utf8_lossy(&chk_fresh.stdout)
+    );
+
+    // 4. Symlinked parent directory for `--from` succeeds while direct symlinks & repo-internal escapes are refused
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_base = tempfile::tempdir().expect("real_base");
+        write_file(
+            real_base.path(),
+            "ext_legacy/ext_note.md",
+            "# External Parent Test\n- 最終確認日: 2025-12-01\n- 検索語: ext_parent\n- 参照ブランチ: main\nBody text.\n",
+        );
+
+        let link_host = tempfile::tempdir().expect("link_host");
+        let sym_parent = link_host.path().join("sym_parent");
+        symlink(real_base.path(), &sym_parent).unwrap();
+
+        let from_sym_parent = sym_parent.join("ext_legacy");
+        let ok_ext = Command::new(kcli_bin())
+            .current_dir(root)
+            .args([
+                "sync",
+                "--migrate-legacy",
+                "--from",
+                from_sym_parent.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .expect("--from under symlinked parent");
+        assert_eq!(
+            ok_ext.status.code(),
+            Some(0),
+            "symlinked parent dir for --from must succeed:\nstderr={}",
+            String::from_utf8_lossy(&ok_ext.stderr)
+        );
+        assert!(root.join("knowledge/features/ext-note.md").is_file());
+
+        let direct_link = link_host.path().join("direct_link");
+        symlink(real_base.path().join("ext_legacy"), &direct_link).unwrap();
+        let bad_direct = Command::new(kcli_bin())
+            .current_dir(root)
+            .args([
+                "sync",
+                "--migrate-legacy",
+                "--from",
+                direct_link.to_str().unwrap(),
+            ])
+            .output()
+            .expect("--from direct symlink");
+        assert_eq!(bad_direct.status.code(), Some(2));
+
+        // Repo-internal symlink accessed via symlinked repo parent must still be refused
+        symlink(real_base.path(), root.join("docs/evil_link")).unwrap();
+        let repo_alias = link_host.path().join("repo_alias");
+        symlink(root, &repo_alias).unwrap();
+        let via_alias_escape = repo_alias.join("docs/evil_link/ext_legacy");
+        let bad_alias_escape = Command::new(kcli_bin())
+            .current_dir(root)
+            .args([
+                "sync",
+                "--migrate-legacy",
+                "--from",
+                via_alias_escape.to_str().unwrap(),
+            ])
+            .output()
+            .expect("--from repo alias symlink escape");
+        assert_eq!(bad_alias_escape.status.code(), Some(2));
+    }
+}
+
+#[test]
+fn issue28_v1_1_hardening_full_e2e_regression() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"[project]
+name = "v1-1-full-e2e"
+okf_bundle = "knowledge"
+
+[paths]
+strip_prefixes = ["src/"]
+
+[history]
+ticket_patterns = ['PROJ-\d+']
+doc_only_globs = ["docs/**"]
+"#,
+    );
+
+    // 1. `.gitignore` excluded tree
+    write_file(root, ".gitignore", "ignored_build/\n.git/\n");
+    write_file(
+        root,
+        "ignored_build/secret.rs",
+        "pub fn ignored_secret_sym() -> i32 { 999 }\n",
+    );
+
+    // Core modules including `src/okf.rs::sync_okf` (`::` prefix resolution) & swap target
+    write_file(root, "src/okf.rs", "pub fn sync_okf() -> i32 {\n    1\n}\n");
+    write_file(
+        root,
+        "src/gacha.rs",
+        "pub fn draw_lottery(pt: i32) -> i32 {\n    let a = pt + 1;\n    let b = a * 2;\n    b\n}\n",
+    );
+    write_file(
+        root,
+        "docs/rules.md",
+        "# ガチャ仕様\n交換ポイントの期限切れは当たりと引き換えに処理する。\n",
+    );
+
+    git(root, &["add", "kcli.toml", ".gitignore", "src/", "docs/"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-10 初期ガチャ実装と当たり引き換え"],
+        "2025-11-10T10:00:00Z",
+    );
+
+    // Squash-merge PR without PROJ ID (`pr:42`)
+    write_file(
+        root,
+        "src/pity.rs",
+        "pub fn expire_pity_rule(x: i32) -> i32 {\n    x + 1\n}\n",
+    );
+    git(root, &["add", "src/pity.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "feat: add pity batch for 期限切れ (#42)"],
+        "2025-11-15T10:00:00Z",
+    );
+
+    // Pure line-swap commit (same line count added & removed)
+    write_file(
+        root,
+        "src/gacha.rs",
+        "pub fn draw_lottery(pt: i32) -> i32 {\n    let b = a * 2;\n    let a = pt + 1;\n    b\n}\n",
+    );
+    git(root, &["add", "src/gacha.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-77 reorder draw steps (#77)"],
+        "2025-11-18T10:00:00Z",
+    );
+    let swap_sha = git(root, &["rev-parse", "--short=7", "HEAD"]);
+
+    // Post-verification mutation (2026-01-15) to verify migrated staleness
+    write_file(
+        root,
+        "src/pity.rs",
+        "pub fn expire_pity_rule(x: i32) -> i32 {\n    x + 99\n}\n",
+    );
+    write_file(
+        root,
+        "docs/legacy/pity_spec.md",
+        "# 天井期限仕様\n- 最終確認日: 2025-11-20\n- 検索語: 期限切れ, pity\n- 参照ブランチ: main\n\nUses `expire_pity_rule` for 期限切れ.\n",
+    );
+    git(root, &["add", "src/pity.rs", "docs/legacy/pity_spec.md"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-88 期限切れルールを本番値へ変更"],
+        "2026-01-15T10:00:00Z",
+    );
+
+    // Run `--migrate-legacy` + verify item #7 (post-migration staleness & `human_verified` tier)
+    let mig_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync", "--migrate-legacy", "--json"])
+        .output()
+        .expect("migrate-legacy");
+    assert_eq!(mig_out.status.code(), Some(0));
+
+    let chk_migrated = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check", "features/pity-spec"])
+        .output()
+        .expect("kb check pity-spec");
+    assert_eq!(chk_migrated.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&chk_migrated.stdout).contains("[STALE]"));
+
+    // Item #1: `.gitignore` excluded file never appears in symbols or refs
+    let sym_ignored = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "symbols", "ignored_secret_sym", "--json"])
+        .output()
+        .unwrap();
+    let sj: JsonValue = serde_json::from_slice(&sym_ignored.stdout).unwrap();
+    assert_eq!(sj["sub_queries"][0]["result"]["total_hits"], 0);
+
+    let ref_ignored = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "ignored_secret_sym", "--json"])
+        .output()
+        .unwrap();
+    let rj: JsonValue = serde_json::from_slice(&ref_ignored.stdout).unwrap();
+    assert_eq!(rj["sub_queries"][0]["result"]["total_hits"], 0);
+
+    // Item #2: Japanese okurigana & short hiragana queries work across tickets & brief
+    for ja_q in ["期限切れ", "当たり", "引き換え"] {
+        let fq = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["find", "--in", "tickets", ja_q, "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(fq.status.code(), Some(0));
+        let fj: JsonValue = serde_json::from_slice(&fq.stdout).unwrap();
+        assert!(
+            fj["sub_queries"][0]["result"]["total_hits"]
+                .as_u64()
+                .unwrap()
+                >= 1,
+            "expected Japanese query `{ja_q}` to match >=1 ticket: {fj}"
+        );
+    }
+
+    // Item #3: Squash-merge PR extraction `#42` -> `pr:42` and `#77` -> `PROJ-77`
+    let pr_insp = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "#42", "#77", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(pr_insp.status.code(), Some(0));
+    let pj: JsonValue = serde_json::from_slice(&pr_insp.stdout).unwrap();
+    assert_eq!(pj["items"][0]["ticket_id"], "pr:42");
+    assert_eq!(pj["items"][1]["ticket_id"], "PROJ-77");
+
+    // Item #4: Line-swap commit records positive effective_loc & modified symbol
+    let swap_tkt_insp = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "PROJ-77", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(swap_tkt_insp.status.code(), Some(0));
+    let swt: JsonValue = serde_json::from_slice(&swap_tkt_insp.stdout).unwrap();
+    assert!(
+        swt["items"][0]["total_effective_loc"].as_i64().unwrap() > 0
+            && swt["items"][0]["commits"][0]["effective_loc"]
+                .as_i64()
+                .unwrap()
+                > 0,
+        "line-swap ticket must record >0 effective_loc: {swt}"
+    );
+
+    let swap_insp = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", &format!("commit:{swap_sha}"), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(swap_insp.status.code(), Some(0));
+    let swj: JsonValue = serde_json::from_slice(&swap_insp.stdout).unwrap();
+    assert!(
+        swj["items"][0]["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| {
+                s["symbol_qname"] == "draw_lottery"
+                    && (s["added_lines"].as_i64().unwrap_or(0)
+                        + s["deleted_lines"].as_i64().unwrap_or(0))
+                        > 0
+            }),
+        "line-swap commit must record modified `draw_lottery` with >0 changed lines: {swj}"
+    );
+
+    // Item #6: Non-TTY `kb write` never hangs (`Stdio::null()` and `--stdin`)
+    let kb_null = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "kb",
+            "write",
+            "features/gacha",
+            "--type",
+            "Feature",
+            "--title",
+            "Gacha Spec",
+            "--body",
+            "Direct body without TTY hang.",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(kb_null.status.code(), Some(0));
+
+    let mut kb_pipe = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "kb",
+            "write",
+            "features/stdin-note",
+            "--type",
+            "Feature",
+            "--title",
+            "Stdin Spec",
+            "--stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    kb_pipe
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Body supplied from pipe.")
+        .unwrap();
+    let pipe_res = kb_pipe.wait_with_output().unwrap();
+    assert_eq!(pipe_res.status.code(), Some(0));
+
+    // Item #5: `okf::sync_okf` resolves symbol while `okf:features/gacha` resolves OKF concept
+    let colon_insp = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "okf::sync_okf", "okf:features/gacha", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(colon_insp.status.code(), Some(0));
+    let cj: JsonValue = serde_json::from_slice(&colon_insp.stdout).unwrap();
+    assert_eq!(cj["items"][0]["kind"], "symbol");
+    assert_eq!(cj["items"][0]["file_path"], "src/okf.rs");
+    assert_eq!(cj["items"][1]["kind"], "okf");
+    assert_eq!(cj["items"][1]["concept_id"], "features/gacha");
 }
