@@ -1,36 +1,79 @@
 # kcli
 
-AI コーディングエージェントが少ない往復（ターン）と少ないトークンでコードベースを調査し、得られた知見を **Open Knowledge Format (OKF) v0.3** として蓄積・鮮度検証するための、言語・フレームワーク非依存 CLI ツール。
+**English** | [日本語](README.ja.md)
 
-詳細なアーキテクチャおよび実装仕様は **[`docs/SPEC.md`](docs/SPEC.md)** を参照してください。
-
----
-
-## 特徴
-
-- **初動1往復の縦串ブリーフィング (`kcli brief`):** 1回のコマンド実行で「OKFナレッジ・起点/中核コード・DBスキーマ・本丸/直近チケット」の縦串マップと、コミット履歴から自動学習した「自然言語 ↔ コード識別子」共起ブリッジを返却。
-- **言語・FW非依存のコード解析:** Tree-sitter 共通シンボル抽象（未対応言語は字句フォールバック）＋ 参照グラフトポロジ（Caller IDF）＋ 宣言的プロファイル（[`kcli.toml.example`](kcli.toml.example)）により任意のアーキテクチャに適応。
-- **OKF v0.3 ネイティブ & ピンポイント鮮度検証 (`kcli kb`):** 知識の正本をポータブルな OKF v0.3 Markdown バンドルとして管理し、`x-kcli-*` 拡張アンカーハッシュにより関数やカラム変更時に該当段落だけをピンポイントで鮮度警告。
-- **メカニズムとポリシーの分離:** CLI 側は書き込み制限や隔離フォルダを持たず自由な知識還元を可能にし、権限制御や自動フック（Read / Post-Edit）は各ユーザーのエージェントハーネス側に委ねる設計。
-- **高速・ローカル完結の単一バイナリ:** Rust + SQLite (WAL / FTS5) による外部通信ゼロ・ランタイム依存ゼロの単一バイナリ構成。リベース安全な差分インデックス更新によりコミット直後も数十ミリ秒で応答。
+A fast, offline, single-binary CLI that helps AI coding agents orient in any codebase in one turn and maintain verified project knowledge in **Open Knowledge Format (OKF) v0.3**.
 
 ---
 
-## コマンド一覧
+## Why kcli?
 
-| コマンド | 用途 |
+- **1-turn vertical briefing (`kcli brief`):** One command returns relevant OKF knowledge, entrypoints and core symbols, database tables, key/recent tickets, and auto-learned natural-language-to-identifier co-occurrence bridges.
+- **Stack-agnostic analysis:** Uses Tree-sitter symbol extraction (with lexical fallback for unsupported languages), Caller-IDF reference graph ranking, and an optional declarative profile ([`kcli.toml.example`](kcli.toml.example)).
+- **OKF v0.3 knowledge with pinpoint staleness checks (`kcli kb`):** Stores portable Markdown knowledge with `x-kcli-*` anchor hashes so `kb check` flags the exact paragraph when a referenced function or DB column changes.
+- **Local & zero-dependency:** Written in Rust with bundled SQLite (WAL + FTS5). Zero network calls, read-only toward your repo and DB, and rebase-safe incremental sync in tens of milliseconds.
+- **Harness-agnostic:** No built-in write locks or quarantine folders—leave permissions and hooks to your agent harness (see [`templates/harness/`](templates/harness/)).
+
+---
+
+## Quick Start
+
+### Build from source
+
+```bash
+cargo build --release
+# Binary is at ./target/release/kcli
+```
+
+Or install into your Cargo `bin` directory:
+
+```bash
+cargo install --path .
+```
+
+### Basic usage
+
+Run inside any Git repository (works zero-config, or copy [`kcli.toml.example`](kcli.toml.example) to `kcli.toml`):
+
+```bash
+# 1. Get a 1-turn overview of a feature or term
+kcli brief "checkout retry"
+
+# 2. Deep-dive into concepts, symbols, files, DB tables, or tickets in one call
+kcli inspect features/checkout src/order.rs::retry_payment orders PROJ-123
+
+# 3. Search a specific facet or aggregate hotspots
+kcli find --in tickets --agg "checkout"
+kcli find --in refs "retry_payment"
+
+# 4. Record and verify OKF v0.3 knowledge
+kcli kb write features/checkout --type Feature --title "Checkout Retry" --body "..."
+kcli kb check
+```
+
+---
+
+## Commands
+
+| Command | Purpose |
 | --- | --- |
-| `kcli brief <語...>` | **【初動調査】** OKF知識・起点/中核コード・データスキーマ・重要履歴を1画面で縦串要約 |
-| `kcli inspect <対象...>` | **【深掘り】** OKF Concept・シンボル・ファイル・DBテーブル・チケットIDを自動判別して一括詳細表示（1-hop Call Graph & Blame 統合） |
-| `kcli find <語...>` | **【網羅検索・集計】** `--in tickets\|refs\|symbols\|db\|docs\|okf` による軸別検索およびホットスポット集計（`--agg`） |
-| `kcli kb <subcommand>` | **【知識蓄積・検証】** OKF v0.3 の作成更新（`write`）、アンカー付与（`anchor`）、同義語管理（`alias`）、鮮度検査（`check`）、共有パック（`pack` / `import`） |
-| `kcli sync [--full\|--status]` | **【管理】** インデックス状態の診断・強制フル再構築（通常はクエリ時に自動差分同期） |
+| `kcli brief <terms...>` | **Orient:** Summarize OKF knowledge, entrypoints/core code, DB schema, and key/recent history in one screen |
+| `kcli inspect <targets...>` | **Deep dive:** Auto-classify and inspect OKF concepts, symbols, files, DB tables, commits, or tickets (with 1-hop call graph & blame) |
+| `kcli find <terms...>` | **Search & aggregate:** Faceted search (`--in tickets\|refs\|symbols\|db\|docs\|okf`) and hotspot aggregation (`--agg`) |
+| `kcli kb <subcommand>` | **Knowledge upkeep:** Create/update (`write`), anchor (`anchor`), manage aliases (`alias`), verify staleness (`check`), and share bundles (`pack` / `import`) |
+| `kcli sync [--full\|--status]` | **Index management:** Inspect index health or force a full rebuild (incremental sync runs automatically on every query) |
 
 ---
 
-## ドキュメント・タスク管理
+## Documentation
 
-- **詳細設計書:** [`docs/SPEC.md`](docs/SPEC.md)
-- **設定サンプル:** [`kcli.toml.example`](kcli.toml.example)
-- **エージェント向けガイド & ガードレール:** [`AGENTS.md`](AGENTS.md) / [`docs/guardrails/README.md`](docs/guardrails/README.md)
-- **実装ロードマップ:** GitHub Issues / Milestones でフェーズ別に管理しています。
+- **Full Specification:** [`docs/SPEC.md`](docs/SPEC.md)
+- **Configuration Example:** [`kcli.toml.example`](kcli.toml.example)
+- **Agent Harness Templates:** [`templates/harness/README.md`](templates/harness/README.md)
+- **Agent Guide & Guardrails:** [`AGENTS.md`](AGENTS.md) / [`docs/guardrails/README.md`](docs/guardrails/README.md)
+
+---
+
+## License
+
+Released into the public domain under [The Unlicense](LICENSE).

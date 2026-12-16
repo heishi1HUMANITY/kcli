@@ -1,49 +1,49 @@
-# kcli ガードレール運用ガイド
+# kcli Guardrails Operation Guide
 
-本リポジトリの AI 開発ガードレールは [AgentHarnessKit](https://github.com/heishi1HUMANITY/AgentHarnessKit) をベースに構成されています。
+This repository's AI development guardrails are built on [AgentHarnessKit](https://github.com/heishi1HUMANITY/AgentHarnessKit).
 
 ---
 
-## 1. ディレクトリ構成と `.agent-harness/` 隔離規約
+## 1. Directory Layout and `.agent-harness/` Isolation Rules
 
-AgentHarnessKit のインストーラおよび診断ツール（`kit.py diagnose` / `kit.py status` / `kit.py upgrade-plan`）は、`.agent-harness/` 配下に以下の3要素のみが存在することを前提としています。
+AgentHarnessKit's installer and diagnostic tools (`kit.py diagnose` / `kit.py status` / `kit.py upgrade-plan`) expect only the following three entries under `.agent-harness/`:
 
-| パス | 役割 | 編集方針 |
+| Path | Role | Edit Policy |
 | --- | --- | --- |
-| `.agent-harness/verify.py` | 標準検証ランナー（JSON Receipt を標準出力、ログを標準エラーへ出力） | **手編集禁止**（AgentHarnessKit `templates/verify.py` のまま維持） |
-| `.agent-harness/checks.json` | 検証ゲート（v2 スキーマ）で実行するコマンド定義 | 承認済みコマンドのみ登録 |
-| `.agent-harness/kit/` | ポータブルなスキルバンドル・スキーマ群（Markdown / JSON のみ） | `kit.py bundle --apply` 経由で管理 |
+| `.agent-harness/verify.py` | Standard verification runner (writes JSON receipt to stdout and logs to stderr) | **Do not hand-edit** (keep identical to AgentHarnessKit `templates/verify.py`) |
+| `.agent-harness/checks.json` | Verification gate (v2 schema) command definitions | Register approved commands only |
+| `.agent-harness/kit/` | Portable skill bundle and schemas (Markdown / JSON only) | Manage via `kit.py bundle --apply` |
 
-**重要:** プロジェクト固有のポリシー・境界ルール・検証スクリプト・テストは `.agent-harness/` には置かず、以下に分離配置しています（`.agent-harness/` に別ファイルを置くと `unknown_entries` として `incomplete_install` 扱いになります）。
+**Important:** Do not place project-specific policies, boundary rules, verification scripts, or tests inside `.agent-harness/` (extra files in `.agent-harness/` are flagged as `unknown_entries` / `incomplete_install`). They are stored separately at:
 
-- `docs/guardrails/boundary-rules.json`: [`docs/SPEC.md`](../SPEC.md) §2 の11モジュール階層に基づく Rust 依存境界ルール
-- `docs/guardrails/team-policy.json`: 現在の必須チェックとスキップ禁止ポリシー（[`team-policy.schema.json`](../../.agent-harness/kit/schemas/team-policy.schema.json) 準拠）
-- `docs/guardrails/ci-policy.json`: CI 保護対象サーフェス定義（[`ci-policy.schema.json`](../../.agent-harness/kit/schemas/ci-policy.schema.json) 準拠）
-- `docs/guardrails/ticket-flow.json`: Issue 駆動開発用の宣言的ワークフロー設定（[`ticket-flow-config.schema.json`](../../.agent-harness/kit/schemas/ticket-flow-config.schema.json) 準拠）
-- `docs/guardrails/rust-phase-checks.template.json` / `rust-phase-policy.template.json`: Issue #1（`Cargo.toml` 導入時）に昇格させるためのテンプレート
-- `scripts/guardrails/check_spec_invariants.py`: 設計・構成不変条件および Phase 1 昇格ゲート検査
-- `scripts/guardrails/check_rust_boundaries.py`: Rust モジュール依存境界・`std::process::exit` 検査
-- `tests/guardrails/test_guardrails.py`: 上記チェッカーの陽性・陰性フィクスチャ単体テスト
-- `.github/workflows/harness-gate.yml`: PR / `main` push で `verify.py` を実行する最小 CI ゲート
+- `docs/guardrails/boundary-rules.json`: Rust module dependency boundary rules based on the 11-module architecture in [`docs/SPEC.md`](../SPEC.md) §2
+- `docs/guardrails/team-policy.json`: Active required checks and skip-forbid policy (conforms to [`team-policy.schema.json`](../../.agent-harness/kit/schemas/team-policy.schema.json))
+- `docs/guardrails/ci-policy.json`: Protected CI surface definitions (conforms to [`ci-policy.schema.json`](../../.agent-harness/kit/schemas/ci-policy.schema.json))
+- `docs/guardrails/ticket-flow.json`: Declarative workflow configuration for issue-driven development (conforms to [`ticket-flow-config.schema.json`](../../.agent-harness/kit/schemas/ticket-flow-config.schema.json))
+- `docs/guardrails/rust-phase-checks.template.json` / `rust-phase-policy.template.json`: Templates for promoting the gate in Issue #1 (when `Cargo.toml` is introduced)
+- `scripts/guardrails/check_spec_invariants.py`: Design/structure invariant and Phase 1 gate promotion checker
+- `scripts/guardrails/check_rust_boundaries.py`: Rust module dependency boundary and `std::process::exit` checker
+- `tests/guardrails/test_guardrails.py`: Positive and negative fixture unit tests for the checkers above
+- `.github/workflows/harness-gate.yml`: Minimal CI gate running `verify.py` on PRs and pushes to `main`
 
 ---
 
-## 2. 日常の検証コマンド
+## 2. Routine Verification Commands
 
-プロジェクトルートから実行します（検査対象の作業ツリー内に一時ファイルや Receipt を書き出さないでください）。
+Run from the project root (never write temporary files or receipts inside the working tree under inspection):
 
 ```bash
-# 基本ゲート実行（Receipt はリポジトリ外に保存）
+# Run the baseline gate (save receipt outside the repository)
 python3 .agent-harness/verify.py > /tmp/kcli-receipt.json
 
-# チームポリシーを明示適用して実行
+# Run with the team policy explicitly enforced
 python3 .agent-harness/verify.py --policy docs/guardrails/team-policy.json > /tmp/kcli-receipt-policy.json
 
-# 単体テストのみ個別実行
+# Run only the guardrail unit tests
 python3 -m unittest discover -s tests/guardrails -v
 ```
 
-外部の `AgentHarnessKit` チェックアウト（`<KIT>`）を用いた診断・状態確認・アップグレード確認:
+Diagnostics, status checks, and upgrade planning using an external `AgentHarnessKit` checkout (`<KIT>`):
 
 ```bash
 python3 "<KIT>/tools/kit.py" diagnose .
@@ -53,41 +53,41 @@ python3 "<KIT>/tools/kit.py" upgrade-plan . --plan-out /tmp/kcli-upgrade-plan.js
 
 ---
 
-## 3. Phase 1 昇格手順（Issue #1 で `Cargo.toml` を導入するとき）
+## 3. Phase 1 Gate Promotion Procedure (Introducing `Cargo.toml` in Issue #1)
 
-`scripts/guardrails/check_spec_invariants.py` は **Fail-Closed の Phase 1 昇格ガード** を備えています。`Cargo.toml` がリポジトリに存在する状態で `.agent-harness/checks.json` が事前フェーズのままの場合、`spec-invariants` は即座に `FAIL`（終了コード `1`）になります。
+`scripts/guardrails/check_spec_invariants.py` enforces a **fail-closed Phase 1 promotion guard**. If `Cargo.toml` exists in the repository while `.agent-harness/checks.json` is still in its pre-Rust state, `spec-invariants` fails immediately (`FAIL`, exit code `1`).
 
-Issue #1 で Rust プロジェクト骨格を導入する際は、同一 PR / コミット内で以下を実施してください。
+When introducing the Rust project skeleton in Issue #1, apply all of the following in the same PR / commit:
 
-1. `docs/guardrails/rust-phase-checks.template.json` を `.agent-harness/checks.json` へ反映する（`rust-fmt`, `rust-clippy`, `rust-test`, `rust-boundaries` を有効化）。
-2. `docs/guardrails/rust-phase-policy.template.json` を `docs/guardrails/team-policy.json` へ反映する。
-3. `.github/workflows/harness-gate.yml` に Rust ツールチェーン導入ステップ（例: SHA ピン留めした `dtolnay/rust-toolchain` 等）を追加する。
-4. 全モジュールが `src/` に揃うまで未実装モジュール用の `require_modules_present` や暫定許可が必要になる場合は、`docs/guardrails/boundary-rules.json` の変更内容を独立レビュー対象として明示する。
-
----
-
-## 4. 保護対象サーフェスと人間の判断（Human Ownership）
-
-以下は開発中のエージェントが独断で緩和・変更してはならない保護対象（`docs/guardrails/ci-policy.json`）です。
-
-- **検証ランナー・設定・ポリシー:** `.agent-harness/verify.py`, `.agent-harness/checks.json`, `docs/guardrails/*.json`
-- **テストスキップ・期待値変更:** `skip_policy: "allow_partial"` への緩和や、既存の失敗テスト・期待値の書き換え
-- **ネットワーク依存禁止例外:** `Cargo.toml` に `reqwest` / `ureq` / `hyper` 等の HTTP クライアント系クレートを追加する場合は、設計変更合意のうえ該当行に `# guardrail-allow: <理由>` コメントを付与する
-- **GitHub リポジトリ設定と CI ポリシー境界:**
-  - `main` ブランチ保護および `harness-gate` の必須チェック指定はオーナーが GitHub 上で設定します。
-  - 信頼境界を強固にする場合、CI 上の `verify.py --policy` には PR ワークスペース内のファイルではなく、保護された `main` ブランチや外部ストアから `$RUNNER_TEMP` へ取得したチームポリシーを渡してください（`ci-policy.json` 自体は `verify.py --policy` に渡さないこと）。
+1. Apply `docs/guardrails/rust-phase-checks.template.json` to `.agent-harness/checks.json` (enabling `rust-fmt`, `rust-clippy`, `rust-test`, and `rust-boundaries`).
+2. Apply `docs/guardrails/rust-phase-policy.template.json` to `docs/guardrails/team-policy.json`.
+3. Add a Rust toolchain setup step to `.github/workflows/harness-gate.yml` (e.g., a SHA-pinned `dtolnay/rust-toolchain` action or equivalent).
+4. If temporary allowances or `require_modules_present` adjustments are needed before all modules exist under `src/`, explicitly flag any changes to `docs/guardrails/boundary-rules.json` for independent review.
 
 ---
 
-## 5. Issue 駆動開発と独立レビュー
+## 4. Protected Surfaces and Human Ownership
 
-AgentHarnessKit の `ticket_flow.py` を使う場合は、`docs/guardrails/ticket-flow.json` を設定ファイルとして渡します。
+The following protected surfaces (`docs/guardrails/ci-policy.json`) must not be weakened or modified unilaterally by development agents:
+
+- **Verification runner, config, and policies:** `.agent-harness/verify.py`, `.agent-harness/checks.json`, `docs/guardrails/*.json`
+- **Test skips and expected outputs:** Relaxing `skip_policy` to `"allow_partial"`, or rewriting failing tests / expected outputs
+- **Network dependency exceptions:** Adding HTTP client crates such as `reqwest`, `ureq`, or `hyper` to `Cargo.toml` requires explicit design approval and an inline `# guardrail-allow: <reason>` comment on the dependency line
+- **GitHub repository settings and CI policy boundary:**
+  - `main` branch protection and requiring the `harness-gate` check are configured on GitHub by the repository owner.
+  - To enforce a strict trust boundary in CI, pass a team policy fetched from the protected `main` branch or an external store into `$RUNNER_TEMP` to `verify.py --policy`, rather than a file from the PR workspace (and never pass `ci-policy.json` itself to `verify.py --policy`).
+
+---
+
+## 5. Issue-Driven Development and Independent Review
+
+When using AgentHarnessKit's `ticket_flow.py`, pass `docs/guardrails/ticket-flow.json` as the configuration file:
 
 ```bash
-# 次の着手可能 Issue を確認
+# Check the next ready issue
 python3 "<KIT>/tools/ticket_flow.py" next --config docs/guardrails/ticket-flow.json --github
 
-# 設計/実装の独立レビュー用パケットをリポジトリ外へ生成・検証
+# Generate and validate an independent review packet outside the repository
 python3 "<KIT>/tools/ticket_flow.py" packet --repo-root . --base main --issue 1 --criteria "<acceptance criteria>" --out /tmp/kcli-packet.json
 python3 "<KIT>/tools/ticket_flow.py" packet-check --packet /tmp/kcli-packet.json --repo-root . --base main
 python3 "<KIT>/tools/ticket_flow.py" review verify --repo-root . --config docs/guardrails/ticket-flow.json --out /tmp/kcli-checks.json
@@ -95,9 +95,9 @@ python3 "<KIT>/tools/ticket_flow.py" review verify --repo-root . --config docs/g
 
 ---
 
-## 6. ロールバック手順
+## 6. Rollback Procedure
 
-本ガードレール導入を取り消す場合は、`git` で追加ファイルを戻すか、外部 `<KIT>` から以下を実行します（`--apply` なしはプレビューのみ）。
+To roll back the guardrails installation, either revert the added files via `git` or run the following from an external `<KIT>` checkout (omitting `--apply` runs a preview only):
 
 ```bash
 python3 "<KIT>/tools/kit.py" recover . --plan /tmp/install-plan.json

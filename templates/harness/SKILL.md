@@ -3,8 +3,8 @@ name: kcli-codebase-intel
 description: Use kcli for 1-turn codebase orientation, deep symbol/ticket inspection, exhaustive search, and OKF v0.3 knowledge upkeep.
 ---
 
-## コードベース調査と知識蓄積ルール
+## Codebase Investigation and Knowledge Upkeep Rules
 
-- 新規箇所の調査を始める際は、個別に `grep` する前に必ず `kcli brief "<調査したい機能・用語>"` を1回実行して全体地図（OKF知識・起点コード・DB・重要履歴）を取得すること。
-- 深掘りは `kcli inspect <対象1> <対象2>...` でまとめて行い、網羅検索が必要な場合のみ `kcli find` を使うこと。
-- 調査で新たに判明した仕様・エッジケース・用語対応は `knowledge/` 配下の OKF ファイル（`kcli kb write` またはファイル編集＋`kcli kb anchor`）へ積極的に記録・更新すること。
+- Before running ad-hoc `grep` searches in an unfamiliar area, always run `kcli brief "<feature or term>"` once to get a vertical map (OKF knowledge, entrypoint/core code, DB schema, and key history).
+- Use `kcli inspect <target1> <target2>...` to batch deep dives, and use `kcli find` only when exhaustive search or aggregation is needed.
+- Actively record and update newly discovered specs, edge cases, and term mappings in OKF files under `knowledge/` (using `kcli kb write`, or editing the file and running `kcli kb anchor`).
