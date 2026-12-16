@@ -873,3 +873,305 @@ fn test_harness_hook_templates_behavior() {
         String::from_utf8_lossy(&after_anchor.stdout)
     );
 }
+
+#[test]
+fn test_audit_slice6_security_idempotency_collisions_and_edge_cases() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"[project]
+name = "audit-slice6"
+okf_bundle = "knowledge"
+
+[paths]
+exclude = ["secrets/**"]
+
+[legacy]
+notes_globs = ["docs/legacy/*.md"]
+"#,
+    );
+
+    write_file(
+        root,
+        "src/lib.rs",
+        "pub fn calc_rate(x: i32) -> i32 {\n    x + 1\n}\n",
+    );
+
+    write_file(
+        root,
+        "docs/legacy/glossary.md",
+        r#"# Mixed Glossary
+
+| English | Description |
+| --- | --- |
+| QuotaLimit | Monthly request quota cap |
+
+| 用語 | 別名 | 説明 |
+| --- | --- | --- |
+| レート | rate_calc | 換算レート算出 |
+"#,
+    );
+
+    write_file(
+        root,
+        "docs/legacy/feature_rate.md",
+        r#"# Rate Spec
+> - 最終確認日: 2025-11-20
+> - 検索語: rate_kw
+> - 参照ブランチ: main
+
+Calculates via `calc_rate`.
+"#,
+    );
+
+    // Pre-create native feature file that should NEVER be clobbered
+    write_file(
+        root,
+        "knowledge/features/native-guard.md",
+        "---\ntype: Feature\ntitle: Handcrafted Native Feature\nstatus: stable\n---\n\nAuthoritative manual content.\n",
+    );
+    write_file(
+        root,
+        "docs/legacy/native_guard.md",
+        "# Legacy Duplicate\n- 最終確認日: 2025-01-01\n- 検索語: native\n- 参照ブランチ: main\nShould skip.\n",
+    );
+
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &["commit", "-m", "AUDIT-1 init"],
+        "2026-01-02T10:00:00Z",
+    );
+
+    // 1. Verify notes_globs does NOT hijack glossary.md, header collision is fixed, blockquote+bullet header works, and native file is protected
+    let out1 = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync", "--migrate-legacy", "--json"])
+        .output()
+        .expect("migrate 1");
+    assert_eq!(out1.status.code(), Some(0));
+    let j1: JsonValue = serde_json::from_slice(&out1.stdout).unwrap();
+    assert!(!root.join("knowledge/features/glossary.md").exists());
+
+    let quota_gl = fs::read_to_string(root.join("knowledge/glossary/quotalimit.md")).unwrap();
+    assert!(quota_gl.contains("type: Domain Term"));
+    assert!(quota_gl.contains("Monthly request quota cap"));
+
+    let rate_gl = fs::read_to_string(root.join("knowledge/glossary/rate-calc.md")).unwrap();
+    assert!(rate_gl.contains("type: Domain Term"));
+
+    let feat_rate = fs::read_to_string(root.join("knowledge/features/feature-rate.md")).unwrap();
+    assert!(feat_rate.contains("2025-11-20T00:00:00Z"), "{feat_rate}");
+    assert!(feat_rate.contains("rate_kw"), "{feat_rate}");
+    assert!(
+        feat_rate.contains("code://src/lib.rs#calc_rate"),
+        "{feat_rate}"
+    );
+    assert!(feat_rate.contains("x-kcli-hash:"), "{feat_rate}");
+
+    let native_after = fs::read_to_string(root.join("knowledge/features/native-guard.md")).unwrap();
+    assert!(native_after.contains("Authoritative manual content."));
+    assert!(
+        j1["skipped_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("features/native-guard")),
+        "expected features/native-guard in skipped_files: {:?}",
+        j1
+    );
+
+    // 2. Mutate anchored code and confirm re-running `--migrate-legacy` preserves stale x-kcli-hash!
+    write_file(
+        root,
+        "src/lib.rs",
+        "pub fn calc_rate(x: i32) -> i32 {\n    x + 777\n}\n",
+    );
+    let out2 = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync", "--migrate-legacy", "--json"])
+        .output()
+        .expect("migrate rerun after edit");
+    assert_eq!(out2.status.code(), Some(0));
+
+    let chk_stale = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check", "features/feature-rate"])
+        .output()
+        .expect("kb check stale");
+    assert_eq!(chk_stale.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&chk_stale.stdout).contains("[STALE]"),
+        "expected [STALE] warning preserved across --migrate-legacy rerun:\n{}",
+        String::from_utf8_lossy(&chk_stale.stdout)
+    );
+
+    // 3. Cross-invocation slug collision & external `--from` exclusions + symlink rejections
+    let ext_outside = tempfile::tempdir().expect("outside");
+    write_file(
+        ext_outside.path(),
+        "sub/evil_note.md",
+        "# Evil\n- 最終確認日: 2025-01-01\n- 検索語: evil\n- 参照ブランチ: main\nNo.\n",
+    );
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(ext_outside.path(), root.join("docs/evil_dir_link")).unwrap();
+        for bad_from in [
+            "docs/evil_dir_link",
+            "docs/evil_dir_link/",
+            "docs/evil_dir_link/sub",
+            "docs/../docs/evil_dir_link/sub",
+        ] {
+            let bad = Command::new(kcli_bin())
+                .current_dir(root)
+                .args(["sync", "--migrate-legacy", "--from", bad_from])
+                .output()
+                .expect("bad symlink --from");
+            assert_eq!(
+                bad.status.code(),
+                Some(2),
+                "expected exit 2 refusing symlinked `--from {bad_from}`"
+            );
+        }
+    }
+
+    let ext2 = tempfile::tempdir().expect("ext2");
+    write_file(
+        ext2.path(),
+        "feature_rate.md",
+        "# External Rate v2\n- 最終確認日: 2025-12-05\n- 検索語: ext_rate\n- 参照ブランチ: release-2\nExternal note body.\n",
+    );
+    write_file(
+        ext2.path(),
+        "secrets/leak.md",
+        "# Secret Leak\n- 最終確認日: 2025-12-05\n- 検索語: leak\n- 参照ブランチ: main\nExcluded.\n",
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(ext_outside.path(), ext2.path().join("linked_sub")).unwrap();
+
+    let ext_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "sync",
+            "--migrate-legacy",
+            "--from",
+            ext2.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("ext2 migrate");
+    assert_eq!(ext_out.status.code(), Some(0));
+    assert!(!root.join("knowledge/features/leak.md").exists());
+    assert!(!root.join("knowledge/features/evil-note.md").exists());
+
+    // Original feature-rate.md keeps docs/legacy/feature_rate.md; new distinct source gets feature-rate-2.md
+    let orig_rate = fs::read_to_string(root.join("knowledge/features/feature-rate.md")).unwrap();
+    assert!(orig_rate.contains("x-kcli-migrated-from: docs/legacy/feature_rate.md"));
+    let second_rate =
+        fs::read_to_string(root.join("knowledge/features/feature-rate-2.md")).unwrap();
+    assert!(second_rate.contains("External Rate v2"));
+
+    // Re-running same ext2 updates feature-rate-2 idempotently without creating feature-rate-3
+    let ext_rerun = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "sync",
+            "--migrate-legacy",
+            "--from",
+            ext2.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("ext2 rerun");
+    assert_eq!(ext_rerun.status.code(), Some(0));
+    assert!(!root.join("knowledge/features/feature-rate-3.md").exists());
+
+    // 4. Hook jq empty string fallback & `--` option-injection safety + sync --status
+    let templates_dir = repo_root().join("templates/harness/hooks");
+    let read_hook = templates_dir.join("read-okf-check.sh");
+    let post_hook = templates_dir.join("post-edit-okf-anchor.sh");
+    let kcli_dir = Path::new(kcli_bin()).parent().unwrap();
+    let hook_path_env = format!(
+        "{}:{}",
+        kcli_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let fallback_payload = format!(
+        r#"{{"tool_input":{{"file_path":"","path":"{}"}}}}"#,
+        root.join("knowledge/features/feature-rate.md").display()
+    );
+    let mut c1 = Command::new("bash")
+        .arg(&read_hook)
+        .env("PATH", &hook_path_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c1.stdin
+        .take()
+        .unwrap()
+        .write_all(fallback_payload.as_bytes())
+        .unwrap();
+    let r1 = c1.wait_with_output().unwrap();
+    assert_eq!(r1.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&r1.stdout).contains("[STALE]"),
+        "expected read hook fallback to `.tool_input.path` when `file_path` is empty"
+    );
+
+    let mut c2 = Command::new("bash")
+        .arg(&post_hook)
+        .env("PATH", &hook_path_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2.stdin
+        .take()
+        .unwrap()
+        .write_all(fallback_payload.as_bytes())
+        .unwrap();
+    let r2 = c2.wait_with_output().unwrap();
+    assert_eq!(r2.status.code(), Some(0));
+
+    let dash_path = "-odd/knowledge/features/sample.md";
+    let dash_res = Command::new("bash")
+        .arg(&read_hook)
+        .arg(dash_path)
+        .current_dir(root)
+        .env("PATH", &hook_path_env)
+        .output()
+        .unwrap();
+    assert_eq!(dash_res.status.code(), Some(0));
+
+    write_file(
+        root,
+        "-dash/knowledge/features/dash.md",
+        "---\ntype: Feature\ntitle: Dash Concept\nstatus: stable\n---\n\nDash body.\n",
+    );
+    let dash_existing = Command::new("bash")
+        .arg(&read_hook)
+        .arg("-dash/knowledge/features/dash.md")
+        .current_dir(root)
+        .env("PATH", &hook_path_env)
+        .output()
+        .unwrap();
+    assert_eq!(dash_existing.status.code(), Some(0));
+
+    let st = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync", "--status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(st.status.code(), Some(0));
+    let st_json: JsonValue = serde_json::from_slice(&st.stdout).unwrap();
+    assert!(st_json["last_sync_ms"].is_u64());
+}

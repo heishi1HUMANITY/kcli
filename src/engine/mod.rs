@@ -231,6 +231,7 @@ pub(crate) fn sync_incremental_locked(
     cfg: &CompiledConfig,
     store: &Store,
 ) -> Result<(), EngineError> {
+    let started = Instant::now();
     let sigs = compute_signatures(cfg)?;
     let git_stats = git_ingest::sync_git_history(cfg, store)?;
     let _worktree_files_indexed = code_intel::sync_worktree_code(cfg, store)?;
@@ -253,7 +254,8 @@ pub(crate) fn sync_incremental_locked(
     }
 
     persist_signatures(store, &sigs)?;
-    store.touch_sync_timestamp(0)?;
+    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    store.touch_sync_timestamp(elapsed_ms)?;
     Ok(())
 }
 

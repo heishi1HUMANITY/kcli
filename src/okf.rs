@@ -3745,6 +3745,7 @@ pub fn import_bundle(cfg: &CompiledConfig, src: &Path) -> Result<MutationOutcome
 #[derive(Debug, Clone)]
 pub struct FrontmatterHeaderInfo {
     pub concept_type: Option<String>,
+    pub title: Option<String>,
     pub migrated_from: Option<String>,
 }
 
@@ -3753,11 +3754,13 @@ pub fn inspect_frontmatter_header(raw: &str) -> Option<FrontmatterHeaderInfo> {
     match split_frontmatter(raw) {
         FrontmatterSplit::Valid { mapping, .. } => {
             let concept_type = yaml_get_str(&mapping, "type").map(ToString::to_string);
+            let title = yaml_get_str(&mapping, "title").map(ToString::to_string);
             let migrated_from =
                 yaml_get_str(&mapping, "x-kcli-migrated-from").map(ToString::to_string);
-            if concept_type.is_some() || migrated_from.is_some() {
+            if concept_type.is_some() || title.is_some() || migrated_from.is_some() {
                 Some(FrontmatterHeaderInfo {
                     concept_type,
+                    title,
                     migrated_from,
                 })
             } else {
@@ -3871,9 +3874,33 @@ pub fn write_migrated_concept(
         mapping.insert(yaml_key("status"), yaml_key("stable"));
     }
 
+    let final_migrated_from =
+        if exists && req.concept_type.trim().eq_ignore_ascii_case("Domain Term") {
+            let mut merged_sources: Vec<String> = Vec::new();
+            if let Some(prev) = yaml_get_str(&mapping, "x-kcli-migrated-from") {
+                for seg in prev.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !merged_sources.iter().any(|s| s == seg) {
+                        merged_sources.push(seg.to_string());
+                    }
+                }
+            }
+            for seg in req
+                .migrated_from
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !merged_sources.iter().any(|s| s == seg) {
+                    merged_sources.push(seg.to_string());
+                }
+            }
+            merged_sources.join(", ")
+        } else {
+            req.migrated_from.trim().to_string()
+        };
     mapping.insert(
         yaml_key("x-kcli-migrated-from"),
-        yaml_key(req.migrated_from.trim()),
+        yaml_key(&final_migrated_from),
     );
     if let Some(ref branch) = req.legacy_branch {
         let br = branch.trim();

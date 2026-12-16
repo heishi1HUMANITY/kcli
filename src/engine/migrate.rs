@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -57,35 +57,12 @@ pub fn sync_migrate_legacy(
     let mut skipped_files = Vec::new();
 
     let explicit_from = match from_dir {
-        Some(dir) => {
-            let joined = if dir.is_absolute() {
-                dir.to_path_buf()
-            } else {
-                start_dir.join(dir)
-            };
-            if !has_no_symlink_components_to_dir(&joined)
-                || has_symlink_escape(&cfg.repo_root, &joined)
-                || has_symlink_escape(&repo_root, &joined)
-            {
-                return Err(EngineError::Runtime(format!(
-                    "refusing symlinked `--from` directory `{}`",
-                    dir.display()
-                )));
-            }
-            let canon = joined.canonicalize().map_err(|e| {
-                EngineError::Runtime(format!(
-                    "invalid `--from` directory `{}`: {e}",
-                    dir.display()
-                ))
-            })?;
-            if !canon.is_dir() {
-                return Err(EngineError::Runtime(format!(
-                    "`--from` path `{}` is not a directory",
-                    dir.display()
-                )));
-            }
-            Some(canon)
-        }
+        Some(dir) => Some(validate_explicit_from_dir(
+            start_dir,
+            &cfg.repo_root,
+            &repo_root,
+            dir,
+        )?),
         None => None,
     };
 
@@ -124,24 +101,10 @@ pub fn sync_migrate_legacy(
         }
     }
 
-    if let Some(ref notes_set) = cfg.legacy_notes_set {
-        let matched = walk_repo_tree(
-            &cfg,
-            &repo_root,
-            &repo_root,
-            &bundle_rel,
-            8,
-            &mut warnings,
-            &mut skipped_files,
-        );
-        for cf in matched {
-            if notes_set.is_match(&cf.display_rel) && seen_abs.insert(cf.abs_path.clone()) {
-                note_files.push(cf);
-            }
-        }
-    }
-
     // 2. Auto-discovery under `--from <dir>` or conventional legacy directories
+    // Run glossary & synonym discovery BEFORE `[legacy].notes_globs` so globs like
+    // `docs/legacy/*.md` never hijack glossary Markdown tables as feature notes.
+    let mut deferred_legacy_dir_notes: Vec<CandidateFile> = Vec::new();
     if let Some(ref custom_root) = explicit_from {
         let all = walk_custom_tree(
             &cfg,
@@ -226,11 +189,35 @@ pub fn sync_migrate_legacy(
                         seen_abs.insert(cf.abs_path.clone());
                         glossary_files.push(cf);
                     } else if is_markdown_path(&cf.abs_path) {
-                        seen_abs.insert(cf.abs_path.clone());
-                        note_files.push(cf);
+                        deferred_legacy_dir_notes.push(cf);
                     }
                 }
             }
+        }
+    }
+
+    if let Some(ref notes_set) = cfg.legacy_notes_set {
+        let matched = walk_repo_tree(
+            &cfg,
+            &repo_root,
+            &repo_root,
+            &bundle_rel,
+            8,
+            &mut warnings,
+            &mut skipped_files,
+        );
+        for cf in matched {
+            if is_synonym_filename(&cf.abs_path) || is_glossary_filename(&cf.abs_path) {
+                continue;
+            }
+            if notes_set.is_match(&cf.display_rel) && seen_abs.insert(cf.abs_path.clone()) {
+                note_files.push(cf);
+            }
+        }
+    }
+    for cf in deferred_legacy_dir_notes {
+        if seen_abs.insert(cf.abs_path.clone()) {
+            note_files.push(cf);
         }
     }
 
@@ -338,11 +325,36 @@ pub fn sync_migrate_legacy(
             let mut features_created = 0usize;
             let mut features_updated = 0usize;
             let mut concept_ids = Vec::new();
-            let mut used_glossary_slugs: HashSet<String> = HashSet::new();
-            let mut used_feature_slugs: HashSet<String> = HashSet::new();
+
+            let bundle_dir = cfg.okf_bundle_dir();
+            let existing_glossary = scan_existing_migrated_concepts(&bundle_dir.join("glossary"));
+            let mut used_glossary_slugs = existing_glossary.migrated_slugs;
+            let mut written_glossary_slugs: HashSet<String> = HashSet::new();
+
+            let existing_features = scan_existing_migrated_concepts(&bundle_dir.join("features"));
+            let mut used_feature_slugs = existing_features.migrated_slugs;
+            let mut written_feature_slugs: HashSet<String> = HashSet::new();
 
             for entry in entries {
-                let slug = choose_glossary_slug(&entry, &mut used_glossary_slugs);
+                let canon_key = entry.canonical.trim().to_ascii_lowercase();
+                let slug = if let Some(existing_slug) = existing_glossary
+                    .by_title_lower
+                    .get(&canon_key)
+                    .filter(|s| !written_glossary_slugs.contains(*s))
+                {
+                    let s = existing_slug.clone();
+                    used_glossary_slugs.insert(s.clone());
+                    written_glossary_slugs.insert(s.clone());
+                    s
+                } else {
+                    let base = choose_glossary_base_slug(&entry);
+                    allocate_non_clobbering_slug(
+                        &base,
+                        &mut used_glossary_slugs,
+                        &mut written_glossary_slugs,
+                        &existing_glossary.all_existing_slugs,
+                    )
+                };
                 let cid = format!("glossary/{slug}");
                 let desc = entry.description.clone().unwrap_or_else(|| {
                     format!("Domain term and synonyms for `{}`.", entry.canonical)
@@ -400,7 +412,24 @@ pub fn sync_migrate_legacy(
 
             let mut feature_cids = Vec::new();
             for note in feature_notes {
-                let slug = choose_feature_slug(&note.stem, &note.title, &mut used_feature_slugs);
+                let slug = if let Some(existing_slug) = existing_features
+                    .by_migrated_from
+                    .get(note.rel_source.trim())
+                    .filter(|s| !written_feature_slugs.contains(*s))
+                {
+                    let s = existing_slug.clone();
+                    used_feature_slugs.insert(s.clone());
+                    written_feature_slugs.insert(s.clone());
+                    s
+                } else {
+                    let base = choose_feature_base_slug(&note.stem, &note.title);
+                    allocate_non_clobbering_slug(
+                        &base,
+                        &mut used_feature_slugs,
+                        &mut written_feature_slugs,
+                        &existing_features.all_existing_slugs,
+                    )
+                };
                 let cid = format!("features/{slug}");
                 let mut aliases = Vec::new();
                 for t in &note.search_terms {
@@ -442,7 +471,7 @@ pub fn sync_migrate_legacy(
             }
 
             let sources_discovered = if !feature_cids.is_empty() {
-                okf::anchor_concepts(&cfg, &store, &feature_cids, true, true)?.discovered_count
+                okf::anchor_concepts(&cfg, &store, &feature_cids, true, false)?.discovered_count
             } else {
                 0
             };
@@ -472,26 +501,128 @@ pub fn sync_migrate_legacy(
     }
 }
 
-fn has_no_symlink_components_to_dir(path: &Path) -> bool {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return false;
+fn validate_explicit_from_dir(
+    start_dir: &Path,
+    raw_repo_root: &Path,
+    canon_repo_root: &Path,
+    dir: &Path,
+) -> Result<PathBuf, EngineError> {
+    if dir.as_os_str().is_empty() {
+        return Err(EngineError::Runtime(
+            "`--from` directory cannot be empty".to_string(),
+        ));
+    }
+    let canon_start = start_dir.canonicalize().or_else(|_| {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(start_dir))
+            .map_err(|e| EngineError::Runtime(format!("invalid working directory: {e}")))
+    })?;
+
+    let abs_raw = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        canon_start.join(dir)
+    };
+
+    let sys_tmp = std::env::temp_dir();
+    let mut clean_abs = PathBuf::new();
+    for comp in abs_raw.components() {
+        match comp {
+            Component::Prefix(pfx) => clean_abs.push(pfx.as_os_str()),
+            Component::RootDir => clean_abs.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                clean_abs.push(seg);
+                let allowed_ancestor = (sys_tmp.starts_with(&clean_abs)
+                    && clean_abs != Path::new("/"))
+                    || raw_repo_root.starts_with(&clean_abs)
+                    || canon_repo_root.starts_with(&clean_abs)
+                    || (dir.is_relative() && canon_start.starts_with(&clean_abs));
+                if !allowed_ancestor {
+                    if let Ok(meta) = fs::symlink_metadata(&clean_abs) {
+                        if meta.file_type().is_symlink() {
+                            return Err(EngineError::Runtime(format!(
+                                "refusing symlinked `--from` directory `{}`",
+                                dir.display()
+                            )));
+                        }
+                    }
+                }
+            }
+            Component::ParentDir => {
+                if !clean_abs.pop() {
+                    return Err(EngineError::Runtime(format!(
+                        "invalid `--from` directory `{}`",
+                        dir.display()
+                    )));
+                }
+            }
         }
     }
-    true
+
+    if clean_abs.as_os_str().is_empty() {
+        return Err(EngineError::Runtime(format!(
+            "invalid `--from` directory `{}`",
+            dir.display()
+        )));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&clean_abs) {
+        if meta.file_type().is_symlink() {
+            return Err(EngineError::Runtime(format!(
+                "refusing symlinked `--from` directory `{}`",
+                dir.display()
+            )));
+        }
+    }
+    if has_symlink_escape(raw_repo_root, &clean_abs)
+        || has_symlink_escape(canon_repo_root, &clean_abs)
+    {
+        return Err(EngineError::Runtime(format!(
+            "refusing symlinked `--from` directory `{}`",
+            dir.display()
+        )));
+    }
+
+    let canon = clean_abs.canonicalize().map_err(|e| {
+        EngineError::Runtime(format!(
+            "invalid `--from` directory `{}`: {e}",
+            dir.display()
+        ))
+    })?;
+    if !canon.is_dir() {
+        return Err(EngineError::Runtime(format!(
+            "`--from` path `{}` is not a directory",
+            dir.display()
+        )));
+    }
+    Ok(canon)
 }
 
 fn has_symlink_escape(root: &Path, target: &Path) -> bool {
-    if let Ok(rel) = target.strip_prefix(root) {
+    let trimmed_target: PathBuf = target.components().collect();
+    if let Ok(rel) = trimmed_target.strip_prefix(root) {
         let mut cur = root.to_path_buf();
+        let mut depth = 0usize;
         for comp in rel.components() {
-            if let Component::Normal(seg) = comp {
-                cur.push(seg);
-                if let Ok(meta) = fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
-                        return true;
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    depth += 1;
+                    if let Ok(meta) = fs::symlink_metadata(&cur) {
+                        if meta.file_type().is_symlink() {
+                            return true;
+                        }
                     }
                 }
+                Component::ParentDir => {
+                    if depth == 0 {
+                        return true;
+                    }
+                    cur.pop();
+                    depth -= 1;
+                }
+                Component::RootDir | Component::Prefix(_) => return true,
             }
         }
     }
@@ -546,6 +677,7 @@ fn walk_repo_tree(
     let mut out = Vec::new();
     let mut it = WalkDir::new(start)
         .follow_links(false)
+        .follow_root_links(false)
         .max_depth(max_depth)
         .into_iter();
     while let Some(entry_res) = it.next() {
@@ -619,11 +751,13 @@ fn walk_custom_tree(
         );
     }
     let mut out = Vec::new();
-    let it = WalkDir::new(custom_root)
+    let custom_prefix = normalize_rel_path(&custom_root.to_string_lossy());
+    let mut it = WalkDir::new(custom_root)
         .follow_links(false)
+        .follow_root_links(false)
         .max_depth(max_depth)
         .into_iter();
-    for entry_res in it {
+    while let Some(entry_res) = it.next() {
         let Ok(entry) = entry_res else {
             continue;
         };
@@ -637,18 +771,34 @@ fn walk_custom_tree(
             skipped.push(rel);
             continue;
         }
-        if entry.file_type().is_file() {
-            let disp = path
-                .strip_prefix(custom_root)
-                .map(|p| normalize_rel_path(&p.to_string_lossy()))
-                .unwrap_or_else(|_| path.display().to_string());
-            if cfg.is_excluded(&disp) {
+        let Ok(rel_p) = path.strip_prefix(custom_root) else {
+            continue;
+        };
+        let disp = normalize_rel_path(&rel_p.to_string_lossy());
+        if !disp.is_empty()
+            && (disp == ".git"
+                || disp.starts_with(".git/")
+                || disp == "target"
+                || disp.starts_with("target/")
+                || cfg.is_excluded(&disp))
+        {
+            if entry.file_type().is_dir() {
                 skipped.push(disp);
-                continue;
+                it.skip_current_dir();
+            } else {
+                skipped.push(disp);
             }
+            continue;
+        }
+        if entry.file_type().is_file() {
+            let rel_id = if custom_prefix.is_empty() {
+                disp
+            } else {
+                format!("{custom_prefix}/{disp}")
+            };
             out.push(CandidateFile {
                 abs_path: path.to_path_buf(),
-                display_rel: disp,
+                display_rel: rel_id,
             });
         }
     }
@@ -828,7 +978,7 @@ fn parse_glossary_markdown(raw: &str, src_rel: &str) -> Vec<GlossaryEntry> {
         let sep_line = lines[i + 1].trim();
         if hdr_line.contains('|') && is_table_separator(sep_line) {
             let headers = split_md_row(hdr_line);
-            let mut term_col = 0usize;
+            let mut term_col: Option<usize> = None;
             let mut alias_col: Option<usize> = None;
             let mut desc_col: Option<usize> = None;
 
@@ -843,30 +993,43 @@ fn parse_glossary_markdown(raw: &str, src_rel: &str) -> Vec<GlossaryEntry> {
                     || low == "en"
                     || low.contains("slug")
                 {
-                    alias_col = Some(idx);
-                } else if idx == 0
-                    || low.contains("term")
+                    if alias_col.is_none() {
+                        alias_col = Some(idx);
+                    }
+                } else if low.contains("term")
                     || low.contains("用語")
                     || low.contains("単語")
                     || low == "name"
+                    || low.contains("日本語")
+                    || low == "ja"
                 {
-                    term_col = idx;
-                } else if desc_col.is_none()
-                    || low.contains("desc")
+                    if term_col.is_none() {
+                        term_col = Some(idx);
+                    }
+                } else if (low.contains("desc")
                     || low.contains("説明")
                     || low.contains("定義")
                     || low.contains("意味")
+                    || low.contains("summary"))
+                    && desc_col.is_none()
                 {
                     desc_col = Some(idx);
                 }
             }
+            if term_col.is_none() {
+                term_col = (0..headers.len())
+                    .find(|idx| Some(*idx) != alias_col && Some(*idx) != desc_col);
+            }
+            if term_col.is_none() {
+                term_col = alias_col.take();
+            }
+            let Some(term_col) = term_col else {
+                i += 2;
+                continue;
+            };
             if desc_col.is_none() {
-                for idx in 0..headers.len() {
-                    if idx != term_col && Some(idx) != alias_col {
-                        desc_col = Some(idx);
-                        break;
-                    }
-                }
+                desc_col =
+                    (0..headers.len()).find(|idx| *idx != term_col && Some(*idx) != alias_col);
             }
 
             i += 2;
@@ -1007,7 +1170,70 @@ fn slugify_ascii(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn choose_glossary_slug(entry: &GlossaryEntry, used: &mut HashSet<String>) -> String {
+#[derive(Debug, Default)]
+struct ExistingMigratedIndex {
+    migrated_slugs: HashSet<String>,
+    all_existing_slugs: HashSet<String>,
+    by_migrated_from: HashMap<String, String>,
+    by_title_lower: HashMap<String, String>,
+}
+
+fn scan_existing_migrated_concepts(dir: &Path) -> ExistingMigratedIndex {
+    let mut index = ExistingMigratedIndex::default();
+    if !dir.is_dir() {
+        return index;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return index;
+    };
+    let mut paths: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            fs::symlink_metadata(p)
+                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                .unwrap_or(false)
+                && is_markdown_path(p)
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem == "index" || stem == "log" {
+            continue;
+        }
+        let slug = stem.to_string();
+        index.all_existing_slugs.insert(slug.clone());
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Some(hdr) = inspect_frontmatter_header(&raw) {
+                if let Some(src) = hdr.migrated_from {
+                    let src_t = src.trim().to_string();
+                    if !src_t.is_empty() {
+                        index.migrated_slugs.insert(slug.clone());
+                        index
+                            .by_migrated_from
+                            .entry(src_t)
+                            .or_insert_with(|| slug.clone());
+                        if let Some(title) = hdr.title {
+                            let t_key = title.trim().to_ascii_lowercase();
+                            if !t_key.is_empty() {
+                                index
+                                    .by_title_lower
+                                    .entry(t_key)
+                                    .or_insert_with(|| slug.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    index
+}
+
+fn choose_glossary_base_slug(entry: &GlossaryEntry) -> String {
     let mut base = slugify_ascii(&entry.canonical);
     if base.is_empty() {
         for a in &entry.aliases {
@@ -1022,10 +1248,10 @@ fn choose_glossary_slug(entry: &GlossaryEntry, used: &mut HashSet<String>) -> St
         let h = sha256_16hex(entry.canonical.as_bytes());
         base = format!("term-{}", &h[..8.min(h.len())]);
     }
-    allocate_unique_slug(&base, used)
+    base
 }
 
-fn choose_feature_slug(stem: &str, title: &str, used: &mut HashSet<String>) -> String {
+fn choose_feature_base_slug(stem: &str, title: &str) -> String {
     let s1 = slugify_ascii(stem);
     let mut base = if !s1.is_empty() {
         s1
@@ -1036,17 +1262,33 @@ fn choose_feature_slug(stem: &str, title: &str, used: &mut HashSet<String>) -> S
         let h = sha256_16hex(stem.as_bytes());
         base = format!("feature-{}", &h[..8.min(h.len())]);
     }
-    allocate_unique_slug(&base, used)
+    base
 }
 
-fn allocate_unique_slug(base: &str, used: &mut HashSet<String>) -> String {
-    let mut cand = base.to_string();
+fn allocate_non_clobbering_slug(
+    base: &str,
+    used_migrated: &mut HashSet<String>,
+    written_this_run: &mut HashSet<String>,
+    all_existing: &HashSet<String>,
+) -> String {
+    if !used_migrated.contains(base) && !written_this_run.contains(base) {
+        used_migrated.insert(base.to_string());
+        written_this_run.insert(base.to_string());
+        return base.to_string();
+    }
     let mut idx = 2usize;
-    while !used.insert(cand.clone()) {
-        cand = format!("{base}-{idx}");
+    loop {
+        let cand = format!("{base}-{idx}");
+        if !used_migrated.contains(&cand)
+            && !written_this_run.contains(&cand)
+            && !all_existing.contains(&cand)
+        {
+            used_migrated.insert(cand.clone());
+            written_this_run.insert(cand.clone());
+            return cand;
+        }
         idx += 1;
     }
-    cand
 }
 
 fn parse_legacy_feature_note(
@@ -1141,9 +1383,15 @@ enum MetaKind {
 
 fn parse_legacy_meta_line(line: &str) -> Option<(MetaKind, &str)> {
     let mut s = line.trim();
-    for pfx in ["- ", "* ", "> "] {
-        if let Some(rest) = s.strip_prefix(pfx) {
-            s = rest.trim_start();
+    loop {
+        let before = s;
+        for pfx in ["> ", "- ", "* ", ">"] {
+            if let Some(rest) = s.strip_prefix(pfx) {
+                s = rest.trim_start();
+            }
+        }
+        if s == before {
+            break;
         }
     }
     let (raw_key, raw_val) = s.split_once(':').or_else(|| s.split_once('：'))?;

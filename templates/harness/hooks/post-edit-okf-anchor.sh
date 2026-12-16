@@ -8,7 +8,7 @@ TARGET="${1:-}"
 if [ -z "$TARGET" ] && [ ! -t 0 ]; then
   INPUT="$(cat)"
   if command -v jq >/dev/null 2>&1; then
-    TARGET="$(printf '%s' "$INPUT" | jq -r '.tool_input.file_path // .tool_input.path // .file_path // empty' 2>/dev/null || true)"
+    TARGET="$(printf '%s' "$INPUT" | jq -r '[.tool_input.file_path, .tool_input.path, .file_path] | map(select(type == "string" and length > 0)) | .[0] // empty' 2>/dev/null || true)"
   fi
 fi
 
@@ -19,7 +19,7 @@ case "$TARGET" in
   *) exit 0 ;;
 esac
 
-BASE="$(basename "$TARGET")"
+BASE="$(basename -- "$TARGET")"
 if [ "$BASE" = "index.md" ] || [ "$BASE" = "log.md" ]; then
   exit 0
 fi
@@ -34,7 +34,8 @@ if ! command -v kcli >/dev/null 2>&1; then
 fi
 
 if [ -f "$TARGET" ]; then
-  kcli --repo "$(dirname "$TARGET")" kb anchor "$TARGET" --refresh-hashes >/dev/null 2>&1 || true
+  REPO_DIR="$(dirname -- "$TARGET")"
+  kcli --repo="$REPO_DIR" kb anchor --refresh-hashes -- "$TARGET" >/dev/null 2>&1 || true
 fi
 
 exit 0
