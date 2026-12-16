@@ -16,7 +16,7 @@ use tree_sitter::{Language, Node, Parser};
 use crate::config::{normalize_rel_path, sanitize_repo_rel_path, CompiledConfig};
 use crate::store::{Store, StoreError};
 
-pub const PARSER_VER: i64 = 3;
+pub const PARSER_VER: i64 = 4;
 
 static SNAKE_REF_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b").expect("valid regex"));
@@ -96,6 +96,8 @@ pub struct BlobRef {
     pub enclosing_qname: String,
     pub line_no: i64,
     pub is_definition: bool,
+    pub ref_kind: String,
+    pub qualifier: String,
 }
 
 #[derive(Debug, Clone)]
@@ -266,9 +268,10 @@ pub fn parse_source_in_memory(rel_path: &str, bytes: &[u8]) -> ParsedBlob {
                     &lines,
                     lang,
                     &mut container_stack,
+                    false,
                     &mut symbols,
                 );
-                let refs = extract_ts_refs(tree.root_node(), source_bytes, &symbols);
+                let refs = extract_ts_refs(tree.root_node(), source_bytes, lang, &symbols);
                 return ParsedBlob {
                     blob_sha,
                     lang: lang.to_string(),
@@ -745,7 +748,7 @@ fn load_cached_blob_contents(
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut ref_stmt = store.conn().prepare(
-        "SELECT target_name, target_lower, enclosing_qname, line_no, is_definition
+        "SELECT target_name, target_lower, enclosing_qname, line_no, is_definition, ref_kind, qualifier
          FROM blob_refs
          WHERE blob_sha = ?1
          ORDER BY line_no ASC",
@@ -759,6 +762,8 @@ fn load_cached_blob_contents(
                 enclosing_qname: r.get(2)?,
                 line_no: r.get(3)?,
                 is_definition: is_def != 0,
+                ref_kind: r.get(5)?,
+                qualifier: r.get(6)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -814,8 +819,8 @@ pub fn persist_parsed_blob_on_conn(
     {
         let mut ref_stmt = conn.prepare(
             "INSERT INTO blob_refs
-             (blob_sha, target_name, target_lower, enclosing_qname, line_no, is_definition)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (blob_sha, target_name, target_lower, enclosing_qname, line_no, is_definition, ref_kind, qualifier)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         for r in &parsed.refs {
             ref_stmt.execute(rusqlite::params![
@@ -825,6 +830,8 @@ pub fn persist_parsed_blob_on_conn(
                 r.enclosing_qname,
                 r.line_no,
                 if r.is_definition { 1i64 } else { 0i64 },
+                r.ref_kind,
+                r.qualifier,
             ])?;
         }
     }
@@ -1807,6 +1814,7 @@ fn extract_ts_symbols(
     lines: &[&str],
     lang: &str,
     container_stack: &mut Vec<String>,
+    in_callable: bool,
     out: &mut Vec<BlobSymbol>,
 ) {
     let kind = node.kind();
@@ -1829,7 +1837,15 @@ fn extract_ts_symbols(
             };
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                extract_ts_symbols(child, source, lines, lang, container_stack, out);
+                extract_ts_symbols(
+                    child,
+                    source,
+                    lines,
+                    lang,
+                    container_stack,
+                    in_callable,
+                    out,
+                );
             }
             if pushed_trait {
                 container_stack.pop();
@@ -1884,8 +1900,12 @@ fn extract_ts_symbols(
         return;
     }
 
-    // Handle Go const_spec / var_spec (only at top level when container_stack is empty)
-    if lang == "go" && matches!(kind, "const_spec" | "var_spec") && container_stack.is_empty() {
+    // Handle Go const_spec / var_spec (only at top level when container_stack is empty and not inside callable)
+    if lang == "go"
+        && !in_callable
+        && matches!(kind, "const_spec" | "var_spec")
+        && container_stack.is_empty()
+    {
         if let Some(name) = node
             .child_by_field_name("name")
             .and_then(|n| extract_identifier_text(n, source))
@@ -1902,8 +1922,9 @@ fn extract_ts_symbols(
         return;
     }
 
-    // Handle JS/TS `const foo = (...) => {}` / `const FOO = ...`
+    // Handle JS/TS `const foo = (...) => {}` / `const FOO = ...` (top level only, not inside callable)
     if matches!(lang, "typescript" | "tsx" | "javascript")
+        && !in_callable
         && matches!(kind, "lexical_declaration" | "variable_declaration")
         && container_stack.is_empty()
     {
@@ -1968,7 +1989,7 @@ fn extract_ts_symbols(
                     container_stack.push(name);
                     let mut cursor = inner.walk();
                     for child in inner.children(&mut cursor) {
-                        extract_ts_symbols(child, source, lines, lang, container_stack, out);
+                        extract_ts_symbols(child, source, lines, lang, container_stack, false, out);
                     }
                     container_stack.pop();
                 }
@@ -2008,7 +2029,7 @@ fn extract_ts_symbols(
             container_stack.push(name);
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                extract_ts_symbols(child, source, lines, lang, container_stack, out);
+                extract_ts_symbols(child, source, lines, lang, container_stack, false, out);
             }
             container_stack.pop();
             return;
@@ -2035,13 +2056,13 @@ fn extract_ts_symbols(
         // Also recurse in case of nested functions/classes
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            extract_ts_symbols(child, source, lines, lang, container_stack, out);
+            extract_ts_symbols(child, source, lines, lang, container_stack, true, out);
         }
         return;
     }
 
     // Generic value declarations
-    if is_value_node(lang, kind, container_stack.is_empty()) {
+    if !in_callable && is_value_node(lang, kind, container_stack.is_empty()) {
         if let Some(name) = extract_value_name(lang, node, source) {
             let qname = qualify_name(container_stack, &name);
             out.push(build_symbol_record(
@@ -2058,7 +2079,15 @@ fn extract_ts_symbols(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        extract_ts_symbols(child, source, lines, lang, container_stack, out);
+        extract_ts_symbols(
+            child,
+            source,
+            lines,
+            lang,
+            container_stack,
+            in_callable,
+            out,
+        );
     }
 }
 
@@ -2422,9 +2451,14 @@ fn collect_non_comment_leaves(node: Node<'_>, source: &[u8], out: &mut Vec<Strin
     }
 }
 
-fn extract_ts_refs(root: Node<'_>, source: &[u8], symbols: &[BlobSymbol]) -> Vec<BlobRef> {
+fn extract_ts_refs(
+    root: Node<'_>,
+    source: &[u8],
+    lang: &str,
+    symbols: &[BlobSymbol],
+) -> Vec<BlobRef> {
     let mut refs = Vec::new();
-    let mut seen: BTreeSet<(String, String, i64, bool)> = BTreeSet::new();
+    let mut seen: BTreeSet<(String, String, i64, bool, String, String)> = BTreeSet::new();
 
     // Sort symbols by span length ascending, preferring Callable over Container on equal spans.
     let mut scopes: Vec<&BlobSymbol> = symbols
@@ -2447,8 +2481,715 @@ fn extract_ts_refs(root: Node<'_>, source: &[u8], symbols: &[BlobSymbol]) -> Vec
         def_lines.insert((sym.start_line, sym.symbol_name.as_str()), true);
     }
 
-    collect_ts_refs_walk(root, source, &scopes, &def_lines, &mut seen, &mut refs);
+    let mut call_targets: HashMap<usize, String> = HashMap::new();
+    let mut local_decls: HashSet<usize> = HashSet::new();
+    collect_call_and_local_context(
+        root,
+        source,
+        lang,
+        false,
+        &mut call_targets,
+        &mut local_decls,
+    );
+
+    collect_ts_refs_walk(
+        root,
+        source,
+        &scopes,
+        &def_lines,
+        &call_targets,
+        &local_decls,
+        &mut seen,
+        &mut refs,
+    );
     refs
+}
+
+fn collect_call_and_local_context(
+    node: Node<'_>,
+    source: &[u8],
+    lang: &str,
+    inside_callable: bool,
+    call_targets: &mut HashMap<usize, String>,
+    local_decls: &mut HashSet<usize>,
+) {
+    let kind = node.kind();
+    if node.is_extra() || kind.contains("comment") {
+        return;
+    }
+
+    // Detect call target leaf AST nodes and their qualifiers across languages.
+    match kind {
+        "call_expression" | "call" | "invocation_expression" | "function_call_expression" => {
+            if kind == "call" && lang == "ruby" {
+                if let Some(m) = node.child_by_field_name("method") {
+                    if let Some((leaf_id, mut qual)) = resolve_leaf_ident(m) {
+                        if qual.is_empty() {
+                            if let Some(recv) = node.child_by_field_name("receiver") {
+                                qual = member_receiver_qualifier(lang, recv, source);
+                            }
+                        }
+                        call_targets.entry(leaf_id).or_insert(qual);
+                    }
+                }
+            } else if let Some(fn_node) = node.child_by_field_name("function") {
+                if let Some((leaf_id, qual)) = resolve_call_target(lang, fn_node, source) {
+                    call_targets.entry(leaf_id).or_insert(qual);
+                }
+            }
+        }
+        "new_expression" => {
+            if let Some(ctor) = node.child_by_field_name("constructor") {
+                if let Some((leaf_id, qual)) = resolve_call_target(lang, ctor, source) {
+                    call_targets.entry(leaf_id).or_insert(qual);
+                }
+            }
+        }
+        "method_invocation" => {
+            if let Some(m) = node.child_by_field_name("name") {
+                if let Some((leaf_id, _)) = resolve_leaf_ident(m) {
+                    let qual = node
+                        .child_by_field_name("object")
+                        .map(|obj| member_receiver_qualifier(lang, obj, source))
+                        .unwrap_or_default();
+                    call_targets.entry(leaf_id).or_insert(qual);
+                }
+            }
+        }
+        "member_call_expression" | "nullsafe_member_call_expression" => {
+            if let Some(m) = node.child_by_field_name("name") {
+                if let Some((leaf_id, _)) = resolve_leaf_ident(m) {
+                    let qual = node
+                        .child_by_field_name("object")
+                        .map(|obj| member_receiver_qualifier(lang, obj, source))
+                        .unwrap_or_else(|| ".".to_string());
+                    call_targets.entry(leaf_id).or_insert(qual);
+                }
+            }
+        }
+        "scoped_call_expression" => {
+            if let Some(m) = node.child_by_field_name("name") {
+                if let Some((leaf_id, _)) = resolve_leaf_ident(m) {
+                    let qual = node
+                        .child_by_field_name("scope")
+                        .and_then(|s| extract_scoped_path_raw(s, source))
+                        .map(normalize_scoped_qualifier)
+                        .unwrap_or_default();
+                    call_targets.entry(leaf_id).or_insert(qual);
+                }
+            }
+        }
+        "object_creation_expression" => {
+            if let Some(ty) = node.child_by_field_name("type") {
+                if let Some((leaf_id, qual)) = resolve_call_target(lang, ty, source) {
+                    call_targets.entry(leaf_id).or_insert(qual);
+                }
+            } else {
+                let mut cur = node.walk();
+                for child in node.children(&mut cur) {
+                    if matches!(child.kind(), "name" | "qualified_name") {
+                        if let Some((leaf_id, qual)) = resolve_call_target(lang, child, source) {
+                            call_targets.entry(leaf_id).or_insert(qual);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // Detect local variable / parameter / binding declaration AST nodes.
+    match lang {
+        "rust" => match kind {
+            "let_declaration" | "parameter" | "for_expression" | "let_condition" => {
+                if let Some(pat) = node.child_by_field_name("pattern") {
+                    mark_binding_pattern_idents(pat, source, local_decls);
+                }
+            }
+            "field_declaration" => {
+                if let Some(n) = node.child_by_field_name("name") {
+                    mark_binding_pattern_idents(n, source, local_decls);
+                }
+            }
+            "field_initializer" => {
+                if let Some(f) = node.child_by_field_name("field") {
+                    mark_binding_pattern_idents(f, source, local_decls);
+                }
+            }
+            "closure_parameters" => {
+                let mut cur = node.walk();
+                for child in node.children(&mut cur) {
+                    mark_binding_pattern_idents(child, source, local_decls);
+                }
+            }
+            "match_arm" => {
+                if let Some(pat) = node.child_by_field_name("pattern") {
+                    mark_binding_pattern_idents(pat, source, local_decls);
+                }
+            }
+            _ => {}
+        },
+        "go" => match kind {
+            "short_var_declaration" | "range_clause" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    mark_binding_pattern_idents(left, source, local_decls);
+                }
+            }
+            "var_spec" if inside_callable => {
+                let type_id = node.child_by_field_name("type").map(|n| n.id());
+                let val_id = node.child_by_field_name("value").map(|n| n.id());
+                let mut cur = node.walk();
+                for child in node.children(&mut cur) {
+                    if Some(child.id()) != type_id && Some(child.id()) != val_id {
+                        mark_binding_pattern_idents(child, source, local_decls);
+                    }
+                }
+            }
+            "parameter_declaration" | "variadic_parameter_declaration" => {
+                let type_id = node.child_by_field_name("type").map(|n| n.id());
+                let mut cur = node.walk();
+                for child in node.children(&mut cur) {
+                    if Some(child.id()) != type_id {
+                        mark_binding_pattern_idents(child, source, local_decls);
+                    }
+                }
+            }
+            _ => {}
+        },
+        "typescript" | "tsx" | "javascript" => match kind {
+            "variable_declarator" if inside_callable => {
+                if let Some(n) = node.child_by_field_name("name") {
+                    mark_binding_pattern_idents(n, source, local_decls);
+                }
+            }
+            "required_parameter" | "optional_parameter" => {
+                if let Some(pat) = node
+                    .child_by_field_name("pattern")
+                    .or_else(|| node.child_by_field_name("name"))
+                {
+                    mark_binding_pattern_idents(pat, source, local_decls);
+                }
+            }
+            "formal_parameters" => {
+                let mut cur = node.walk();
+                for child in node.children(&mut cur) {
+                    if matches!(
+                        child.kind(),
+                        "identifier"
+                            | "rest_pattern"
+                            | "object_pattern"
+                            | "array_pattern"
+                            | "assignment_pattern"
+                    ) {
+                        if child.kind() == "assignment_pattern" {
+                            if let Some(left) = child.child_by_field_name("left") {
+                                mark_binding_pattern_idents(left, source, local_decls);
+                            }
+                        } else {
+                            mark_binding_pattern_idents(child, source, local_decls);
+                        }
+                    }
+                }
+            }
+            "catch_clause" => {
+                if let Some(param) = node.child_by_field_name("parameter") {
+                    mark_binding_pattern_idents(param, source, local_decls);
+                }
+            }
+            "for_in_statement" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    mark_binding_pattern_idents(left, source, local_decls);
+                }
+            }
+            _ => {}
+        },
+        "python" => match kind {
+            "parameters" | "lambda_parameters" => {
+                let mut cur = node.walk();
+                for child in node.children(&mut cur) {
+                    match child.kind() {
+                        "identifier" | "list_splat_pattern" | "dictionary_splat_pattern" => {
+                            mark_binding_pattern_idents(child, source, local_decls);
+                        }
+                        "default_parameter" | "typed_default_parameter" => {
+                            if let Some(n) = child.child_by_field_name("name") {
+                                mark_binding_pattern_idents(n, source, local_decls);
+                            }
+                        }
+                        "typed_parameter" => {
+                            let type_id = child.child_by_field_name("type").map(|n| n.id());
+                            let mut sub_cur = child.walk();
+                            for sub in child.children(&mut sub_cur) {
+                                if Some(sub.id()) != type_id {
+                                    mark_binding_pattern_idents(sub, source, local_decls);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "assignment" if inside_callable => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    mark_simple_lhs_idents(left, source, local_decls);
+                }
+            }
+            "for_statement" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    mark_simple_lhs_idents(left, source, local_decls);
+                }
+            }
+            "as_pattern_target" => {
+                mark_simple_lhs_idents(node, source, local_decls);
+            }
+            "keyword_argument" => {
+                if let Some(n) = node.child_by_field_name("name") {
+                    mark_binding_pattern_idents(n, source, local_decls);
+                }
+            }
+            _ => {}
+        },
+        "java" | "csharp" | "c" | "cpp" => match kind {
+            "variable_declarator" if inside_callable => {
+                if let Some(n) = node.child_by_field_name("name") {
+                    mark_binding_pattern_idents(n, source, local_decls);
+                }
+            }
+            "init_declarator" if inside_callable => {
+                if let Some(decl) = node.child_by_field_name("declarator") {
+                    mark_c_decl_leaf(decl, local_decls);
+                }
+            }
+            "formal_parameter" | "parameter" | "catch_formal_parameter" => {
+                if let Some(n) = node.child_by_field_name("name") {
+                    mark_binding_pattern_idents(n, source, local_decls);
+                } else if let Some(decl) = node.child_by_field_name("declarator") {
+                    mark_c_decl_leaf(decl, local_decls);
+                }
+            }
+            "parameter_declaration" => {
+                if let Some(decl) = node.child_by_field_name("declarator") {
+                    mark_c_decl_leaf(decl, local_decls);
+                }
+            }
+            _ => {}
+        },
+        "php" => match kind {
+            "simple_parameter" | "variadic_parameter" => {
+                if let Some(n) = node.child_by_field_name("name") {
+                    mark_binding_pattern_idents(n, source, local_decls);
+                }
+            }
+            "assignment_expression" if inside_callable => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    if left.kind() == "variable_name" {
+                        mark_binding_pattern_idents(left, source, local_decls);
+                    }
+                }
+            }
+            _ => {}
+        },
+        "ruby" => match kind {
+            "assignment" if inside_callable => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    if left.kind() == "identifier" {
+                        local_decls.insert(left.id());
+                    }
+                }
+            }
+            "method_parameters" | "block_parameters" => {
+                let mut cur = node.walk();
+                for child in node.children(&mut cur) {
+                    if matches!(
+                        child.kind(),
+                        "identifier"
+                            | "optional_parameter"
+                            | "splat_parameter"
+                            | "hash_splat_parameter"
+                            | "block_parameter"
+                            | "keyword_parameter"
+                    ) {
+                        if let Some(n) = child.child_by_field_name("name") {
+                            mark_binding_pattern_idents(n, source, local_decls);
+                        } else if child.kind() == "identifier" {
+                            local_decls.insert(child.id());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+
+    let child_inside_callable = inside_callable
+        || is_callable_node(lang, kind)
+        || (lang == "go" && kind == "method_declaration")
+        || matches!(
+            kind,
+            "closure_expression" | "arrow_function" | "function_expression" | "lambda"
+        );
+
+    let mut cur = node.walk();
+    for child in node.children(&mut cur) {
+        collect_call_and_local_context(
+            child,
+            source,
+            lang,
+            child_inside_callable,
+            call_targets,
+            local_decls,
+        );
+    }
+}
+
+fn is_leaf_ident_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "identifier"
+            | "type_identifier"
+            | "field_identifier"
+            | "shorthand_field_identifier"
+            | "shorthand_property_identifier"
+            | "shorthand_property_identifier_pattern"
+            | "namespace_identifier"
+            | "package_identifier"
+            | "property_identifier"
+            | "constant"
+            | "name"
+    )
+}
+
+fn resolve_leaf_ident(node: Node<'_>) -> Option<(usize, String)> {
+    if is_leaf_ident_kind(node.kind()) {
+        return Some((node.id(), String::new()));
+    }
+    if let Some(inner) = node.child_by_field_name("name") {
+        return resolve_leaf_ident(inner);
+    }
+    None
+}
+
+fn unwrap_call_target_node(mut node: Node<'_>) -> Node<'_> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression" => {
+                let mut next = None;
+                let mut cur = node.walk();
+                for child in node.children(&mut cur) {
+                    if child.is_named() {
+                        next = Some(child);
+                        break;
+                    }
+                }
+                if let Some(n) = next {
+                    node = n;
+                } else {
+                    break;
+                }
+            }
+            "generic_function" => {
+                if let Some(inner) = node.child_by_field_name("function") {
+                    node = inner;
+                } else {
+                    break;
+                }
+            }
+            "generic_name" => {
+                if let Some(inner) = node.child_by_field_name("name") {
+                    node = inner;
+                } else {
+                    let mut next = None;
+                    let mut cur = node.walk();
+                    for child in node.children(&mut cur) {
+                        if child.is_named() {
+                            next = Some(child);
+                            break;
+                        }
+                    }
+                    if let Some(n) = next {
+                        node = n;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn resolve_call_target(lang: &str, target: Node<'_>, source: &[u8]) -> Option<(usize, String)> {
+    let node = unwrap_call_target_node(target);
+    let kind = node.kind();
+    if is_leaf_ident_kind(kind) {
+        return Some((node.id(), String::new()));
+    }
+    match kind {
+        "scoped_identifier" | "qualified_identifier" | "qualified_name" => {
+            let leaf = node
+                .child_by_field_name("name")
+                .and_then(|n| resolve_leaf_ident(n).map(|(id, _)| id))
+                .or_else(|| {
+                    let mut last_id = None;
+                    let mut cur = node.walk();
+                    for child in node.children(&mut cur) {
+                        if is_leaf_ident_kind(child.kind()) {
+                            last_id = Some(child.id());
+                        }
+                    }
+                    last_id
+                })?;
+            let qual = node
+                .child_by_field_name("path")
+                .or_else(|| node.child_by_field_name("scope"))
+                .and_then(|p| extract_scoped_path_raw(p, source))
+                .map(normalize_scoped_qualifier)
+                .unwrap_or_else(|| {
+                    if kind == "qualified_name" {
+                        extract_qualified_name_prefix(node, source)
+                    } else {
+                        String::new()
+                    }
+                });
+            Some((leaf, qual))
+        }
+        "field_expression" => {
+            let field = node.child_by_field_name("field")?;
+            let (leaf_id, _) = resolve_leaf_ident(field)?;
+            let qual = node
+                .child_by_field_name("value")
+                .map(|obj| member_receiver_qualifier(lang, obj, source))
+                .unwrap_or_else(|| ".".to_string());
+            Some((leaf_id, qual))
+        }
+        "selector_expression" => {
+            let field = node.child_by_field_name("field")?;
+            let (leaf_id, _) = resolve_leaf_ident(field)?;
+            let qual = node
+                .child_by_field_name("operand")
+                .map(|obj| member_receiver_qualifier(lang, obj, source))
+                .unwrap_or_default();
+            Some((leaf_id, qual))
+        }
+        "member_expression" => {
+            let prop = node.child_by_field_name("property")?;
+            let (leaf_id, _) = resolve_leaf_ident(prop)?;
+            let qual = node
+                .child_by_field_name("object")
+                .map(|obj| member_receiver_qualifier(lang, obj, source))
+                .unwrap_or_default();
+            Some((leaf_id, qual))
+        }
+        "attribute" => {
+            let attr = node.child_by_field_name("attribute")?;
+            let (leaf_id, _) = resolve_leaf_ident(attr)?;
+            let qual = node
+                .child_by_field_name("object")
+                .map(|obj| member_receiver_qualifier(lang, obj, source))
+                .unwrap_or_default();
+            Some((leaf_id, qual))
+        }
+        "member_access_expression" => {
+            let name = node.child_by_field_name("name")?;
+            let (leaf_id, _) = resolve_leaf_ident(name)?;
+            let qual = node
+                .child_by_field_name("expression")
+                .map(|obj| member_receiver_qualifier(lang, obj, source))
+                .unwrap_or_default();
+            Some((leaf_id, qual))
+        }
+        _ => resolve_leaf_ident(node),
+    }
+}
+
+fn extract_qualified_name_prefix(node: Node<'_>, source: &[u8]) -> String {
+    if let Ok(text) = node.utf8_text(source) {
+        let trimmed = text.trim().trim_start_matches('\\');
+        if let Some((prefix, _)) = trimmed.rsplit_once('\\') {
+            return prefix.replace('\\', "::");
+        }
+    }
+    String::new()
+}
+
+fn extract_scoped_path_raw(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier"
+        | "type_identifier"
+        | "self"
+        | "super"
+        | "crate"
+        | "metavariable"
+        | "namespace_identifier"
+        | "name"
+        | "constant" => node
+            .utf8_text(source)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        "generic_type" | "reference_type" | "pointer_type" | "parenthesized_type" => {
+            extract_rust_type_name(node, source)
+        }
+        "scoped_identifier" | "qualified_identifier" | "scoped_type_identifier" => {
+            let path = node
+                .child_by_field_name("path")
+                .or_else(|| node.child_by_field_name("scope"))
+                .and_then(|p| extract_scoped_path_raw(p, source));
+            let name = node
+                .child_by_field_name("name")
+                .and_then(|n| extract_scoped_path_raw(n, source));
+            match (path, name) {
+                (Some(p), Some(n)) => Some(format!("{p}::{n}")),
+                (Some(p), None) => Some(p),
+                (None, Some(n)) => Some(n),
+                (None, None) => None,
+            }
+        }
+        _ => node
+            .utf8_text(source)
+            .ok()
+            .map(|s| s.split('<').next().unwrap_or(s).trim().to_string())
+            .filter(|s| !s.is_empty()),
+    }
+}
+
+fn normalize_scoped_qualifier(raw: String) -> String {
+    let trimmed = raw.trim().trim_start_matches("::");
+    if trimmed == "crate" || trimmed.is_empty() {
+        String::new()
+    } else if let Some(rest) = trimmed.strip_prefix("crate::") {
+        rest.to_string()
+    } else if trimmed == "self" {
+        "self_mod".to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("self::") {
+        format!("self_mod::{rest}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn member_receiver_qualifier(lang: &str, recv: Node<'_>, source: &[u8]) -> String {
+    let raw = recv.utf8_text(source).ok().map(str::trim).unwrap_or("");
+    if matches!(raw, "self" | "Self" | "this" | "$this") {
+        return "self".to_string();
+    }
+    if matches!(
+        recv.kind(),
+        "identifier" | "type_identifier" | "constant" | "name"
+    ) && !raw.is_empty()
+        && raw.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+    {
+        return raw.to_string();
+    }
+    if matches!(lang, "rust" | "c" | "cpp" | "php") {
+        return ".".to_string();
+    }
+    String::new()
+}
+
+fn mark_binding_pattern_idents(node: Node<'_>, source: &[u8], local_decls: &mut HashSet<usize>) {
+    let kind = node.kind();
+    if matches!(
+        kind,
+        "type_identifier" | "scoped_type_identifier" | "generic_type" | "primitive_type"
+    ) {
+        return;
+    }
+    if matches!(
+        kind,
+        "identifier"
+            | "shorthand_field_identifier"
+            | "shorthand_property_identifier_pattern"
+            | "field_identifier"
+    ) || (kind == "name" && node.parent().is_some_and(|p| p.kind() == "variable_name"))
+    {
+        if let Ok(text) = node.utf8_text(source) {
+            let trimmed = text.trim();
+            if trimmed
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            {
+                local_decls.insert(node.id());
+            }
+        }
+        return;
+    }
+    if matches!(
+        kind,
+        "struct_pattern" | "tuple_struct_pattern" | "unit_struct_pattern"
+    ) {
+        let ty_id = node.child_by_field_name("type").map(|n| n.id());
+        let path_id = node.child_by_field_name("path").map(|n| n.id());
+        let mut cur = node.walk();
+        for child in node.children(&mut cur) {
+            if Some(child.id()) != ty_id && Some(child.id()) != path_id {
+                mark_binding_pattern_idents(child, source, local_decls);
+            }
+        }
+        return;
+    }
+    if kind == "field_pattern" {
+        if let Some(pat) = node.child_by_field_name("pattern") {
+            mark_binding_pattern_idents(pat, source, local_decls);
+            return;
+        }
+    }
+    if kind == "assignment_pattern" {
+        if let Some(left) = node.child_by_field_name("left") {
+            mark_binding_pattern_idents(left, source, local_decls);
+        }
+        return;
+    }
+    let mut cur = node.walk();
+    for child in node.children(&mut cur) {
+        mark_binding_pattern_idents(child, source, local_decls);
+    }
+}
+
+fn mark_simple_lhs_idents(node: Node<'_>, source: &[u8], local_decls: &mut HashSet<usize>) {
+    match node.kind() {
+        "identifier" => {
+            if let Ok(text) = node.utf8_text(source) {
+                let trimmed = text.trim();
+                if trimmed
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                {
+                    local_decls.insert(node.id());
+                }
+            }
+        }
+        "pattern_list"
+        | "tuple_pattern"
+        | "list_pattern"
+        | "parenthesized_list_splat"
+        | "list_splat_pattern" => {
+            let mut cur = node.walk();
+            for child in node.children(&mut cur) {
+                mark_simple_lhs_idents(child, source, local_decls);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mark_c_decl_leaf(mut node: Node<'_>, local_decls: &mut HashSet<usize>) {
+    loop {
+        if node.kind() == "identifier" {
+            local_decls.insert(node.id());
+            break;
+        }
+        if let Some(inner) = node.child_by_field_name("declarator") {
+            node = inner;
+        } else {
+            break;
+        }
+    }
 }
 
 fn enclosing_for_line(scopes: &[&BlobSymbol], line_no: i64) -> String {
@@ -2499,12 +3240,15 @@ fn is_sql_noise_keyword(ident: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_ts_refs_walk(
     node: Node<'_>,
     source: &[u8],
     scopes: &[&BlobSymbol],
     def_lines: &HashMap<(i64, &str), bool>,
-    seen: &mut BTreeSet<(String, String, i64, bool)>,
+    call_targets: &HashMap<usize, String>,
+    local_decls: &HashSet<usize>,
+    seen: &mut BTreeSet<(String, String, i64, bool, String, String)>,
     out: &mut Vec<BlobRef>,
 ) {
     let kind = node.kind();
@@ -2513,15 +3257,7 @@ fn collect_ts_refs_walk(
     }
     let line_no = node.start_position().row as i64 + 1;
 
-    if matches!(
-        kind,
-        "identifier"
-            | "type_identifier"
-            | "field_identifier"
-            | "property_identifier"
-            | "constant"
-            | "name"
-    ) {
+    if is_leaf_ident_kind(kind) {
         if let Ok(text) = node.utf8_text(source) {
             let ident = text.trim();
             if is_significant_ident(ident) {
@@ -2542,8 +3278,23 @@ fn collect_ts_refs_walk(
                         }
                     }
                 }
+                let (ref_kind, qualifier) = if is_def {
+                    ("def".to_string(), String::new())
+                } else if let Some(q) = call_targets.get(&node.id()) {
+                    ("call".to_string(), q.clone())
+                } else if matches!(
+                    kind,
+                    "shorthand_field_identifier" | "shorthand_property_identifier_pattern"
+                ) || local_decls.contains(&node.id())
+                {
+                    ("local_decl".to_string(), String::new())
+                } else {
+                    ("ident".to_string(), String::new())
+                };
                 let enclosing = enclosing_for_line(scopes, line_no);
-                push_unique_ref(ident, enclosing, line_no, is_def, seen, out);
+                push_unique_ref(
+                    ident, enclosing, line_no, is_def, ref_kind, qualifier, seen, out,
+                );
             }
         }
         return;
@@ -2571,7 +3322,16 @@ fn collect_ts_refs_walk(
                 if let Some(m) = cap.get(1) {
                     let ident = m.as_str();
                     if is_significant_ident(ident) {
-                        push_unique_ref(ident, enclosing.clone(), line_no, false, seen, out);
+                        push_unique_ref(
+                            ident,
+                            enclosing.clone(),
+                            line_no,
+                            false,
+                            "string".to_string(),
+                            String::new(),
+                            seen,
+                            out,
+                        );
                     }
                 }
             }
@@ -2585,7 +3345,16 @@ fn collect_ts_refs_walk(
                     if let Some(m) = cap.get(1) {
                         let ident = m.as_str();
                         if is_significant_ident(ident) && !is_sql_noise_keyword(ident) {
-                            push_unique_ref(ident, enclosing.clone(), line_no, false, seen, out);
+                            push_unique_ref(
+                                ident,
+                                enclosing.clone(),
+                                line_no,
+                                false,
+                                "string".to_string(),
+                                String::new(),
+                                seen,
+                                out,
+                            );
                         }
                     }
                 }
@@ -2598,16 +3367,28 @@ fn collect_ts_refs_walk(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_ts_refs_walk(child, source, scopes, def_lines, seen, out);
+        collect_ts_refs_walk(
+            child,
+            source,
+            scopes,
+            def_lines,
+            call_targets,
+            local_decls,
+            seen,
+            out,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_unique_ref(
     target_name: &str,
     enclosing_qname: String,
     line_no: i64,
     is_definition: bool,
-    seen: &mut BTreeSet<(String, String, i64, bool)>,
+    ref_kind: String,
+    qualifier: String,
+    seen: &mut BTreeSet<(String, String, i64, bool, String, String)>,
     out: &mut Vec<BlobRef>,
 ) {
     let key = (
@@ -2615,6 +3396,8 @@ fn push_unique_ref(
         enclosing_qname.clone(),
         line_no,
         is_definition,
+        ref_kind.clone(),
+        qualifier.clone(),
     );
     if seen.insert(key) {
         out.push(BlobRef {
@@ -2623,11 +3406,13 @@ fn push_unique_ref(
             enclosing_qname,
             line_no,
             is_definition,
+            ref_kind,
+            qualifier,
         });
     }
 }
 
-fn is_significant_ident(ident: &str) -> bool {
+pub fn is_significant_ident(ident: &str) -> bool {
     if ident.len() < 2 {
         return false;
     }
@@ -2778,7 +3563,7 @@ fn parse_lexical_fallback(text: &str, lines: &[&str]) -> (Vec<BlobSymbol>, Vec<B
     }
 
     let mut refs = Vec::new();
-    let mut seen: BTreeSet<(String, String, i64, bool)> = BTreeSet::new();
+    let mut seen: BTreeSet<(String, String, i64, bool, String, String)> = BTreeSet::new();
     let mut scopes: Vec<&BlobSymbol> = symbols
         .iter()
         .filter(|s| matches!(s.kind, SymbolKind::Callable | SymbolKind::Container))
@@ -2807,14 +3592,80 @@ fn parse_lexical_fallback(text: &str, lines: &[&str]) -> (Vec<BlobSymbol>, Vec<B
         }
         let enclosing = enclosing_for_line(&scopes, line_no);
         for cap in ident_re.captures_iter(line) {
-            let ident = &cap[1];
+            let Some(m) = cap.get(1) else {
+                continue;
+            };
+            let ident = m.as_str();
             if is_significant_ident(ident) {
                 let is_def = def_lines.contains_key(&(line_no, ident));
+                let before = line[..m.start()].trim_end();
+                let after = line[m.end()..].trim_start();
+                let prev_word = before
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .rfind(|w| !w.is_empty())
+                    .unwrap_or("");
+                let is_decl_kw = matches!(
+                    prev_word,
+                    "fn" | "func"
+                        | "fun"
+                        | "def"
+                        | "function"
+                        | "sub"
+                        | "procedure"
+                        | "class"
+                        | "struct"
+                        | "interface"
+                        | "enum"
+                        | "trait"
+                        | "module"
+                        | "let"
+                        | "var"
+                        | "const"
+                );
+                let is_local_kw =
+                    !enclosing.is_empty() && matches!(prev_word, "let" | "var" | "const");
+                let (ref_kind, qualifier) = if is_def {
+                    ("def".to_string(), String::new())
+                } else if is_local_kw {
+                    ("local_decl".to_string(), String::new())
+                } else if !is_decl_kw && after.starts_with('(') {
+                    let qual = if let Some(b) = before.strip_suffix("::") {
+                        let scope_part = b
+                            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':')
+                            .next()
+                            .unwrap_or("")
+                            .trim_matches(':');
+                        normalize_scoped_qualifier(scope_part.to_string())
+                    } else if let Some(b) = before.strip_suffix('.') {
+                        let recv_part = b
+                            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .next()
+                            .unwrap_or("");
+                        if matches!(recv_part, "self" | "Self" | "this") {
+                            "self".to_string()
+                        } else if recv_part
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_uppercase())
+                        {
+                            recv_part.to_string()
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    ("call".to_string(), qual)
+                } else {
+                    ("ident".to_string(), String::new())
+                };
                 push_unique_ref(
                     ident,
                     enclosing.clone(),
                     line_no,
                     is_def,
+                    ref_kind,
+                    qualifier,
                     &mut seen,
                     &mut refs,
                 );
@@ -2857,4 +3708,237 @@ pub fn hash_symbol_group(syms: &[BlobSymbol]) -> String {
         .collect();
     parts.sort();
     sha256_16hex(parts.join("\n").as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue27_rust_ast_distinguishes_calls_qualifiers_and_local_decls() {
+        let src = r#"
+pub fn tokenize_for_index(input: &str) -> String {
+    let run = Vec::<String>::new();
+    let mut buf = Vec::new();
+    let _idx = CodeIndex::new();
+    let _helper = Self::new();
+    let _s = self.helper();
+    let _r = buf.run();
+    okf::sync_okf();
+    std::fs::read("a").ok();
+    expire_exchange_points(input);
+    run.push("x".to_string());
+    String::new()
+}
+"#;
+        let parsed = parse_source_in_memory("src/engine/tok.rs", src.as_bytes());
+        let has_ref = |name: &str, rk: &str, qual: &str| {
+            parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == name && r.ref_kind == rk && r.qualifier == qual)
+        };
+
+        assert!(has_ref("tokenize_for_index", "def", ""));
+        assert!(has_ref("input", "local_decl", ""));
+        assert!(has_ref("run", "local_decl", ""));
+        assert!(has_ref("buf", "local_decl", ""));
+        assert!(!parsed
+            .refs
+            .iter()
+            .any(|r| r.target_name == "run" && r.line_no == 3 && r.ref_kind == "call"));
+        assert!(has_ref("new", "call", "Vec"));
+        assert!(has_ref("new", "call", "CodeIndex"));
+        assert!(has_ref("new", "call", "Self"));
+        assert!(has_ref("helper", "call", "self"));
+        assert!(has_ref("run", "call", "."));
+        assert!(has_ref("sync_okf", "call", "okf"));
+        assert!(has_ref("read", "call", "std::fs"));
+        assert!(has_ref("expire_exchange_points", "call", ""));
+        assert!(has_ref("push", "call", "."));
+    }
+
+    #[test]
+    fn issue27_multilang_ast_extracts_calls_and_local_decls() {
+        let go_src = r#"
+package main
+func RunBatch(limit int) {
+    run := "x"
+    var localTmp = 1
+    PityService.Expire(limit)
+    helper(run, localTmp)
+}
+"#;
+        let go_parsed = parse_source_in_memory("handler/batch.go", go_src.as_bytes());
+        assert!(go_parsed
+            .refs
+            .iter()
+            .any(|r| r.target_name == "limit" && r.ref_kind == "local_decl"));
+        assert!(go_parsed
+            .refs
+            .iter()
+            .any(|r| r.target_name == "run" && r.ref_kind == "local_decl"));
+        assert!(go_parsed
+            .refs
+            .iter()
+            .any(|r| r.target_name == "localTmp" && r.ref_kind == "local_decl"));
+        assert!(go_parsed.refs.iter().any(|r| r.target_name == "Expire"
+            && r.ref_kind == "call"
+            && r.qualifier == "PityService"));
+        assert!(go_parsed
+            .refs
+            .iter()
+            .any(|r| r.target_name == "helper" && r.ref_kind == "call"));
+
+        let py_src = r#"
+def process(run, limit: int = 10):
+    local_var = limit
+    PityService.expire(run)
+    helper(local_var)
+"#;
+        let py_parsed = parse_source_in_memory("svc/pity.py", py_src.as_bytes());
+        assert!(py_parsed
+            .refs
+            .iter()
+            .any(|r| r.target_name == "run" && r.ref_kind == "local_decl"));
+        assert!(py_parsed
+            .refs
+            .iter()
+            .any(|r| r.target_name == "limit" && r.ref_kind == "local_decl"));
+        assert!(py_parsed
+            .refs
+            .iter()
+            .any(|r| r.target_name == "local_var" && r.ref_kind == "local_decl"));
+        assert!(py_parsed.refs.iter().any(|r| r.target_name == "expire"
+            && r.ref_kind == "call"
+            && r.qualifier == "PityService"));
+        assert!(py_parsed
+            .refs
+            .iter()
+            .any(|r| r.target_name == "helper" && r.ref_kind == "call"));
+
+        let ts_src = r#"
+export function runFlow(argVal: number) {
+    const localRun = new CodeIndex();
+    return expirePoints(argVal, localRun);
+}
+"#;
+        let ts_parsed = parse_source_in_memory("src/flow.ts", ts_src.as_bytes());
+        assert!(ts_parsed
+            .refs
+            .iter()
+            .any(|r| r.target_name == "argVal" && r.ref_kind == "local_decl"));
+        assert!(ts_parsed
+            .refs
+            .iter()
+            .any(|r| r.target_name == "localRun" && r.ref_kind == "local_decl"));
+        assert!(ts_parsed
+            .refs
+            .iter()
+            .any(|r| r.target_name == "CodeIndex" && r.ref_kind == "call"));
+        assert!(ts_parsed
+            .refs
+            .iter()
+            .any(|r| r.target_name == "expirePoints" && r.ref_kind == "call"));
+    }
+
+    #[test]
+    fn issue27_shorthand_namespace_package_and_php_ref_kinds() {
+        let rust_src = r#"struct Boxed { bar_field: i32 }
+fn pat(f: Boxed) -> i32 {
+    let Boxed { bar_field } = f;
+    bar_field
+}
+fn lit(bar_field: i32) -> Boxed {
+    Boxed { bar_field }
+}
+"#;
+        let rust_parsed = parse_source_in_memory("src/shorthand.rs", rust_src.as_bytes());
+        assert!(
+            rust_parsed.refs.iter().any(|r| r.target_name == "bar_field"
+                && r.line_no == 3
+                && r.ref_kind == "local_decl"),
+            "Rust shorthand_field_identifier in field_pattern must be local_decl: {:?}",
+            rust_parsed.refs
+        );
+        assert!(
+            rust_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "bar_field" && r.line_no == 7 && r.ref_kind == "ident"),
+            "Rust shorthand_field_initializer must be ident: {:?}",
+            rust_parsed.refs
+        );
+
+        let ts_src = "export function f(obj: { ts_short: number }) {\n    const { ts_short } = obj;\n    const o = { ts_short };\n    return o;\n}\n";
+        let ts_parsed = parse_source_in_memory("src/short.ts", ts_src.as_bytes());
+        assert!(
+            ts_parsed.refs.iter().any(|r| r.target_name == "ts_short"
+                && r.line_no == 2
+                && r.ref_kind == "local_decl"),
+            "TS shorthand_property_identifier_pattern must be local_decl: {:?}",
+            ts_parsed.refs
+        );
+        assert!(
+            ts_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "ts_short" && r.line_no == 3 && r.ref_kind == "ident"),
+            "TS shorthand_property_identifier must be ident: {:?}",
+            ts_parsed.refs
+        );
+
+        let go_src = "package go_pkg_tok\ntype Item struct{}\nvar g go_pkg_tok.Item\n";
+        let go_parsed = parse_source_in_memory("src/pkg.go", go_src.as_bytes());
+        assert!(
+            go_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "go_pkg_tok" && r.line_no == 1),
+            "Go package_identifier declaration must index in blob_refs: {:?}",
+            go_parsed.refs
+        );
+        assert!(
+            go_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "go_pkg_tok" && r.line_no == 3),
+            "Go qualified package_identifier must index in blob_refs: {:?}",
+            go_parsed.refs
+        );
+
+        let cpp_src = "namespace my_ns {\nint helper() { return 1; }\n}\nint caller() { return my_ns::helper(); }\n";
+        let cpp_parsed = parse_source_in_memory("src/ns.cpp", cpp_src.as_bytes());
+        assert!(
+            cpp_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "my_ns" && r.line_no == 1)
+                && cpp_parsed
+                    .refs
+                    .iter()
+                    .any(|r| r.target_name == "my_ns" && r.line_no == 4),
+            "C++ namespace_identifier must index in blob_refs: {:?}",
+            cpp_parsed.refs
+        );
+
+        let php_src = "<?php\nfunction php_fn() {\n    $run = 1;\n    return $run;\n}\n";
+        let php_parsed = parse_source_in_memory("src/noise.php", php_src.as_bytes());
+        assert!(
+            php_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "run" && r.line_no == 3 && r.ref_kind == "local_decl"),
+            "PHP `$run = 1` assignment must be local_decl: {:?}",
+            php_parsed.refs
+        );
+        assert!(
+            php_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "run" && r.line_no == 4 && r.ref_kind == "ident"),
+            "PHP `return $run` read must remain ident: {:?}",
+            php_parsed.refs
+        );
+    }
 }

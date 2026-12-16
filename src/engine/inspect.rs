@@ -9,8 +9,8 @@ use crate::code_intel::{
 };
 use crate::config::{normalize_rel_path, sanitize_repo_rel_path, CompiledConfig};
 use crate::format::{
-    InspectBlameCommitDto, InspectBlameEntryDto, InspectBlameTicketDto, InspectCommitDto,
-    InspectCommitSymbolDto, InspectDbColumnDto, InspectDbTableDto, InspectDocDto,
+    InspectBlameCommitDto, InspectBlameEntryDto, InspectBlameTicketDto, InspectChildTicketDto,
+    InspectCommitDto, InspectCommitSymbolDto, InspectDbColumnDto, InspectDbTableDto, InspectDocDto,
     InspectFileOutlineDto, InspectFileRangeDto, InspectItemDto, InspectNotFoundDto, InspectOkfDto,
     InspectOkfSourceDto, InspectOutlineSymbolDto, InspectRefLocDto, InspectReportDto,
     InspectSymbolDto, InspectTicketCommitDto, InspectTicketDto,
@@ -18,7 +18,7 @@ use crate::format::{
 use crate::okf;
 use crate::store::Store;
 
-use super::query::rank_suggestions;
+use super::query::{qualifier_matches_symbol, rank_suggestions};
 use super::{open_ro_for_query, EngineError};
 
 #[derive(Debug, Clone)]
@@ -228,43 +228,54 @@ impl<'a> CodeIndex<'a> {
         target_file: &str,
         target_sym: &BlobSymbol,
     ) -> Result<Vec<(u8, String, String, i64)>, EngineError> {
-        let q_low = target_sym.symbol_qname.to_ascii_lowercase();
-        let n_low = target_sym.symbol_name.to_ascii_lowercase();
-        let mut raw_hits: Vec<(String, String, i64)> = Vec::new();
+        let mut raw_hits: Vec<(String, String, i64, String)> = Vec::new();
 
         if self.git_ref.is_some() {
             self.ensure_ref_loaded()?;
             for (fp, entry) in &self.ref_blobs {
                 for r in &entry.refs {
                     if !r.is_definition
+                        && r.ref_kind == "call"
                         && !r.enclosing_qname.is_empty()
-                        && (r.target_lower == n_low || r.target_lower == q_low)
+                        && (r.target_name == target_sym.symbol_name
+                            || r.target_name == target_sym.symbol_qname)
                     {
-                        raw_hits.push((fp.clone(), r.enclosing_qname.clone(), r.line_no));
+                        raw_hits.push((
+                            fp.clone(),
+                            r.enclosing_qname.clone(),
+                            r.line_no,
+                            r.qualifier.clone(),
+                        ));
                     }
                 }
             }
         } else {
             let mut stmt = self.store.conn().prepare(
-                "SELECT DISTINCT w.file_path, r.enclosing_qname, r.line_no
+                "SELECT w.file_path, r.enclosing_qname, r.line_no, r.qualifier
                  FROM worktree_stat_cache w
                  JOIN blob_refs r ON r.blob_sha = w.blob_sha
                  WHERE r.is_definition = 0
+                   AND r.ref_kind = 'call'
                    AND r.enclosing_qname != ''
-                   AND (r.target_lower = ?1 OR r.target_lower = ?2)",
+                   AND (r.target_name = ?1 OR r.target_name = ?2)",
             )?;
             raw_hits = stmt
-                .query_map([&n_low, &q_low], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .query_map([&target_sym.symbol_name, &target_sym.symbol_qname], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
         }
 
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut ranked = Vec::new();
-        for (fp, enc, line_no) in raw_hits {
+        for (fp, enc, line_no, qual) in raw_hits {
             if self.cfg.is_excluded(&fp) {
                 continue;
             }
             if fp == target_file && enc == target_sym.symbol_qname {
+                continue;
+            }
+            if !qualifier_matches_symbol(&qual, target_file, &target_sym.symbol_qname, &fp, &enc) {
                 continue;
             }
             if !seen.insert((fp.clone(), enc.clone())) {
@@ -293,41 +304,83 @@ impl<'a> CodeIndex<'a> {
         refs: &[BlobRef],
     ) -> Result<Vec<String>, EngineError> {
         let all_syms = self.all_symbols()?;
-        let mut by_lower: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut by_name: HashMap<String, Vec<(String, BlobSymbol)>> = HashMap::new();
+        let mut by_qname: HashMap<String, Vec<(String, BlobSymbol)>> = HashMap::new();
         for (fp, s) in all_syms {
-            by_lower
-                .entry(s.symbol_name.to_ascii_lowercase())
+            if s.kind != SymbolKind::Callable {
+                continue;
+            }
+            by_name
+                .entry(s.symbol_name.clone())
                 .or_default()
-                .push((fp.clone(), s.symbol_qname.clone()));
-            by_lower
-                .entry(s.symbol_qname.to_ascii_lowercase())
+                .push((fp.clone(), s.clone()));
+            by_qname
+                .entry(s.symbol_qname.clone())
                 .or_default()
-                .push((fp, s.symbol_qname));
+                .push((fp, s));
         }
 
+        let target_c = target_sym.symbol_qname.rsplit_once('.').map(|x| x.0);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for r in refs {
-            if r.enclosing_qname != target_sym.symbol_qname || r.is_definition {
-                continue;
-            }
-            if r.target_lower == target_sym.symbol_name.to_ascii_lowercase()
-                || r.target_lower == target_sym.symbol_qname.to_ascii_lowercase()
+            if r.enclosing_qname != target_sym.symbol_qname
+                || r.is_definition
+                || r.ref_kind != "call"
             {
                 continue;
             }
-            if let Some(cands) = by_lower.get(&r.target_lower) {
-                let best = cands
-                    .iter()
-                    .find(|(fp, _)| fp == target_file)
-                    .or_else(|| cands.first());
-                if let Some((dfp, dq)) = best {
-                    let key = format!("{dfp}::{dq}");
-                    if seen.insert(key) {
-                        out.push(format!("{}::{}", self.cfg.strip_display_prefix(dfp), dq));
-                        if out.len() >= 5 {
-                            break;
-                        }
+
+            let mut matched: Vec<&(String, BlobSymbol)> = Vec::new();
+            for list in [by_qname.get(&r.target_name), by_name.get(&r.target_name)]
+                .into_iter()
+                .flatten()
+            {
+                for cand in list {
+                    if cand.0 == target_file && cand.1.symbol_qname == target_sym.symbol_qname {
+                        continue;
+                    }
+                    if qualifier_matches_symbol(
+                        &r.qualifier,
+                        &cand.0,
+                        &cand.1.symbol_qname,
+                        target_file,
+                        &r.enclosing_qname,
+                    ) {
+                        matched.push(cand);
+                    }
+                }
+            }
+
+            if matched.is_empty() {
+                continue;
+            }
+            matched.sort_by_key(|(cfp, csym)| {
+                let diff_file = usize::from(cfp != target_file);
+                let cand_c = csym.symbol_qname.rsplit_once('.').map(|x| x.0);
+                let diff_container =
+                    usize::from(!(diff_file == 0 && target_c.is_some() && target_c == cand_c));
+                let is_test =
+                    usize::from(super::classify_role(self.cfg, cfp).as_deref() == Some("test"));
+                (
+                    diff_file,
+                    diff_container,
+                    is_test,
+                    cfp.clone(),
+                    csym.symbol_qname.clone(),
+                )
+            });
+
+            if let Some((dfp, dsym)) = matched.first() {
+                let key = format!("{dfp}::{}", dsym.symbol_qname);
+                if seen.insert(key) {
+                    out.push(format!(
+                        "{}::{}",
+                        self.cfg.strip_display_prefix(dfp),
+                        dsym.symbol_qname
+                    ));
+                    if out.len() >= 5 {
+                        break;
                     }
                 }
             }
@@ -340,14 +393,15 @@ impl<'a> CodeIndex<'a> {
         target_file: &str,
         target_sym: &BlobSymbol,
     ) -> Result<Vec<InspectRefLocDto>, EngineError> {
-        let n_low = target_sym.symbol_name.to_ascii_lowercase();
-        let q_low = target_sym.symbol_qname.to_ascii_lowercase();
         let mut raw: Vec<(String, i64, String, bool)> = Vec::new();
         if self.git_ref.is_some() {
             self.ensure_ref_loaded()?;
             for (fp, entry) in &self.ref_blobs {
                 for r in &entry.refs {
-                    if r.target_lower == n_low || r.target_lower == q_low {
+                    if (r.target_name == target_sym.symbol_name
+                        || r.target_name == target_sym.symbol_qname)
+                        && !matches!(r.ref_kind.as_str(), "local_decl" | "string")
+                    {
                         raw.push((
                             fp.clone(),
                             r.line_no,
@@ -362,12 +416,13 @@ impl<'a> CodeIndex<'a> {
                 "SELECT w.file_path, r.line_no, r.enclosing_qname, r.is_definition
                  FROM worktree_stat_cache w
                  JOIN blob_refs r ON r.blob_sha = w.blob_sha
-                 WHERE r.target_lower = ?1 OR r.target_lower = ?2
+                 WHERE (r.target_name = ?1 OR r.target_name = ?2)
+                   AND r.ref_kind NOT IN ('local_decl', 'string')
                  ORDER BY r.is_definition DESC, w.file_path ASC, r.line_no ASC
                  LIMIT 30",
             )?;
             raw = stmt
-                .query_map([&n_low, &q_low], |r| {
+                .query_map([&target_sym.symbol_name, &target_sym.symbol_qname], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1)?,
@@ -393,9 +448,6 @@ impl<'a> CodeIndex<'a> {
                     is_definition: effective_def,
                 });
             }
-            if out.len() >= 15 {
-                break;
-            }
         }
         out.sort_by(|a, b| {
             b.is_definition
@@ -403,6 +455,7 @@ impl<'a> CodeIndex<'a> {
                 .then_with(|| a.display_path.cmp(&b.display_path))
                 .then_with(|| a.line_no.cmp(&b.line_no))
         });
+        out.truncate(15);
         Ok(out)
     }
 }
@@ -477,6 +530,9 @@ pub fn run_inspect(start_dir: &Path, req: InspectRequest) -> Result<InspectRepor
 fn split_explicit_prefix(raw: &str) -> (Option<ExplicitKind>, &str) {
     let trimmed = raw.trim();
     if let Some((pfx, rest)) = trimmed.split_once(':') {
+        if rest.starts_with(':') {
+            return (None, trimmed);
+        }
         let rest_t = rest.trim();
         let kind = match pfx.to_ascii_lowercase().as_str() {
             "okf" => Some(ExplicitKind::Okf),
@@ -612,23 +668,57 @@ fn resolve_okf(cfg: &CompiledConfig, store: &Store, spec: &str) -> Option<String
 }
 
 fn resolve_ticket(store: &Store, spec: &str) -> Option<String> {
+    let trimmed = spec.trim();
     if let Ok(tid) = store.conn().query_row(
         "SELECT ticket_id FROM tickets WHERE ticket_id = ?1",
-        [spec],
+        [trimmed],
         |r| r.get::<_, String>(0),
     ) {
         return Some(tid);
     }
-    let mut stmt = store
+    if let Ok(mut stmt) = store
         .conn()
         .prepare("SELECT ticket_id FROM tickets WHERE LOWER(ticket_id) = LOWER(?1)")
-        .ok()?;
-    let matches: Vec<String> = stmt
-        .query_map([spec], |r| r.get(0))
-        .ok()?
-        .flatten()
-        .collect();
-    (matches.len() == 1).then(|| matches[0].clone())
+    {
+        if let Ok(rows) = stmt.query_map([trimmed], |r| r.get::<_, String>(0)) {
+            let matches: Vec<String> = rows.flatten().collect();
+            if matches.len() == 1 {
+                return Some(matches[0].clone());
+            }
+        }
+    }
+    let pr_num = trimmed
+        .strip_prefix('#')
+        .or_else(|| {
+            trimmed
+                .get(..3)
+                .filter(|p| p.eq_ignore_ascii_case("pr:"))
+                .map(|_| &trimmed[3..])
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
+    if let Some(num) = pr_num {
+        let synth = format!("pr:{num}");
+        if let Ok(tid) = store.conn().query_row(
+            "SELECT ticket_id FROM tickets WHERE LOWER(ticket_id) = LOWER(?1)",
+            [&synth],
+            |r| r.get::<_, String>(0),
+        ) {
+            return Some(tid);
+        }
+        let pat = format!("%,{num},%");
+        if let Ok(mut stmt) = store.conn().prepare(
+            "SELECT ticket_id FROM tickets WHERE (',' || REPLACE(pr_numbers, ' ', '') || ',') LIKE ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map([&pat], |r| r.get::<_, String>(0)) {
+                let matches: Vec<String> = rows.flatten().collect();
+                if matches.len() == 1 {
+                    return Some(matches[0].clone());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn resolve_commit(cfg: &CompiledConfig, store: &Store, spec: &str) -> Option<String> {
@@ -773,6 +863,52 @@ fn resolve_file_range(
     Ok(None)
 }
 
+fn file_matches_module_hint(file_path: &str, mod_hint: &str) -> bool {
+    let segs: Vec<&str> = mod_hint
+        .split("::")
+        .flat_map(|s| s.split('/'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.is_empty() {
+        return false;
+    }
+    let norm_fp = file_path.replace('\\', "/");
+    let raw_comps: Vec<&str> = norm_fp.split('/').filter(|s| !s.is_empty()).collect();
+    if raw_comps.is_empty() {
+        return false;
+    }
+    let last_comp = raw_comps[raw_comps.len() - 1];
+    let last_stem = Path::new(last_comp)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(last_comp);
+
+    let mut path_segs: Vec<&str> = raw_comps[..raw_comps.len() - 1].to_vec();
+    path_segs.push(last_stem);
+
+    if path_segs.len() >= segs.len() {
+        let tail = &path_segs[path_segs.len() - segs.len()..];
+        if tail
+            .iter()
+            .zip(segs.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return true;
+        }
+        for win in path_segs.windows(segs.len()) {
+            if win
+                .iter()
+                .zip(segs.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn resolve_symbol(
     cfg: &CompiledConfig,
     code_idx: &mut CodeIndex<'_>,
@@ -798,16 +934,36 @@ fn resolve_symbol(
 
     // Match across workspace or --ref symbols
     let all = code_idx.all_symbols()?;
+    let spec_dot = spec.replace("::", ".");
     let mut exact_q: Vec<(String, BlobSymbol)> = Vec::new();
+    let mut scoped_m: Vec<(String, BlobSymbol)> = Vec::new();
     let mut exact_n: Vec<(String, BlobSymbol)> = Vec::new();
     let mut suffix_m: Vec<(String, BlobSymbol)> = Vec::new();
-    let dot_suffix = format!(".{spec}");
+    let dot_suffix = format!(".{spec_dot}");
     let col_suffix = format!("::{spec}");
+    let mod_sym_split = spec
+        .rsplit_once("::")
+        .map(|(l, r)| (l.trim(), r.trim(), r.trim().replace("::", ".")));
 
     for (fp, sym) in all {
-        if sym.symbol_qname == spec {
+        if sym.symbol_qname == spec || sym.symbol_qname == spec_dot {
             exact_q.push((fp, sym));
-        } else if sym.symbol_name == spec {
+            continue;
+        }
+        if let Some((mod_part, sym_part, ref sym_part_dot)) = mod_sym_split {
+            if !mod_part.is_empty()
+                && !sym_part.is_empty()
+                && file_matches_module_hint(&fp, mod_part)
+                && (sym.symbol_qname == sym_part
+                    || sym.symbol_qname == *sym_part_dot
+                    || sym.symbol_name == sym_part
+                    || sym.symbol_qname.ends_with(&format!(".{sym_part_dot}")))
+            {
+                scoped_m.push((fp, sym));
+                continue;
+            }
+        }
+        if sym.symbol_name == spec || sym.symbol_name == spec_dot {
             exact_n.push((fp, sym));
         } else if sym.symbol_qname.ends_with(&dot_suffix) || sym.symbol_qname.ends_with(&col_suffix)
         {
@@ -817,6 +973,8 @@ fn resolve_symbol(
 
     let mut chosen_list = if !exact_q.is_empty() {
         exact_q
+    } else if !scoped_m.is_empty() {
+        scoped_m
     } else if !exact_n.is_empty() {
         exact_n
     } else {
@@ -866,16 +1024,17 @@ fn pick_best_symbol_in_list(
     syms: &[BlobSymbol],
     sym_target: &str,
 ) -> Option<SymbolMatch> {
+    let target_dot = sym_target.replace("::", ".");
     let mut exact_q = Vec::new();
     let mut exact_n = Vec::new();
     let mut suffix = Vec::new();
-    let dot_s = format!(".{sym_target}");
+    let dot_s = format!(".{target_dot}");
     let col_s = format!("::{sym_target}");
 
     for s in syms {
-        if s.symbol_qname == sym_target {
+        if s.symbol_qname == sym_target || s.symbol_qname == target_dot {
             exact_q.push(s.clone());
-        } else if s.symbol_name == sym_target {
+        } else if s.symbol_name == sym_target || s.symbol_name == target_dot {
             exact_n.push(s.clone());
         } else if s.symbol_qname.ends_with(&dot_s) || s.symbol_qname.ends_with(&col_s) {
             suffix.push(s.clone());
@@ -1133,7 +1292,7 @@ fn build_ticket_item(
         "SELECT commit_sha, substr(commit_sha, 1, 7), author_date, commit_kind, subject
          FROM commits
          WHERE ticket_id = ?1 AND is_reachable = 1
-         ORDER BY author_date DESC",
+         ORDER BY author_date ASC, commit_sha ASC",
     )?;
     let raw_commits: Vec<(String, String, String, String, String)> = c_stmt
         .query_map([tid], |r| {
@@ -1196,6 +1355,7 @@ fn build_ticket_item(
         });
     }
 
+    let commits_total = selected_commits.len();
     if compare_mode {
         selected_commits.sort_by(|a, b| {
             b.effective_loc
@@ -1204,9 +1364,41 @@ fn build_ticket_item(
         });
         selected_commits.truncate(4);
         strip_common_subject_prefix(&mut selected_commits);
-    } else if !req.full {
-        selected_commits.truncate(20);
+    } else {
+        if !req.full {
+            selected_commits.truncate(40);
+        }
+        strip_common_subject_prefix(&mut selected_commits);
     }
+
+    let (child_tickets, child_tickets_total, child_tickets_truncated) = if compare_mode {
+        (Vec::new(), 0, false)
+    } else {
+        let mut ch_stmt = store.conn().prepare(
+            "SELECT ticket_id, last_date, title
+             FROM tickets
+             WHERE parent_ticket_id = ?1
+             ORDER BY last_date DESC, ticket_id ASC",
+        )?;
+        let all_children: Vec<InspectChildTicketDto> = ch_stmt
+            .query_map([tid], |r| {
+                Ok(InspectChildTicketDto {
+                    ticket_id: r.get(0)?,
+                    last_date: r.get(1)?,
+                    title: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let total = all_children.len();
+        let cap = if req.full {
+            usize::MAX
+        } else {
+            cfg.raw.limits.tail_ids_limit
+        };
+        let trunc = total > cap;
+        let shown: Vec<InspectChildTicketDto> = all_children.into_iter().take(cap).collect();
+        (shown, total, trunc)
+    };
 
     let sym_limit = if compare_mode { 15 } else { 30 };
     let mut cs_stmt = store.conn().prepare(
@@ -1234,13 +1426,21 @@ fn build_ticket_item(
          WHERE c.ticket_id = ?1 AND c.is_reachable = 1
          ORDER BY cf.file_path ASC",
     )?;
-    let changed_files: Vec<String> = cf_stmt
+    let all_changed_files: Vec<String> = cf_stmt
         .query_map([tid], |r| r.get::<_, String>(0))?
         .flatten()
         .filter(|fp| !cfg.is_excluded(fp))
         .map(|fp| cfg.strip_display_prefix(&fp))
-        .take(if req.full { 200 } else { 30 })
         .collect();
+    let changed_files_total = all_changed_files.len();
+    let file_cap = if compare_mode {
+        30
+    } else if req.full {
+        usize::MAX
+    } else {
+        60
+    };
+    let changed_files: Vec<String> = all_changed_files.into_iter().take(file_cap).collect();
 
     let (body, truncated) = if compare_mode {
         (String::new(), false)
@@ -1265,8 +1465,13 @@ fn build_ticket_item(
         omitted_doc_only,
         omitted_revert,
         omitted_reapply,
+        commits_total,
         commits: selected_commits,
+        child_tickets_total,
+        child_tickets_truncated,
+        child_tickets,
         changed_symbols,
+        changed_files_total,
         changed_files,
         body,
         truncated,
@@ -1650,16 +1855,7 @@ fn build_symbol_item(
     let body_lines = if let Some(ref pat) = req.grep {
         grep_filtered = true;
         grep_context_lines(&full_numbered, pat)
-    } else if sm.sym.kind == SymbolKind::Callable {
-        if !req.full && full_numbered.len() > 80 {
-            truncated = true;
-            let (head, tail) = full_numbered.split_at(40);
-            structural_summary = summarize_tail_structure(tail);
-            head.to_vec()
-        } else {
-            full_numbered
-        }
-    } else if !req.full && full_numbered.len() > 40 {
+    } else if !req.full && full_numbered.len() > 80 {
         truncated = true;
         let (head, tail) = full_numbered.split_at(40);
         structural_summary = summarize_tail_structure(tail);
@@ -1668,12 +1864,17 @@ fn build_symbol_item(
         full_numbered
     };
 
-    let callers: Vec<String> = code_idx
-        .find_callers(&sm.file_path, &sm.sym)?
-        .into_iter()
-        .map(|(_, fp, enc, ln)| format!("{} :: {}:{}", cfg.strip_display_prefix(&fp), enc, ln))
-        .collect();
-    let callees = code_idx.find_callees(&sm.file_path, &sm.sym, &file_refs)?;
+    let (callers, callees) = if sm.sym.kind == SymbolKind::Callable {
+        let callers: Vec<String> = code_idx
+            .find_callers(&sm.file_path, &sm.sym)?
+            .into_iter()
+            .map(|(_, fp, enc, ln)| format!("{} :: {}:{}", cfg.strip_display_prefix(&fp), enc, ln))
+            .collect();
+        let callees = code_idx.find_callees(&sm.file_path, &sm.sym, &file_refs)?;
+        (callers, callees)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let mut members = Vec::new();
     let mut sym_refs = Vec::new();

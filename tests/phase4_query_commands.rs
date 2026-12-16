@@ -1422,3 +1422,1374 @@ fn test_kcli_find_all_axes_dedup_agg_funcs_since_not_and_refs_3stages() {
         .expect("bad --agg");
     assert_eq!(bad_agg.status.code(), Some(2));
 }
+
+#[test]
+fn issue27_inspect_double_colon_and_hash_pr_resolution() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "issue27-prefix"
+okf_bundle = "knowledge"
+
+[history]
+ticket_patterns = ['PROJ-\d+']
+"#,
+    );
+    write_file(
+        root,
+        "knowledge/features/sync.md",
+        "---\nid: features/sync\ntitle: Sync Pipeline\ntype: concept\ntrust_tier: auto\nstatus: active\n---\nSynchronizes code and tickets.\n",
+    );
+    write_file(root, "src/okf.rs", "pub fn sync_okf() -> i32 {\n    1\n}\n");
+    write_file(
+        root,
+        "src/db.rs",
+        "pub struct Pool {\n    pub size: usize,\n}\n",
+    );
+    write_file(
+        root,
+        "src/doc.rs",
+        "pub fn section_html() -> &'static str {\n    \"ok\"\n}\n",
+    );
+    write_file(
+        root,
+        "src/file.rs",
+        "pub fn read() -> &'static str {\n    \"ok\"\n}\n",
+    );
+
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &["commit", "-m", "feat: add module helpers (#19)"],
+        "2026-03-01T10:00:00Z",
+    );
+
+    write_file(root, "src/extra.rs", "pub fn extra_helper() -> i32 { 2 }\n");
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-42 wire extra helper (#42)"],
+        "2026-03-02T10:00:00Z",
+    );
+
+    let sync_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync"])
+        .output()
+        .expect("kcli sync");
+    assert_eq!(sync_out.status.code(), Some(0));
+
+    let double_colon = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "inspect",
+            "okf::sync_okf",
+            "db::Pool",
+            "doc::section_html",
+            "file::read",
+            "sym:okf::sync_okf",
+            "--json",
+        ])
+        .output()
+        .expect("inspect :: symbols");
+    assert_eq!(double_colon.status.code(), Some(0));
+    let dc_json: JsonValue = serde_json::from_slice(&double_colon.stdout).expect("json");
+    let items = dc_json["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[0]["kind"], "symbol");
+    assert_eq!(items[0]["file_path"], "src/okf.rs");
+    assert_eq!(items[1]["kind"], "symbol");
+    assert_eq!(items[1]["file_path"], "src/db.rs");
+    assert_eq!(items[2]["kind"], "symbol");
+    assert_eq!(items[2]["file_path"], "src/doc.rs");
+    assert_eq!(items[3]["kind"], "symbol");
+    assert_eq!(items[3]["file_path"], "src/file.rs");
+    assert_eq!(items[4]["kind"], "symbol");
+    assert_eq!(items[4]["file_path"], "src/okf.rs");
+
+    // Explicit single-colon prefix `okf:` must keep resolving OKF concepts
+    let single_colon = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "okf:features/sync", "--json"])
+        .output()
+        .expect("inspect okf:features/sync");
+    assert_eq!(single_colon.status.code(), Some(0));
+    let sc_json: JsonValue = serde_json::from_slice(&single_colon.stdout).expect("json");
+    assert_eq!(sc_json["items"][0]["kind"], "okf");
+    assert_eq!(sc_json["items"][0]["concept_id"], "features/sync");
+
+    // `#19` resolves synthetic `pr:19`, `#42` resolves unique `pr_numbers` ticket `PROJ-42`
+    let pr_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "#19", "#42", "--json"])
+        .output()
+        .expect("inspect #19 #42");
+    assert_eq!(pr_out.status.code(), Some(0));
+    let pr_json: JsonValue = serde_json::from_slice(&pr_out.stdout).expect("json");
+    let pr_items = pr_json["items"].as_array().unwrap();
+    assert_eq!(pr_items[0]["kind"], "ticket");
+    assert_eq!(pr_items[0]["ticket_id"], "pr:19");
+    assert_eq!(pr_items[1]["kind"], "ticket");
+    assert_eq!(pr_items[1]["ticket_id"], "PROJ-42");
+}
+
+#[test]
+fn issue27_callgraph_ignores_local_vars_and_unmatched_qualifiers() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "issue27-callgraph"
+
+[history]
+ticket_patterns = ['PROJ-\d+']
+"#,
+    );
+    write_file(root, "src/cli.rs", "pub fn run() -> i32 {\n    0\n}\n");
+    write_file(
+        root,
+        "src/util.rs",
+        "pub fn helper_fn() -> usize {\n    42\n}\n",
+    );
+    write_file(
+        root,
+        "src/worker.rs",
+        r#"use crate::util;
+
+pub struct MyStruct;
+
+impl MyStruct {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+pub fn caller_with_noise() -> usize {
+    let run = String::from("abc");
+    let mut items = Vec::new();
+    items.push(run.len());
+    util::helper_fn()
+}
+
+pub fn real_caller() -> i32 {
+    crate::cli::run()
+}
+"#,
+    );
+
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-1 callgraph fixture"],
+        "2026-03-01T10:00:00Z",
+    );
+
+    let sync_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync"])
+        .output()
+        .expect("kcli sync");
+    assert_eq!(sync_out.status.code(), Some(0));
+
+    let run_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "src/cli.rs::run", "--json"])
+        .output()
+        .expect("inspect run");
+    assert_eq!(run_out.status.code(), Some(0));
+    let run_j: JsonValue = serde_json::from_slice(&run_out.stdout).expect("json");
+    let run_callers: Vec<&str> = run_j["items"][0]["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        run_callers.iter().any(|c| c.contains("real_caller")),
+        "expected real_caller in callers: {run_callers:?}"
+    );
+    assert!(
+        !run_callers.iter().any(|c| c.contains("caller_with_noise")),
+        "local var `let run = ...` + `run.len()` must NOT falsely appear as caller of cli::run: {run_callers:?}"
+    );
+
+    let new_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "MyStruct.new", "--json"])
+        .output()
+        .expect("inspect MyStruct.new");
+    assert_eq!(new_out.status.code(), Some(0));
+    let new_j: JsonValue = serde_json::from_slice(&new_out.stdout).expect("json");
+    let new_callers: Vec<&str> = new_j["items"][0]["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !new_callers.iter().any(|c| c.contains("caller_with_noise")),
+        "`Vec::new()` must NOT falsely appear as caller of MyStruct.new: {new_callers:?}"
+    );
+
+    let helper_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "src/util.rs::helper_fn", "--json"])
+        .output()
+        .expect("inspect helper_fn");
+    assert_eq!(helper_out.status.code(), Some(0));
+    let helper_j: JsonValue = serde_json::from_slice(&helper_out.stdout).expect("json");
+    let helper_callers: Vec<&str> = helper_j["items"][0]["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        helper_callers
+            .iter()
+            .any(|c| c.contains("caller_with_noise")),
+        "real qualified call `util::helper_fn()` must appear in callers: {helper_callers:?}"
+    );
+}
+
+#[test]
+fn issue27_brief_pmi_does_not_bypass_multi_term_and_clauses() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "issue27-pmi"
+okf_bundle = "knowledge"
+
+[paths]
+strip_prefixes = ["src/"]
+
+[history]
+ticket_patterns = ['PROJ-\d+']
+doc_only_globs = ["docs/**"]
+
+[[schemas]]
+driver = "mysql"
+dsn_env = "NONEXISTENT_PMI_DSN"
+migrations_dir = "migrations"
+
+[[docs]]
+name = "spec"
+glob = "docs/**/*.md"
+"#,
+    );
+
+    write_file(
+        root,
+        "migrations/001.sql",
+        "CREATE TABLE pity_counters (id BIGINT PRIMARY KEY, counter_val INT) COMMENT='天井カウンター';\n",
+    );
+    write_file(
+        root,
+        "docs/pity_counter.md",
+        "# 天井\n通常の天井カウンターのみ。他の仕様。\n",
+    );
+    write_file(
+        root,
+        "docs/ceiling_expire.md",
+        "# 天井 期限切れ\n天井ポイントが期限切れになった際の変換処理 `expire_ceiling_points`。\n",
+    );
+    write_file(
+        root,
+        "knowledge/glossary/pity.md",
+        "---\nid: glossary/pity\ntitle: 天井カウンター\ndescription: 通常の天井到達カウントのみ\ntype: glossary\ntrust_tier: human-verified\nstatus: active\n---\n天井カウンターの記録。\n",
+    );
+    write_file(
+        root,
+        "knowledge/features/expire.md",
+        "---\nid: features/expire\ntitle: 天井の期限切れ変換\ndescription: 天井ポイントが期限切れ時に変換される仕様\ntype: concept\ntrust_tier: human-verified\nstatus: active\n---\n天井と期限切れの連動処理。\n",
+    );
+    write_file(
+        root,
+        "src/pity.rs",
+        "pub fn increment_pity_counter(v: i32) -> i32 {\n    v + 1\n}\n",
+    );
+    write_file(
+        root,
+        "src/expire.rs",
+        "pub fn expire_ceiling_points(v: i32) -> i32 {\n    v\n}\n",
+    );
+    write_file(
+        root,
+        "src/filler.rs",
+        "pub fn filler_step(x: i32) -> i32 { x }\n",
+    );
+
+    git(root, &["add", "."]);
+    git_with_date(root, &["commit", "-m", "init base"], "2026-01-01T00:00:00Z");
+
+    // 4 tickets associating `天井` with `increment_pity_counter` (NO `期限切れ`)
+    for i in 1..=4 {
+        write_file(
+            root,
+            "src/pity.rs",
+            &format!("pub fn increment_pity_counter(v: i32) -> i32 {{\n    v + 10 + {i}\n}}\n"),
+        );
+        git(root, &["add", "src/pity.rs"]);
+        git_with_date(
+            root,
+            &["commit", "-m", &format!("PROJ-{i} 天井 カウンター調整 {i}")],
+            &format!("2026-01-{:02}T10:00:00Z", i + 1),
+        );
+    }
+
+    // 30 unrelated filler tickets so PMI(天井, pity/increment) >= 2.5
+    for i in 10..=39 {
+        write_file(
+            root,
+            "src/filler.rs",
+            &format!("pub fn filler_step(x: i32) -> i32 {{ x + {i} }}\n"),
+        );
+        git(root, &["add", "src/filler.rs"]);
+        git_with_date(
+            root,
+            &["commit", "-m", &format!("PROJ-{i} unrelated routine {i}")],
+            &format!("2026-02-{:02}T10:00:00Z", (i % 28) + 1),
+        );
+    }
+
+    // 1 genuine ticket containing BOTH `天井` and `期限切れ`
+    write_file(
+        root,
+        "src/expire.rs",
+        "pub fn expire_ceiling_points(v: i32) -> i32 {\n    v * 2\n}\n",
+    );
+    git(root, &["add", "src/expire.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-99 天井 期限切れ バッチ変換実装"],
+        "2026-03-01T10:00:00Z",
+    );
+
+    let sync_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync"])
+        .output()
+        .expect("kcli sync");
+    assert_eq!(sync_out.status.code(), Some(0));
+
+    let brief_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["brief", "天井 期限切れ", "--json"])
+        .output()
+        .expect("brief 天井 期限切れ");
+    assert_eq!(brief_out.status.code(), Some(0));
+    let bj: JsonValue = serde_json::from_slice(&brief_out.stdout).expect("json");
+
+    let pmi_list: Vec<&str> = bj["expanded_pmi"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        pmi_list.contains(&"pity"),
+        "expected PMI expansion to include `pity` for `天井`, got {pmi_list:?}"
+    );
+
+    let okf_ids: Vec<&str> = bj["okf_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["concept_id"].as_str())
+        .collect();
+    assert!(okf_ids.contains(&"features/expire"), "{okf_ids:?}");
+    assert!(
+        !okf_ids.contains(&"glossary/pity"),
+        "PMI must not drag `天井`-only OKF concept into `天井 期限切れ`: {okf_ids:?}"
+    );
+
+    let hist_ids: Vec<&str> = bj["history_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["ticket_id"].as_str())
+        .collect();
+    assert!(hist_ids.contains(&"PROJ-99"), "{hist_ids:?}");
+    for i in 1..=4 {
+        let bad = format!("PROJ-{i}");
+        assert!(
+            !hist_ids.contains(&bad.as_str()),
+            "PMI must not drag `天井`-only ticket {bad} into `天井 期限切れ`: {hist_ids:?}"
+        );
+    }
+
+    let code_syms: Vec<&str> = bj["code_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["symbol_qname"].as_str())
+        .collect();
+    assert!(
+        !code_syms.contains(&"increment_pity_counter"),
+        "PMI must not drag `increment_pity_counter` (lacks `期限切れ`) into code hits: {code_syms:?}"
+    );
+
+    let schema_tbls: Vec<&str> = bj["schema_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["table_name"].as_str())
+        .collect();
+    assert!(
+        !schema_tbls.contains(&"pity_counters"),
+        "PMI must not bypass `期限切れ` for schema hits: {schema_tbls:?}"
+    );
+}
+
+#[test]
+fn issue27_find_remaining_next_refs_index_and_multistage_dedup() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "issue27-find"
+okf_bundle = "knowledge"
+
+[paths]
+strip_prefixes = ["src/"]
+
+[history]
+ticket_patterns = ['PROJ-\d+']
+doc_only_globs = ["docs/**"]
+
+[[schemas]]
+driver = "mysql"
+dsn_env = "NONEXISTENT_FIND_DSN"
+migrations_dir = "migrations"
+
+[[docs]]
+name = "spec"
+glob = "docs/**/*.md"
+"#,
+    );
+
+    // 25 symbols
+    let mut syms_src = String::new();
+    for i in 1..=25 {
+        syms_src.push_str(&format!(
+            "pub fn sym_{i:02}(alpha_item: i32) -> i32 {{ alpha_item + {i} }}\n"
+        ));
+    }
+    write_file(root, "src/alpha_syms.rs", &syms_src);
+
+    // 25 DB tables
+    let mut sql_src = String::new();
+    for i in 1..=25 {
+        sql_src.push_str(&format!(
+            "CREATE TABLE alpha_item_t{i:02} (id BIGINT PRIMARY KEY) COMMENT='alpha_item table {i}';\n"
+        ));
+    }
+    write_file(root, "migrations/001_alpha.sql", &sql_src);
+
+    // 25 doc sections
+    let mut doc_src = String::from("# Alpha Docs\n\n");
+    for i in 1..=25 {
+        doc_src.push_str(&format!(
+            "## Section {i:02}\nalpha_item detail number {i}.\n\n"
+        ));
+    }
+    write_file(root, "docs/alpha.md", &doc_src);
+
+    // 25 OKF concepts
+    for i in 1..=25 {
+        write_file(
+            root,
+            &format!("knowledge/features/alpha_{i:02}.md"),
+            &format!(
+                "---\nid: features/alpha_{i:02}\ntitle: Alpha Item {i:02}\ndescription: alpha_item entry {i}\ntype: concept\ntrust_tier: auto\nstatus: active\n---\nalpha_item body {i}\n"
+            ),
+        );
+    }
+
+    // Refs path + fn + line AND + Stage 2 + Stage 3
+    write_file(
+        root,
+        "src/service/alpha_one.rs",
+        r#"pub fn hit_token() -> i32 { 1 }
+pub fn target_worker() -> i32 {
+    hit_token()
+}
+pub fn other_worker() -> i32 {
+    hit_token()
+}
+"#,
+    );
+    write_file(
+        root,
+        "src/service/beta_two.rs",
+        "use crate::service::alpha_one::*;\npub fn beta_worker() -> i32 {\n    hit_token()\n}\n",
+    );
+    let s2_lines = (0..20)
+        .map(|_| "    stage2_token();")
+        .collect::<Vec<_>>()
+        .join("\n");
+    write_file(
+        root,
+        "src/refs_s2.rs",
+        &format!("pub fn stage2_token() {{}}\npub fn run_s2() {{\n{s2_lines}\n}}\n"),
+    );
+    let s3_lines = (0..160)
+        .map(|_| "    stage3_token();")
+        .collect::<Vec<_>>()
+        .join("\n");
+    write_file(
+        root,
+        "src/refs_s3.rs",
+        &format!("pub fn stage3_token() {{}}\npub fn run_s3() {{\n{s3_lines}\n}}\n"),
+    );
+    write_file(
+        root,
+        "src/unrelated_noise.rs",
+        "pub fn nope() -> i32 { 0 }\n",
+    );
+
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-1 find fixtures"],
+        "2026-03-01T10:00:00Z",
+    );
+
+    let sync_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync"])
+        .output()
+        .expect("kcli sync");
+    assert_eq!(sync_out.status.code(), Some(0));
+
+    // Remaining (K) enumeration across symbols, db, docs, okf + non-marking of truncated items in `//`
+    for axis in ["symbols", "db", "docs", "okf"] {
+        let out_txt = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["find", "--in", axis, "-n", "5", "alpha_item"])
+            .output()
+            .expect("find axis text");
+        assert_eq!(out_txt.status.code(), Some(0));
+        let txt = String::from_utf8_lossy(&out_txt.stdout);
+        assert!(
+            txt.contains("Remaining (20):"),
+            "axis {axis} must emit Remaining (20):\n{txt}"
+        );
+
+        let out_all = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["find", "--in", axis, "--all", "alpha_item", "--json"])
+            .output()
+            .expect("find axis --all");
+        assert_eq!(out_all.status.code(), Some(0));
+        let aj: JsonValue = serde_json::from_slice(&out_all.stdout).expect("json");
+        assert_eq!(
+            aj["sub_queries"][0]["result"]["shown"]
+                .as_array()
+                .unwrap()
+                .len(),
+            25
+        );
+        assert_eq!(aj["sub_queries"][0]["result"]["remaining_count"], 0);
+
+        let dedup_q = Command::new(kcli_bin())
+            .current_dir(root)
+            .args([
+                "find",
+                "--in",
+                axis,
+                "-n",
+                "5",
+                "alpha_item // alpha_item",
+                "--json",
+            ])
+            .output()
+            .expect("find axis //");
+        assert_eq!(dedup_q.status.code(), Some(0));
+        let dj: JsonValue = serde_json::from_slice(&dedup_q.stdout).expect("json");
+        assert_eq!(
+            dj["sub_queries"][1]["already_shown_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        assert_eq!(
+            dj["sub_queries"][1]["result"]["shown"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5,
+            "truncated items in Q1 must remain displayable in Q2 for axis {axis}"
+        );
+    }
+
+    // Zero-hit Next: guidance
+    for axis in ["symbols", "refs"] {
+        let zero_out = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["find", "--in", axis, "definitely_missing_xyz_999"])
+            .output()
+            .expect("find zero hit");
+        assert_eq!(zero_out.status.code(), Some(0));
+        let ztxt = String::from_utf8_lossy(&zero_out.stdout);
+        assert!(
+            ztxt.contains("Next:"),
+            "zero-hit find --in {axis} must emit Next: guidance:\n{ztxt}"
+        );
+    }
+
+    // `--in refs` path + enclosing_symbol + line multi-term AND
+    let path_and = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "alpha_one hit_token", "--json"])
+        .output()
+        .expect("find refs path+line");
+    assert_eq!(path_and.status.code(), Some(0));
+    let pj: JsonValue = serde_json::from_slice(&path_and.stdout).expect("json");
+    let phits = pj["sub_queries"][0]["result"]["line_hits"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        phits.len(),
+        3,
+        "only lines inside alpha_one.rs must match: {phits:?}"
+    );
+    assert!(phits
+        .iter()
+        .all(|h| h["display_path"] == "service/alpha_one.rs"));
+
+    let fn_and = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "target_worker hit_token", "--json"])
+        .output()
+        .expect("find refs fn+line");
+    assert_eq!(fn_and.status.code(), Some(0));
+    let fj: JsonValue = serde_json::from_slice(&fn_and.stdout).expect("json");
+    let fhits = fj["sub_queries"][0]["result"]["line_hits"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        fhits.len(),
+        1,
+        "only hit inside enclosing function target_worker must match: {fhits:?}"
+    );
+    assert_eq!(fhits[0]["enclosing_symbol"], "target_worker");
+
+    // Stage 2 & Stage 3 `//` deduplication + `blob_refs` index proof without disk reads
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let s2_path = root.join("src/refs_s2.rs");
+        let noise_path = root.join("src/unrelated_noise.rs");
+        let orig_s2 = fs::metadata(&s2_path).unwrap().permissions();
+        let orig_noise = fs::metadata(&noise_path).unwrap().permissions();
+        fs::set_permissions(&s2_path, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&noise_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let s2_dedup = Command::new(kcli_bin())
+            .current_dir(root)
+            .args([
+                "find",
+                "--in",
+                "refs",
+                "stage2_token // stage2_token",
+                "--json",
+            ])
+            .output()
+            .expect("refs stage 2 from blob_refs");
+
+        fs::set_permissions(&s2_path, orig_s2).unwrap();
+        fs::set_permissions(&noise_path, orig_noise).unwrap();
+
+        assert_eq!(s2_dedup.status.code(), Some(0));
+        let s2j: JsonValue = serde_json::from_slice(&s2_dedup.stdout).expect("json");
+        assert_eq!(s2j["sub_queries"][0]["result"]["stage"], "locs");
+        assert_eq!(s2j["sub_queries"][0]["result"]["total_hits"], 21);
+        assert!(
+            !s2j["sub_queries"][1]["already_shown_ids"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "Stage 2 `//` Q2 must report Already shown: {s2j}"
+        );
+        assert!(
+            s2j["sub_queries"][1]["result"]["file_groups"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "Stage 2 `//` Q2 must deduplicate previously shown file lines: {s2j}"
+        );
+    }
+
+    let s3_dedup = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "find",
+            "--in",
+            "refs",
+            "stage3_token // stage3_token",
+            "--json",
+        ])
+        .output()
+        .expect("refs stage 3 dedup");
+    assert_eq!(s3_dedup.status.code(), Some(0));
+    let s3j: JsonValue = serde_json::from_slice(&s3_dedup.stdout).expect("json");
+    assert_eq!(s3j["sub_queries"][0]["result"]["stage"], "counts");
+    assert_eq!(s3j["sub_queries"][0]["result"]["total_hits"], 161);
+    assert!(
+        !s3j["sub_queries"][1]["already_shown_ids"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "Stage 3 `//` Q2 must report Already shown: {s3j}"
+    );
+    assert!(
+        s3j["sub_queries"][1]["result"]["file_groups"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "Stage 3 `//` Q2 must deduplicate previously shown file lines: {s3j}"
+    );
+}
+
+#[test]
+fn issue27_inspect_ticket_children_commits_80lines_and_no_limit_1000() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "issue27-ticket-limits"
+
+[history]
+ticket_patterns = ['PROJ-\d+']
+"#,
+    );
+
+    // 50-line Container, 90-line Container, and 50-line Value
+    let mut medium_fields = String::from("pub struct MediumStruct {\n");
+    for i in 1..=48 {
+        medium_fields.push_str(&format!("    pub f{i:02}: i32,\n"));
+    }
+    medium_fields.push_str("}\n");
+
+    let mut huge_fields = String::from("pub struct HugeStruct {\n");
+    for i in 1..=88 {
+        huge_fields.push_str(&format!("    pub h{i:02}: i32,\n"));
+    }
+    huge_fields.push_str("}\n");
+
+    let mut medium_const = String::from("pub const MEDIUM_TABLE: [&str; 48] = [\n");
+    for i in 1..=48 {
+        medium_const.push_str(&format!("    \"row_{i:02}\",\n"));
+    }
+    medium_const.push_str("];\n");
+
+    write_file(
+        root,
+        "src/shapes.rs",
+        &format!("{medium_fields}\n{huge_fields}\n{medium_const}"),
+    );
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-10 init shapes"],
+        "2024-01-01T00:00:00Z",
+    );
+
+    // Parent ticket PROJ-500 with 45 chronological commits across 65 files and common subject prefix
+    let mut commit_files = Vec::new();
+    for i in 0..65 {
+        let rel = format!("src/mod_{i:02}.rs");
+        write_file(
+            root,
+            &rel,
+            &format!("pub fn fn_{i:02}() -> i32 {{ {i} }}\n"),
+        );
+        commit_files.push(rel);
+    }
+    git(root, &["add", "src"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-500: common prefix: alpha 01"],
+        "2025-01-01T10:00:00Z",
+    );
+
+    for c in 2..=45 {
+        write_file(
+            root,
+            "src/mod_00.rs",
+            &format!("pub fn fn_00() -> i32 {{ {c} }}\n"),
+        );
+        git(root, &["add", "src/mod_00.rs"]);
+        let day = ((c - 1) % 28) + 1;
+        let month = if c <= 28 { 1 } else { 2 };
+        let tag = if c % 2 == 0 { "beta" } else { "alpha" };
+        git_with_date(
+            root,
+            &[
+                "commit",
+                "-m",
+                &format!("PROJ-500: common prefix: {tag} {c:02}"),
+            ],
+            &format!("2025-{month:02}-{day:02}T10:00:00Z"),
+        );
+    }
+
+    // Two child tickets linked via parent_ticket
+    write_file(root, "src/child1.rs", "pub fn child1() {}\n");
+    git(root, &["add", "src/child1.rs"]);
+    git_with_date(
+        root,
+        &[
+            "commit",
+            "-m",
+            "PROJ-501 follow-up task one",
+            "-m",
+            "parent_ticket: PROJ-500",
+        ],
+        "2025-03-01T10:00:00Z",
+    );
+
+    write_file(root, "src/child2.rs", "pub fn child2() {}\n");
+    git(root, &["add", "src/child2.rs"]);
+    git_with_date(
+        root,
+        &[
+            "commit",
+            "-m",
+            "PROJ-502 follow-up task two",
+            "-m",
+            "parent: PROJ-500",
+        ],
+        "2025-03-02T10:00:00Z",
+    );
+
+    // Use git fast-import to quickly add 1050 extra commits where old commits rank higher in BM25
+    // than one recent commit `PROJ-2050` with a lower BM25 score (`limit_needle`).
+    use std::io::Write;
+    let mut fi = String::new();
+    for i in 1001..=2050 {
+        let is_recent = i == 2050;
+        let ts = if is_recent {
+            "1780272000 +0000" // 2026-06-01
+        } else {
+            "1704067200 +0000" // 2024-01-01
+        };
+        let msg = if is_recent {
+            "PROJ-2050 limit_needle\n".to_string()
+        } else {
+            format!("PROJ-{i} limit_needle limit_needle limit_needle limit_needle\n")
+        };
+        let content = format!("pub fn tick_{i}() -> i32 {{ {i} }}\n");
+        fi.push_str("commit refs/heads/main\n");
+        if i == 1001 {
+            let head = git(root, &["rev-parse", "HEAD"]);
+            fi.push_str(&format!(
+                "committer kcli-test <kcli-test@example.com> {ts}\ndata {}\n{msg}from {head}\nM 100644 inline src/bulk_tick.rs\ndata {}\n{content}\n",
+                msg.len(),
+                content.len()
+            ));
+        } else {
+            fi.push_str(&format!(
+                "committer kcli-test <kcli-test@example.com> {ts}\ndata {}\n{msg}M 100644 inline src/bulk_tick.rs\ndata {}\n{content}\n",
+                msg.len(),
+                content.len()
+            ));
+        }
+    }
+    let mut fi_child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn fast-import");
+    fi_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(fi.as_bytes())
+        .expect("write fast-import");
+    assert!(fi_child.wait().expect("wait fast-import").success());
+    git(root, &["reset", "--hard", "main"]);
+
+    let sync_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync"])
+        .output()
+        .expect("kcli sync");
+    assert_eq!(sync_out.status.code(), Some(0));
+
+    // Verify single-ticket inspect: child_tickets, 40 oldest-first commits, common prefix stripped, 60 files
+    let tinsp = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "PROJ-500", "--json"])
+        .output()
+        .expect("inspect PROJ-500");
+    assert_eq!(tinsp.status.code(), Some(0));
+    let tj: JsonValue = serde_json::from_slice(&tinsp.stdout).expect("json");
+    let item = &tj["items"][0];
+    assert_eq!(item["child_tickets_total"], 2);
+    let children: Vec<&str> = item["child_tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["ticket_id"].as_str())
+        .collect();
+    assert!(children.contains(&"PROJ-501") && children.contains(&"PROJ-502"));
+    assert_eq!(item["commits_total"], 45);
+    let commits = item["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 40);
+    assert_eq!(
+        commits[0]["subject"], "alpha 01",
+        "oldest commit must be first with common prefix stripped: {:?}",
+        commits[0]
+    );
+    assert_eq!(commits[39]["subject"], "beta 40");
+    assert_eq!(item["changed_files_total"], 65);
+    assert_eq!(item["changed_files"].as_array().unwrap().len(), 60);
+
+    // Verify 80-line truncation threshold for Container and Value symbols
+    let sinsp = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "inspect",
+            "MediumStruct",
+            "HugeStruct",
+            "MEDIUM_TABLE",
+            "--json",
+        ])
+        .output()
+        .expect("inspect structs and const");
+    assert_eq!(sinsp.status.code(), Some(0));
+    let sj: JsonValue = serde_json::from_slice(&sinsp.stdout).expect("json");
+    let sitems = sj["items"].as_array().unwrap();
+    assert_eq!(
+        sitems[0]["truncated"], false,
+        "50-line Container must not truncate"
+    );
+    assert_eq!(
+        sitems[1]["truncated"], true,
+        "90-line Container must truncate at 80 lines"
+    );
+    assert_eq!(
+        sitems[2]["truncated"], false,
+        "50-line Value must not truncate"
+    );
+
+    // Verify `--since` pushdown avoids pre-filter LIMIT 1000 loss
+    let since_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "find",
+            "--in",
+            "tickets",
+            "--since",
+            "2026-01-01",
+            "limit_needle",
+            "--json",
+        ])
+        .output()
+        .expect("find --since beyond 1000 BM25 hits");
+    assert_eq!(since_out.status.code(), Some(0));
+    let fbj: JsonValue = serde_json::from_slice(&since_out.stdout).expect("json");
+    let found_tids: Vec<&str> = fbj["sub_queries"][0]["result"]["shown"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["ticket_id"].as_str())
+        .collect();
+    assert!(
+        found_tids.contains(&"PROJ-2050"),
+        "expected PROJ-2050 under --since despite >1000 higher-BM25 old hits, got {found_tids:?}"
+    );
+}
+
+#[test]
+fn issue27_reviewer_blocker_and_warning_regressions() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "issue27-review-fixes"
+
+[history]
+ticket_patterns = ['PROJ-\d+']
+doc_only_globs = ["docs/**"]
+
+[[docs]]
+name = "spec"
+glob = "docs/**/*.md"
+"#,
+    );
+
+    write_file(
+        root,
+        "docs/notes.md",
+        "shifted_note_token = initial_note_ref()\n",
+    );
+
+    write_file(
+        root,
+        "src/shorthand.rs",
+        r#"pub struct Foo {
+    pub bar_field: i32,
+}
+
+pub fn bar_field() -> i32 {
+    99
+}
+
+pub fn pattern_binder(f: Foo) -> i32 {
+    let Foo { bar_field } = f;
+    bar_field
+}
+
+pub fn init_user(x: i32) -> Foo {
+    let bar_field = x;
+    Foo { bar_field }
+}
+"#,
+    );
+
+    write_file(
+        root,
+        "src/ns_sample.cpp",
+        r#"namespace my_ns {
+int cpp_helper() { return 7; }
+}
+int invoke_cpp() {
+    return my_ns::cpp_helper();
+}
+"#,
+    );
+
+    write_file(
+        root,
+        "src/run.rs",
+        "pub fn run() -> i32 { 0 }\npub const php_bound_only: i32 = 0;\npub const bar_pat_val: i32 = 0;\n",
+    );
+
+    write_file(
+        root,
+        "src/noise.php",
+        "<?php\nfunction php_local_noise() {\n    $php_bound_only = 1;\n    $run = 2;\n    return $run;\n}\n",
+    );
+
+    write_file(
+        root,
+        "src/pat_extra.rs",
+        "pub struct PatBox { pub bar_pat_val: i32 }\npub fn pat_consume(p: PatBox) {\n    let PatBox { bar_pat_val } = p;\n    let _ = bar_pat_val;\n}\n",
+    );
+
+    write_file(
+        root,
+        "src/short.ts",
+        "export function tsDemo(obj: { ts_short: number }) {\n    const { ts_short } = obj;\n    const o = { ts_short };\n    return o;\n}\n",
+    );
+
+    write_file(
+        root,
+        "src/pkg_ref.go",
+        "package go_pkg_tok\ntype Item struct{}\nfunc UseItem(v go_pkg_tok.Item) go_pkg_tok.Item {\n    return v\n}\n",
+    );
+
+    write_file(
+        root,
+        "src/exact_code_other.rs",
+        "pub fn expire_other() -> i32 { 1 }\n",
+    );
+    git(root, &["add", "src/exact_code_other.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-100 unrelated noise"],
+        "2026-02-01T10:00:00Z",
+    );
+
+    write_file(
+        root,
+        "src/exact_code.rs",
+        "pub fn ExpirePoints() -> i32 { 2 }\n",
+    );
+
+    write_file(
+        root,
+        "src/trait_impl.rs",
+        r#"pub trait MyTrait {
+    fn trait_op();
+}
+
+pub struct MyStruct;
+pub struct OtherStruct;
+
+impl MyTrait for MyStruct {
+    fn trait_op() {}
+}
+
+impl MyTrait for OtherStruct {
+    fn trait_op() {}
+}
+
+impl MyStruct {
+    pub fn inherent_entry() {
+        Self::trait_op();
+    }
+}
+
+impl OtherStruct {
+    pub fn sibling_entry() {
+        Self::trait_op();
+    }
+}
+"#,
+    );
+
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &["commit", "-m", "feat: reviewer regression fixture (#19)"],
+        "2026-03-01T10:00:00Z",
+    );
+
+    let sync_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync"])
+        .output()
+        .expect("kcli sync");
+    assert_eq!(sync_out.status.code(), Some(0));
+
+    // Blocker #1: editing/adding non-source-code file (`docs/notes.md` & `docs/added.txt`) AFTER sync
+    // must refresh `worktree_stat_cache`/`blob_refs` before `find --in refs`.
+    write_file(
+        root,
+        "docs/notes.md",
+        "header line 1\nheader line 2\nheader line 3\nshifted_note_token = updated_note_ref()\nafter_sync_note_token = fresh_call()\n",
+    );
+    write_file(
+        root,
+        "docs/added.txt",
+        "brand_new_txt_token = created_after_sync()\n",
+    );
+
+    let shifted_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "shifted_note_token", "--json"])
+        .output()
+        .expect("find shifted_note_token");
+    assert_eq!(shifted_out.status.code(), Some(0));
+    let sh_j: JsonValue = serde_json::from_slice(&shifted_out.stdout).expect("json");
+    let sh_hits = sh_j["sub_queries"][0]["result"]["line_hits"]
+        .as_array()
+        .unwrap();
+    assert_eq!(sh_hits.len(), 1, "{sh_hits:?}");
+    assert_eq!(
+        sh_hits[0]["line_no"], 4,
+        "shifted line in .md file must update in blob_refs without manual sync: {sh_hits:?}"
+    );
+    assert!(sh_hits[0]["line_text"]
+        .as_str()
+        .unwrap()
+        .contains("updated_note_ref"));
+
+    let added_txt_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "brand_new_txt_token", "--json"])
+        .output()
+        .expect("find brand_new_txt_token");
+    assert_eq!(added_txt_out.status.code(), Some(0));
+    let at_j: JsonValue = serde_json::from_slice(&added_txt_out.stdout).expect("json");
+    assert_eq!(at_j["sub_queries"][0]["result"]["total_hits"], 1);
+
+    // Blocker #2: Rust shorthand_field_identifier / pattern & C++ namespace_identifier in blob_refs
+    let bar_refs = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "bar_field", "--json"])
+        .output()
+        .expect("find refs bar_field");
+    assert_eq!(bar_refs.status.code(), Some(0));
+    let br_j: JsonValue = serde_json::from_slice(&bar_refs.stdout).expect("json");
+    let br_lines: Vec<i64> = br_j["sub_queries"][0]["result"]["line_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["line_no"].as_i64())
+        .collect();
+    assert!(
+        br_lines.contains(&10) && br_lines.contains(&16),
+        "shorthand_field_identifier_pattern (line 10) & shorthand_field_identifier (line 16) must index in blob_refs: {br_lines:?}"
+    );
+
+    let ns_refs = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "my_ns", "--json"])
+        .output()
+        .expect("find refs my_ns");
+    assert_eq!(ns_refs.status.code(), Some(0));
+    let ns_j: JsonValue = serde_json::from_slice(&ns_refs.stdout).expect("json");
+    assert!(
+        ns_j["sub_queries"][0]["result"]["total_hits"]
+            .as_u64()
+            .unwrap()
+            >= 2,
+        "C++ namespace_identifier (`my_ns`) must appear in fast-path blob_refs: {ns_j}"
+    );
+
+    // Shorthand pattern destructuring must stay local_decl (line 3 excluded while line 4 read kept),
+    // and PHP `$php_bound_only = 1` must be excluded from `refs` of `Value` symbol `php_bound_only`.
+    let pat_insp = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "src/run.rs::bar_pat_val", "--json"])
+        .output()
+        .expect("inspect bar_pat_val");
+    assert_eq!(pat_insp.status.code(), Some(0));
+    let pi_j: JsonValue = serde_json::from_slice(&pat_insp.stdout).expect("json");
+    let pi_refs = pi_j["items"][0]["refs"].as_array().unwrap();
+    assert!(
+        !pi_refs
+            .iter()
+            .any(|r| r["display_path"] == "src/pat_extra.rs" && r["line_no"] == 3),
+        "Rust `let PatBox {{ bar_pat_val }} = p` (line 3) must be local_decl and excluded from refs: {pi_refs:?}"
+    );
+    assert!(
+        pi_refs
+            .iter()
+            .any(|r| r["display_path"] == "src/pat_extra.rs" && r["line_no"] == 4),
+        "Rust `let _ = bar_pat_val` (line 4) read must remain in refs: {pi_refs:?}"
+    );
+
+    let php_insp = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "src/run.rs::php_bound_only", "--json"])
+        .output()
+        .expect("inspect php_bound_only vs php");
+    assert_eq!(php_insp.status.code(), Some(0));
+    let ph_j: JsonValue = serde_json::from_slice(&php_insp.stdout).expect("json");
+    let ph_refs = ph_j["items"][0]["refs"].as_array().unwrap();
+    assert!(
+        ph_refs.iter().any(|r| r["display_path"] == "src/run.rs"),
+        "expected definition ref in src/run.rs to ensure refs ran (non-vacuous): {ph_refs:?}"
+    );
+    assert!(
+        !ph_refs.iter().any(|r| r["display_path"] == "src/noise.php"),
+        "PHP `$php_bound_only = 1` assignment must be tagged local_decl and excluded from symbol refs: {ph_refs:?}"
+    );
+
+    // TS shorthand_property_identifier(_pattern) & Go package_identifier via Fast Path A (`find --in refs`)
+    let ts_refs = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "ts_short", "--json"])
+        .output()
+        .expect("find refs ts_short");
+    assert_eq!(ts_refs.status.code(), Some(0));
+    let ts_j: JsonValue = serde_json::from_slice(&ts_refs.stdout).expect("json");
+    let ts_lines: Vec<i64> = ts_j["sub_queries"][0]["result"]["line_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["line_no"].as_i64())
+        .collect();
+    assert!(
+        ts_lines.contains(&2) && ts_lines.contains(&3),
+        "TS shorthand destructuring (line 2) & shorthand literal (line 3) must appear in Fast Path A: {ts_lines:?}"
+    );
+
+    let go_refs = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "go_pkg_tok", "--json"])
+        .output()
+        .expect("find refs go_pkg_tok");
+    assert_eq!(go_refs.status.code(), Some(0));
+    let go_j: JsonValue = serde_json::from_slice(&go_refs.stdout).expect("json");
+    let go_lines: Vec<i64> = go_j["sub_queries"][0]["result"]["line_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["line_no"].as_i64())
+        .collect();
+    assert!(
+        go_lines.contains(&1) && go_lines.contains(&3),
+        "Go package declaration (line 1) & qualified type (line 3) must appear in Fast Path A: {go_lines:?}"
+    );
+
+    // Warning #1: `--exact` must not pull `expire_other` via sub-token `expire` for `"ExpirePoints"`
+    let brief_exact = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["brief", "ExpirePoints", "--exact", "--json"])
+        .output()
+        .expect("brief --exact ExpirePoints");
+    assert_eq!(brief_exact.status.code(), Some(0));
+    let be_j: JsonValue = serde_json::from_slice(&brief_exact.stdout).expect("json");
+    let be_syms: Vec<&str> = be_j["code_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["symbol_qname"].as_str())
+        .collect();
+    assert!(be_syms.contains(&"ExpirePoints"), "{be_syms:?}");
+    assert!(
+        !be_syms.contains(&"expire_other"),
+        "`brief --exact ExpirePoints` must not sub-token match `expire_other`: {be_syms:?}"
+    );
+
+    // Warning #3a / Re-review Warning #2: `Self::trait_op()` in `impl MyStruct` resolves caller of
+    // `MyStruct.MyTrait.trait_op`, while sibling `OtherStruct::sibling_entry` does NOT cross-match.
+    let trait_insp = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "MyStruct.MyTrait.trait_op", "--json"])
+        .output()
+        .expect("inspect MyStruct.MyTrait.trait_op");
+    assert_eq!(trait_insp.status.code(), Some(0));
+    let tr_j: JsonValue = serde_json::from_slice(&trait_insp.stdout).expect("json");
+    let tr_callers: Vec<&str> = tr_j["items"][0]["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        tr_callers.iter().any(|c| c.contains("inherent_entry")),
+        "`Self::trait_op()` in `impl MyStruct` must appear as caller of `MyStruct.MyTrait.trait_op`: {tr_callers:?}"
+    );
+    assert!(
+        !tr_callers.iter().any(|c| c.contains("sibling_entry")),
+        "sibling `OtherStruct::sibling_entry` must NOT falsely match `MyStruct.MyTrait.trait_op`: {tr_callers:?}"
+    );
+
+    // Nit #1: mixed-case `Pr:19` resolves synthetic `pr:19`
+    let pr_mixed = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "Pr:19", "--json"])
+        .output()
+        .expect("inspect Pr:19");
+    assert_eq!(pr_mixed.status.code(), Some(0));
+    let pm_j: JsonValue = serde_json::from_slice(&pr_mixed.stdout).expect("json");
+    assert_eq!(pm_j["items"][0]["kind"], "ticket");
+    assert_eq!(pm_j["items"][0]["ticket_id"], "pr:19");
+}

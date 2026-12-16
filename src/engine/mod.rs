@@ -95,6 +95,7 @@ impl From<okf::OkfError> for EngineError {
 struct SyncSignatures {
     git: String,
     code: String,
+    worktree: String,
     schema: String,
     docs: String,
     okf: String,
@@ -113,17 +114,19 @@ fn compute_signatures(
 
     let worktree_entries = code_intel::walk_worktree_entries(cfg).unwrap_or_default();
     let mut code_entries = Vec::new();
+    let mut all_wt_entries = Vec::new();
     for entry in &worktree_entries {
-        if !code_intel::is_source_code_for_diff(cfg, &entry.rel_path) {
-            continue;
+        let sig_row = format!("{}:{}:{}", entry.rel_path, entry.mtime_ns, entry.byte_size);
+        all_wt_entries.push(sig_row.clone());
+        if code_intel::is_source_code_for_diff(cfg, &entry.rel_path) {
+            code_entries.push(sig_row);
         }
-        code_entries.push(format!(
-            "{}:{}:{}",
-            entry.rel_path, entry.mtime_ns, entry.byte_size
-        ));
     }
-    code_entries.push(format!("parser_ver:{}", code_intel::PARSER_VER));
+    let ver_row = format!("parser_ver:{}", code_intel::PARSER_VER);
+    code_entries.push(ver_row.clone());
+    all_wt_entries.push(ver_row);
     let code = code_intel::sha256_16hex(code_entries.join("\n").as_bytes());
+    let worktree = code_intel::sha256_16hex(all_wt_entries.join("\n").as_bytes());
     let schema = schema_ingest::compute_migrations_signature(cfg);
     let docs = doc_ingest::compute_docs_signature_from_entries(cfg, &worktree_entries);
     let okf = okf::compute_bundle_signature(cfg);
@@ -132,6 +135,7 @@ fn compute_signatures(
         SyncSignatures {
             git,
             code,
+            worktree,
             schema,
             docs,
             okf,
@@ -147,6 +151,7 @@ fn signatures_match(store: &Store, sigs: &SyncSignatures) -> Result<bool, StoreE
     Ok(
         store.get_meta("sig_git")?.as_deref() == Some(sigs.git.as_str())
             && store.get_meta("sig_code")?.as_deref() == Some(sigs.code.as_str())
+            && store.get_meta("sig_worktree")?.as_deref() == Some(sigs.worktree.as_str())
             && store.get_meta("sig_schema")?.as_deref() == Some(sigs.schema.as_str())
             && store.get_meta("sig_docs")?.as_deref() == Some(sigs.docs.as_str())
             && store.get_meta("sig_okf")?.as_deref() == Some(sigs.okf.as_str()),
@@ -156,6 +161,7 @@ fn signatures_match(store: &Store, sigs: &SyncSignatures) -> Result<bool, StoreE
 fn persist_signatures(store: &Store, sigs: &SyncSignatures) -> Result<(), StoreError> {
     store.set_meta("sig_git", &sigs.git)?;
     store.set_meta("sig_code", &sigs.code)?;
+    store.set_meta("sig_worktree", &sigs.worktree)?;
     store.set_meta("sig_schema", &sigs.schema)?;
     store.set_meta("sig_docs", &sigs.docs)?;
     store.set_meta("sig_okf", &sigs.okf)?;
@@ -202,6 +208,7 @@ fn ensure_index_fresh_locked_with(
     let started = Instant::now();
     let git_dirty = store.get_meta("sig_git")?.as_deref() != Some(sigs.git.as_str());
     let code_dirty = store.get_meta("sig_code")?.as_deref() != Some(sigs.code.as_str());
+    let worktree_dirty = store.get_meta("sig_worktree")?.as_deref() != Some(sigs.worktree.as_str());
     let schema_dirty = store.get_meta("sig_schema")?.as_deref() != Some(sigs.schema.as_str());
     let docs_dirty = store.get_meta("sig_docs")?.as_deref() != Some(sigs.docs.as_str());
     let okf_dirty = store.get_meta("sig_okf")?.as_deref() != Some(sigs.okf.as_str());
@@ -211,7 +218,7 @@ fn ensure_index_fresh_locked_with(
     if git_dirty {
         git_touched_tickets = git_ingest::sync_git_history(cfg, store)?.touched_tickets;
     }
-    if code_dirty {
+    if code_dirty || worktree_dirty {
         code_intel::sync_worktree_code_entries(cfg, store, entries)?;
     }
     if git_dirty || code_dirty || schema_dirty {
@@ -284,6 +291,8 @@ pub fn sync_incremental(start_dir: &Path) -> Result<SyncReportDto, EngineError> 
 
             let git_stats = git_ingest::sync_git_history(&cfg, &store)?;
             let code_dirty = store.get_meta("sig_code")?.as_deref() != Some(sigs.code.as_str());
+            let worktree_dirty =
+                store.get_meta("sig_worktree")?.as_deref() != Some(sigs.worktree.as_str());
             let worktree_files_indexed =
                 code_intel::sync_worktree_code_entries(&cfg, &store, &entries)?;
             let schema_stats = schema_ingest::sync_schemas(&cfg, &store, true)?;
@@ -315,6 +324,7 @@ pub fn sync_incremental(start_dir: &Path) -> Result<SyncReportDto, EngineError> 
                 mode: "incremental".to_string(),
                 skipped: git_stats.skipped
                     && !code_dirty
+                    && !worktree_dirty
                     && !docs_dirty
                     && !schema_dirty
                     && !okf_dirty,

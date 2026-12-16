@@ -491,6 +491,13 @@ pub struct InspectTicketCommitDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct InspectChildTicketDto {
+    pub ticket_id: String,
+    pub last_date: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct InspectTicketDto {
     pub ticket_id: String,
     pub title: String,
@@ -508,8 +515,13 @@ pub struct InspectTicketDto {
     pub omitted_doc_only: usize,
     pub omitted_revert: usize,
     pub omitted_reapply: usize,
+    pub commits_total: usize,
     pub commits: Vec<InspectTicketCommitDto>,
+    pub child_tickets_total: usize,
+    pub child_tickets_truncated: bool,
+    pub child_tickets: Vec<InspectChildTicketDto>,
     pub changed_symbols: Vec<String>,
+    pub changed_files_total: usize,
     pub changed_files: Vec<String>,
     pub body: String,
     pub truncated: bool,
@@ -763,6 +775,21 @@ pub fn render_inspect(report: &InspectReportDto) -> String {
                         t.pr_numbers
                     ));
                 }
+                if !t.child_tickets.is_empty() {
+                    out.push(format!("child_tickets ({}):", t.child_tickets_total));
+                    for ch in &t.child_tickets {
+                        out.push(format!(
+                            "  - {} ({}) {}",
+                            ch.ticket_id, ch.last_date, ch.title
+                        ));
+                    }
+                    if t.child_tickets_truncated {
+                        out.push(format!(
+                            "  ... (+{} more child tickets; pass --full to show all)",
+                            t.child_tickets_total.saturating_sub(t.child_tickets.len())
+                        ));
+                    }
+                }
                 if t.compare_mode {
                     out.push(format!(
                         "compressed: doc_only={}, revert={}, reapply={} omitted (showing top {} code commits)",
@@ -785,12 +812,27 @@ pub fn render_inspect(report: &InspectReportDto) -> String {
                             c.sha7, c.date, c.commit_kind, c.effective_loc, c.subject, syms
                         ));
                     }
+                    if !t.compare_mode && t.commits_total > t.commits.len() {
+                        out.push(format!(
+                            "  ... (+{} more commits; pass --full to show all)",
+                            t.commits_total.saturating_sub(t.commits.len())
+                        ));
+                    }
                 }
                 if !t.changed_symbols.is_empty() {
                     out.push(format!("symbols: {}", t.changed_symbols.join(", ")));
                 }
                 if !t.changed_files.is_empty() {
-                    out.push(format!("files: {}", t.changed_files.join(", ")));
+                    if t.changed_files_total > t.changed_files.len() {
+                        out.push(format!(
+                            "files (showing {} of {}; pass --full): {}",
+                            t.changed_files.len(),
+                            t.changed_files_total,
+                            t.changed_files.join(", ")
+                        ));
+                    } else {
+                        out.push(format!("files: {}", t.changed_files.join(", ")));
+                    }
                 }
                 if !t.compare_mode && !t.body.is_empty() {
                     out.push("--- details ---".to_string());
@@ -1121,6 +1163,9 @@ pub struct FindRefsDto {
     pub stage: String, // "lines" | "locs" | "counts"
     pub line_hits: Vec<FindRefLineDto>,
     pub file_groups: Vec<FindRefFileGroupDto>,
+    pub remaining_count: usize,
+    pub remaining_ids: Vec<String>,
+    pub remaining_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1139,6 +1184,8 @@ pub struct FindSymbolsDto {
     pub total_hits: usize,
     pub shown: Vec<FindSymbolRowDto>,
     pub remaining_count: usize,
+    pub remaining_ids: Vec<String>,
+    pub remaining_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1155,6 +1202,9 @@ pub struct FindDbDto {
     pub total_hits: usize,
     pub db_offline_warning: bool,
     pub shown: Vec<FindDbRowDto>,
+    pub remaining_count: usize,
+    pub remaining_ids: Vec<String>,
+    pub remaining_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1172,6 +1222,9 @@ pub struct FindDocRowDto {
 pub struct FindDocsDto {
     pub total_hits: usize,
     pub shown: Vec<FindDocRowDto>,
+    pub remaining_count: usize,
+    pub remaining_ids: Vec<String>,
+    pub remaining_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1188,6 +1241,9 @@ pub struct FindOkfRowDto {
 pub struct FindOkfDto {
     pub total_hits: usize,
     pub shown: Vec<FindOkfRowDto>,
+    pub remaining_count: usize,
+    pub remaining_ids: Vec<String>,
+    pub remaining_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1209,6 +1265,7 @@ pub struct FindSubQueryDto {
     pub axis: String,
     pub already_shown_ids: Vec<String>,
     pub result: FindAxisResultDto,
+    pub next_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1216,6 +1273,26 @@ pub struct FindReportDto {
     pub sync_in_progress: bool,
     pub git_ref: Option<String>,
     pub sub_queries: Vec<FindSubQueryDto>,
+}
+
+fn push_remaining_line(
+    out: &mut Vec<String>,
+    remaining_count: usize,
+    remaining_ids: &[String],
+    remaining_truncated: bool,
+) {
+    if remaining_count == 0 {
+        return;
+    }
+    if remaining_ids.is_empty() {
+        out.push(format!("Remaining ({remaining_count})"));
+        return;
+    }
+    let mut rem_str = remaining_ids.join(" ");
+    if remaining_truncated {
+        rem_str.push_str(" ...");
+    }
+    out.push(format!("Remaining ({remaining_count}): {rem_str}"));
 }
 
 pub fn render_find(report: &FindReportDto) -> String {
@@ -1273,13 +1350,12 @@ pub fn render_find(report: &FindReportDto) -> String {
                             row.ticket_id, row.last_date, row.title, sum_part, hl_part
                         ));
                     }
-                    if t.remaining_count > 0 {
-                        let mut rem_str = t.remaining_ids.join(" ");
-                        if t.remaining_truncated {
-                            rem_str.push_str(" ...");
-                        }
-                        out.push(format!("Remaining ({}): {}", t.remaining_count, rem_str));
-                    }
+                    push_remaining_line(
+                        &mut out,
+                        t.remaining_count,
+                        &t.remaining_ids,
+                        t.remaining_truncated,
+                    );
                 }
                 if t.extra_hits_with_funcs > 0 {
                     out.push(format!("(+{} hits with --funcs)", t.extra_hits_with_funcs));
@@ -1380,6 +1456,12 @@ pub fn render_find(report: &FindReportDto) -> String {
                         out.push(format!("{}: {}", fg.display_path, parts.join(", ")));
                     }
                 }
+                push_remaining_line(
+                    &mut out,
+                    r.remaining_count,
+                    &r.remaining_ids,
+                    r.remaining_truncated,
+                );
             }
             FindAxisResultDto::Symbols(s) => {
                 out.push(format!("({} hits)", s.total_hits));
@@ -1395,9 +1477,12 @@ pub fn render_find(report: &FindReportDto) -> String {
                         row.signature
                     ));
                 }
-                if s.remaining_count > 0 {
-                    out.push(format!("(+{} more symbols)", s.remaining_count));
-                }
+                push_remaining_line(
+                    &mut out,
+                    s.remaining_count,
+                    &s.remaining_ids,
+                    s.remaining_truncated,
+                );
             }
             FindAxisResultDto::Db(d) => {
                 out.push(format!("({} hits)", d.total_hits));
@@ -1420,6 +1505,12 @@ pub fn render_find(report: &FindReportDto) -> String {
                         row.source_state, row.table_name, cols, row.ref_file_count
                     ));
                 }
+                push_remaining_line(
+                    &mut out,
+                    d.remaining_count,
+                    &d.remaining_ids,
+                    d.remaining_truncated,
+                );
             }
             FindAxisResultDto::Docs(d) => {
                 out.push(format!("({} hits)", d.total_hits));
@@ -1434,6 +1525,12 @@ pub fn render_find(report: &FindReportDto) -> String {
                         row.snippet
                     ));
                 }
+                push_remaining_line(
+                    &mut out,
+                    d.remaining_count,
+                    &d.remaining_ids,
+                    d.remaining_truncated,
+                );
             }
             FindAxisResultDto::Okf(o) => {
                 out.push(format!("({} hits)", o.total_hits));
@@ -1453,7 +1550,16 @@ pub fn render_find(report: &FindReportDto) -> String {
                         d_part
                     ));
                 }
+                push_remaining_line(
+                    &mut out,
+                    o.remaining_count,
+                    &o.remaining_ids,
+                    o.remaining_truncated,
+                );
             }
+        }
+        if let Some(ref hint) = sub.next_hint {
+            out.push(format!("Next: `{hint}`"));
         }
     }
     out.join("\n")
