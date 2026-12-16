@@ -302,7 +302,7 @@ Canonical term body.
         ])
     );
 
-    // Verify alias_groups includes x-kcli-aliases and tags
+    // Verify alias_groups includes x-kcli-aliases ONLY (tags must NOT pollute alias_groups)
     let alias_terms: BTreeSet<String> = ro
         .conn()
         .prepare("SELECT term_lower FROM alias_groups WHERE group_id='features/gacha-pity'")
@@ -315,10 +315,24 @@ Canonical term body.
         .collect();
     assert!(alias_terms.contains("天井"));
     assert!(alias_terms.contains("交換pt"));
-    assert!(alias_terms.contains("gacha"));
-    assert!(alias_terms.contains("compensation"));
+    assert!(!alias_terms.contains("gacha"));
+    assert!(!alias_terms.contains("compensation"));
 
-    // Verify FTS5 entity_kind='okf' matches CJK
+    // Verify Domain Term title IS registered in alias_groups alongside x-kcli-aliases
+    let term_aliases: BTreeSet<String> = ro
+        .conn()
+        .prepare("SELECT term_lower FROM alias_groups WHERE group_id='glossary/pity-term'")
+        .expect("prep term aliases")
+        .query_map([], |r| r.get::<_, String>(0))
+        .expect("q")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect")
+        .into_iter()
+        .collect();
+    assert!(term_aliases.contains("ceiling term"));
+    assert!(term_aliases.contains("pitylimit"));
+
+    // Verify FTS5 entity_kind='okf' matches CJK and tags are still searchable in fts_all.alias_tok
     let q_pity = encode_fts_term("天井").expect("fts term");
     let okf_hits: i64 = ro
         .conn()
@@ -329,6 +343,16 @@ Canonical term body.
         )
         .expect("fts okf match");
     assert_eq!(okf_hits, 1);
+    let q_tag = encode_fts_term("gacha").expect("fts tag");
+    let tag_hits: i64 = ro
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM fts_all WHERE entity_kind='okf' AND fts_all MATCH ?1",
+            [&q_tag],
+            |r| r.get(0),
+        )
+        .expect("fts tag match");
+    assert_eq!(tag_hits, 1);
 
     // Now test lossless mutations: alias, anchor --refresh-hashes, verify, deprecate
     assert_eq!(
@@ -840,6 +864,8 @@ migrations_dir = "db/migrations"
             "calc=code://src/calc.rs#calc_bonus",
             "--by",
             "human:alice",
+            "--body",
+            "-",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1971,4 +1997,671 @@ Missing checks [^badfile] [^badsym] [^baddoc].
             "excluded doc:// must not resolve as present:\n{miss_out}"
         );
     }
+}
+
+#[test]
+fn test_issue26_kb_write_non_tty_no_hang_stdin_and_metadata_preservation() {
+    use std::time::{Duration, Instant};
+
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "kb-stdin-meta-test"
+okf_bundle = "knowledge"
+"#,
+    );
+    write_file(root, "src/lib.rs", "pub fn seed() -> i32 { 1 }\n");
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "SEED-1: initial"]);
+
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["sync"])
+            .status()
+            .expect("sync")
+            .code(),
+        Some(0)
+    );
+
+    // 1. Create concept & verify as human:alice.
+    let create = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "kb",
+            "write",
+            "features/meta",
+            "--type",
+            "Feature",
+            "--title",
+            "Metadata Preservation",
+            "--tags",
+            "one",
+            "--body",
+            "## Initial\nKeeps body.",
+        ])
+        .output()
+        .expect("create");
+    assert_eq!(create.status.code(), Some(0));
+
+    let verify = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "verify", "features/meta", "--by", "human:alice"])
+        .output()
+        .expect("verify");
+    assert_eq!(verify.status.code(), Some(0));
+
+    let before_md = fs::read_to_string(root.join("knowledge/features/meta.md")).expect("read meta");
+    let before_fm_end = before_md[4..].find("\n---").expect("closing fm") + 4;
+    let before_yaml: YamlValue = serde_yaml_ng::from_str(&before_md[4..before_fm_end]).unwrap();
+    let before_gen_at = before_yaml["generated"]["at"].as_str().unwrap().to_string();
+
+    // Sleep >1s so an unintended timestamp overwrite at 1s RFC3339 precision would be observable.
+    std::thread::sleep(Duration::from_millis(1100));
+
+    // 2. Spawn metadata-only update with non-TTY stdin KEPT OPEN (must NOT block/hang).
+    let mut meta_child = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "kb",
+            "write",
+            "features/meta",
+            "--status",
+            "draft",
+            "--tags",
+            "one,two",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn metadata kb write");
+    let _open_stdin = meta_child.stdin.take().expect("keep stdin pipe open");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exit_status = loop {
+        if let Some(st) = meta_child.try_wait().expect("try_wait") {
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "kcli kb write hung waiting on open non-TTY stdin during metadata-only update"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    drop(_open_stdin);
+    let out = meta_child.wait_with_output().expect("wait output");
+    assert_eq!(
+        exit_status.code(),
+        Some(0),
+        "metadata-only kb write failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let after_md = fs::read_to_string(root.join("knowledge/features/meta.md")).expect("read meta");
+    let after_fm_end = after_md[4..].find("\n---").expect("closing fm") + 4;
+    let after_yaml: YamlValue = serde_yaml_ng::from_str(&after_md[4..after_fm_end]).unwrap();
+    let after_body = &after_md[after_fm_end + 5..];
+    assert_eq!(after_body, "## Initial\nKeeps body.\n");
+    assert_eq!(after_yaml["status"].as_str(), Some("draft"));
+    assert_eq!(
+        after_yaml["generated"]["at"].as_str(),
+        Some(before_gen_at.as_str()),
+        "metadata-only update must preserve existing generated.at"
+    );
+
+    let cfg = CompiledConfig::load_from_dir(root).expect("load cfg");
+    let ro = Store::open_ro(&cfg.index_path()).expect("open ro");
+    let tier: String = ro
+        .conn()
+        .query_row(
+            "SELECT trust_tier FROM okf_concepts WHERE concept_id = 'features/meta'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("trust_tier");
+    assert_eq!(
+        tier, "human_verified",
+        "metadata-only update must preserve existing human_verified tier"
+    );
+
+    // 3. Explicit `--stdin` reads body and updates generated.at; `--body -something` parses cleanly.
+    let mut stdin_child = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "kb",
+            "write",
+            "features/meta",
+            "--stdin",
+            "--desc",
+            "Stdin body",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn --stdin");
+    stdin_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"## Replaced\nFrom explicit stdin.")
+        .unwrap();
+    let stdin_out = stdin_child.wait_with_output().expect("wait --stdin");
+    assert_eq!(
+        stdin_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let stdin_md = fs::read_to_string(root.join("knowledge/features/meta.md")).unwrap();
+    let stdin_fm_end = stdin_md[4..].find("\n---").unwrap() + 4;
+    let stdin_yaml: YamlValue = serde_yaml_ng::from_str(&stdin_md[4..stdin_fm_end]).unwrap();
+    assert!(stdin_md.contains("## Replaced\nFrom explicit stdin."));
+    assert_ne!(
+        stdin_yaml["generated"]["at"].as_str(),
+        Some(before_gen_at.as_str()),
+        "body change via --stdin must refresh generated.at"
+    );
+
+    let hyphen_body = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "kb",
+            "write",
+            "features/meta",
+            "--body",
+            "- bullet starts with hyphen",
+        ])
+        .output()
+        .expect("hyphen body");
+    assert_eq!(
+        hyphen_body.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&hyphen_body.stderr)
+    );
+    let hb_md = fs::read_to_string(root.join("knowledge/features/meta.md")).unwrap();
+    assert!(hb_md.contains("- bullet starts with hyphen"));
+}
+
+#[test]
+fn test_issue26_tags_no_synonym_pollution_and_domain_term_title() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "alias-tags-isolation"
+okf_bundle = "knowledge"
+"#,
+    );
+    write_file(root, "src/batch.rs", "pub fn nightly_cleanup() {}\n");
+    write_file(root, "src/gacha.rs", "pub fn roll_gacha() {}\n");
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "SYN-1: seed"]);
+
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["sync"])
+            .status()
+            .expect("sync")
+            .code(),
+        Some(0)
+    );
+
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(root)
+            .args([
+                "kb",
+                "write",
+                "glossary/ceiling",
+                "--type",
+                "Domain Term",
+                "--title",
+                "天井",
+                "--tags",
+                "gacha,batch",
+                "--aliases",
+                "pity",
+                "--body",
+                "Gacha pity counter limit.",
+            ])
+            .status()
+            .expect("write domain term")
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(root)
+            .args([
+                "kb",
+                "write",
+                "features/night-batch",
+                "--type",
+                "Feature",
+                "--title",
+                "Nightly Job",
+                "--tags",
+                "batch",
+                "--aliases",
+                "日次バッチ",
+                "--body",
+                "Runs `nightly_cleanup`.",
+            ])
+            .status()
+            .expect("write feature")
+            .code(),
+        Some(0)
+    );
+
+    let cfg = CompiledConfig::load_from_dir(root).expect("load cfg");
+    let ro = Store::open_ro(&cfg.index_path()).expect("open ro");
+    let ceiling_aliases: BTreeSet<String> = ro
+        .conn()
+        .prepare("SELECT term_lower FROM alias_groups WHERE group_id = 'glossary/ceiling'")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        ceiling_aliases,
+        BTreeSet::from(["pity".to_string(), "天井".to_string()])
+    );
+
+    let brief_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["brief", "天井", "--json"])
+        .output()
+        .expect("brief 天井");
+    assert_eq!(brief_out.status.code(), Some(0));
+    let brief_json: serde_json::Value =
+        serde_json::from_slice(&brief_out.stdout).expect("valid brief json");
+    let expanded: Vec<String> = brief_json["expanded_aliases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(ToString::to_string))
+        .collect();
+    assert!(
+        expanded.iter().any(|s| s == "pity"),
+        "Domain Term title `天井` must expand to `pity`, got {:?}",
+        expanded
+    );
+    assert!(
+        !expanded
+            .iter()
+            .any(|s| s == "batch" || s == "gacha" || s == "日次バッチ"),
+        "tags must not pollute alias_groups expansion, got {:?}",
+        expanded
+    );
+
+    let brief_tag = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["brief", "batch", "--json"])
+        .output()
+        .expect("brief batch");
+    assert_eq!(brief_tag.status.code(), Some(0));
+    let tag_json: serde_json::Value =
+        serde_json::from_slice(&brief_tag.stdout).expect("valid tag brief json");
+    assert!(
+        tag_json["okf_total_hits"].as_u64().unwrap_or(0) >= 2,
+        "tag search must still hit OKF concepts via FTS5: {tag_json}"
+    );
+}
+
+#[test]
+fn test_issue26_unhashed_anchors_layer3_verify_baseline_and_doc_ref_downstream() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "okf-unhashed-doc-ref"
+okf_bundle = "knowledge"
+
+[history]
+ticket_patterns = ['ISS-\d+']
+downstream_branch = "downstream"
+
+[[schemas]]
+driver = "ddl_only"
+migrations_dir = "db/migrations"
+
+[[docs]]
+name = "spec"
+glob = "docs/**/*.md"
+"#,
+    );
+    write_file(
+        root,
+        "src/app.rs",
+        "pub fn run_app() -> i32 { 1 }\npub fn helper_fn() -> i32 { 2 }\n",
+    );
+    write_file(
+        root,
+        "db/migrations/001.sql",
+        "CREATE TABLE users (id INT PRIMARY KEY);\n",
+    );
+    write_file(
+        root,
+        "docs/spec.md",
+        "## Ceiling Spec\nOriginal ceiling doc rules.\n",
+    );
+    git_with_date(root, &["add", "."], "2025-06-01T10:00:00Z");
+    git_with_date(
+        root,
+        &["commit", "-m", "ISS-1: initial app, db, doc"],
+        "2025-06-01T10:00:00Z",
+    );
+
+    // Downstream branch modifies `docs/spec.md` section `Ceiling Spec`.
+    git(root, &["checkout", "-b", "downstream"]);
+    write_file(
+        root,
+        "docs/spec.md",
+        "## Ceiling Spec\nDownstream changed ceiling doc rules!\n",
+    );
+    git_with_date(root, &["add", "docs/spec.md"], "2025-06-02T10:00:00Z");
+    git_with_date(
+        root,
+        &["commit", "-m", "ISS-2: modify doc downstream"],
+        "2025-06-02T10:00:00Z",
+    );
+    git(root, &["checkout", "main"]);
+
+    // Hand-written concept with unhashed internal code://, db://, and doc:// sources.
+    write_file(
+        root,
+        "knowledge/features/unhashed.md",
+        r#"---
+type: Feature
+title: Unhashed Spec Anchor
+status: stable
+sources:
+  - id: c1
+    resource: code://src/app.rs#run_app
+  - id: d1
+    resource: db://users
+  - id: doc1
+    resource: doc://docs/spec.md#ceiling-spec
+---
+Code[^c1], table[^d1], doc[^doc1].
+"#,
+    );
+
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["sync", "--full"])
+            .status()
+            .expect("sync")
+            .code(),
+        Some(0)
+    );
+
+    let chk_unhashed = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check", "features/unhashed"])
+        .output()
+        .expect("check unhashed");
+    assert_eq!(chk_unhashed.status.code(), Some(1));
+    let unhashed_txt = String::from_utf8_lossy(&chk_unhashed.stdout);
+    assert!(unhashed_txt.contains("UNHASHED-ANCHOR"));
+    assert!(unhashed_txt.contains("c1"));
+    assert!(unhashed_txt.contains("d1"));
+    assert!(unhashed_txt.contains("doc1"));
+
+    let brief_unhashed = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["brief", "Unhashed Spec Anchor", "--json"])
+        .output()
+        .expect("brief unhashed");
+    assert_eq!(brief_unhashed.status.code(), Some(0));
+    let brief_val: serde_json::Value = serde_json::from_slice(&brief_unhashed.stdout).unwrap();
+    let badge = brief_val["okf_hits"][0]["freshness_badge"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        badge.contains("UNHASHED") && !badge.starts_with("FRESH"),
+        "expected UNHASHED badge in brief, got `{badge}`"
+    );
+
+    // Anchor hashes -> now matches main/HEAD, but downstream_branch altered `doc://docs/spec.md#ceiling-spec`.
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "anchor", "features/unhashed", "--refresh-hashes"])
+            .status()
+            .expect("refresh hashes")
+            .code(),
+        Some(0)
+    );
+
+    let chk_ds = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check", "features/unhashed"])
+        .output()
+        .expect("check downstream doc");
+    assert_eq!(chk_ds.status.code(), Some(1));
+    let ds_txt = String::from_utf8_lossy(&chk_ds.stdout);
+    assert!(
+        ds_txt.contains("UPSTREAM-CHANGED in downstream") && ds_txt.contains("doc1"),
+        "expected doc:// UPSTREAM-CHANGED in downstream, got:\n{ds_txt}"
+    );
+
+    let chk_ref_ds = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check", "features/unhashed", "--ref", "downstream"])
+        .output()
+        .expect("check --ref downstream");
+    assert_eq!(chk_ref_ds.status.code(), Some(1));
+    let ref_ds_txt = String::from_utf8_lossy(&chk_ref_ds.stdout);
+    assert!(
+        ref_ds_txt.contains("[STALE]") && ref_ds_txt.contains("doc1"),
+        "expected doc:// STALE under --ref downstream, got:\n{ref_ds_txt}"
+    );
+
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(root)
+            .args([
+                "kb",
+                "check",
+                "features/unhashed",
+                "--ref",
+                "HEAD",
+                "--quiet-ok"
+            ])
+            .status()
+            .expect("check --ref HEAD")
+            .code(),
+        Some(0)
+    );
+
+    // Layer 3 baseline = max(generated_at, verified_at): `kb verify` silences prior UNANCHORED.
+    write_file(
+        root,
+        "knowledge/features/layer3.md",
+        r#"---
+type: Feature
+title: Layer3 Baseline Check
+status: stable
+generated:
+  by: kcli/1.0
+  at: "2020-01-01T00:00:00Z"
+---
+Mentions `helper_fn` directly.
+"#,
+    );
+    let chk_l3 = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check", "features/layer3"])
+        .output()
+        .expect("check layer3");
+    assert_eq!(chk_l3.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&chk_l3.stdout).contains("UNANCHORED"));
+
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "verify", "features/layer3", "--by", "human:carol"])
+            .status()
+            .expect("kb verify layer3")
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "check", "features/layer3", "--quiet-ok"])
+            .status()
+            .expect("check after verify")
+            .code(),
+        Some(0),
+        "kb verify must advance Layer 3 baseline to verified_at"
+    );
+}
+
+#[test]
+fn test_issue26_write_lock_required_and_kb_alias_appends_log() {
+    use fs2::FileExt;
+    use std::fs::OpenOptions;
+    use std::time::{Duration, Instant};
+
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "kb-lock-test"
+okf_bundle = "knowledge"
+"#,
+    );
+    write_file(root, "src/lib.rs", "pub fn ok() -> bool { true }\n");
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "LCK-1: seed"]);
+
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["sync"])
+            .status()
+            .expect("sync")
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(root)
+            .args([
+                "kb",
+                "write",
+                "features/locked",
+                "--type",
+                "Feature",
+                "--title",
+                "Locked Feature",
+                "--body",
+                "Original locked body.",
+            ])
+            .status()
+            .expect("write locked")
+            .code(),
+        Some(0)
+    );
+
+    let locked_path = root.join("knowledge/features/locked.md");
+    let before_content = fs::read_to_string(&locked_path).expect("read locked");
+
+    // Acquire exclusive flock on .git/kcli/sync.lock cleanly in test process.
+    let cfg = CompiledConfig::load_from_dir(root).expect("load cfg");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(cfg.lock_path())
+        .expect("open lock file");
+    lock_file.try_lock_exclusive().expect("hold sync lock");
+
+    let t0 = Instant::now();
+    let blocked_write = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "kb",
+            "write",
+            "features/locked",
+            "--desc",
+            "Should Not Mutate Disk",
+        ])
+        .output()
+        .expect("run blocked kb write");
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        blocked_write.status.code(),
+        Some(2),
+        "kb write must fail with exit code 2 when lock times out; stderr={}",
+        String::from_utf8_lossy(&blocked_write.stderr)
+    );
+    assert!(
+        elapsed < Duration::from_millis(5500),
+        "kb write must wait once (~3s), not double-wait (~6s); took {:?}",
+        elapsed
+    );
+    assert_eq!(
+        fs::read_to_string(&locked_path).expect("read after blocked write"),
+        before_content,
+        "file on disk must remain untouched when lock is held"
+    );
+
+    let blocked_alias = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "alias", "features/locked", "blocked_alias"])
+        .output()
+        .expect("run blocked kb alias");
+    assert_eq!(blocked_alias.status.code(), Some(2));
+    assert_eq!(
+        fs::read_to_string(&locked_path).expect("read after blocked alias"),
+        before_content
+    );
+
+    lock_file.unlock().expect("release lock");
+    drop(lock_file);
+
+    // After lock is released, kb alias succeeds AND appends to log.md.
+    assert_eq!(
+        Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "alias", "features/locked", "real_alias"])
+            .status()
+            .expect("kb alias")
+            .code(),
+        Some(0)
+    );
+    let log_txt = fs::read_to_string(root.join("knowledge/log.md")).expect("read log.md");
+    assert!(
+        log_txt.contains("kb alias: added aliases [real_alias] on `features/locked`"),
+        "expected kb alias entry in log.md:\n{log_txt}"
+    );
 }

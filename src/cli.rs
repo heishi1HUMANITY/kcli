@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io::{IsTerminal, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -178,8 +178,10 @@ pub struct KbWriteArgs {
     pub status: Option<String>,
     #[arg(long)]
     pub by: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub body: Option<String>,
+    #[arg(long, conflicts_with = "body")]
+    pub stdin: bool,
 }
 
 #[derive(Debug, Args)]
@@ -451,14 +453,12 @@ fn dispatch_kb(kb: KbArgs, start_dir: &Path) -> Result<String, EngineError> {
         KbSubcommand::Write(args) => {
             let sources = parse_kb_sources(&args.sources)?;
             let mut body = args.body;
-            if body.is_none() && !std::io::stdin().is_terminal() {
+            if args.stdin || body.as_deref() == Some("-") {
                 let mut buf = String::new();
                 std::io::stdin()
                     .read_to_string(&mut buf)
                     .map_err(|e| EngineError::Runtime(format!("failed reading stdin: {e}")))?;
-                if !buf.is_empty() {
-                    body = Some(buf);
-                }
+                body = Some(buf);
             }
             engine::kb_write(
                 start_dir,
