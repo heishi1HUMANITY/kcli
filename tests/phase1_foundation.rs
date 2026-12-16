@@ -900,6 +900,104 @@ fn issue22_japanese_okurigana_hiragana_unigrams_snake_case_and_fts_particles() {
         .output()
         .expect("find particle only");
     assert_eq!(particle_only.status.code(), Some(EXIT_OK));
+
+    // 5. `--no-files` and `--in docs --ref HEAD` match FTS tokenization & particle/symbol skipping
+    fs::write(
+        root.join("kcli.toml"),
+        "[[docs]]\nname = \"guide\"\nglob = \"docs/**/*.md\"\nsplit_headings = [\"h2\", \"h3\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(
+        root.join("docs/guide.md"),
+        "# Guide\n\n## LimitSpec\n有償石期限切れ対応 expire_exchange_points 天井 ExchangePt\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/only_filename_secret_token.rs"),
+        "pub fn dummy_helper() -> i32 { 0 }\n",
+    )
+    .unwrap();
+    run_git(root, &["add", "."]);
+    run_git(
+        root,
+        &[
+            "commit",
+            "-m",
+            "PROJ-11 有償石期限切れ対応 expire_exchange_points 天井 ExchangePt",
+        ],
+    );
+
+    let resync = Command::new(kcli_bin())
+        .args(["--repo"])
+        .arg(root)
+        .args(["sync"])
+        .output()
+        .expect("resync");
+    assert_eq!(resync.status.code(), Some(EXIT_OK));
+
+    for q_parts in [
+        vec!["find", "石 の 期限切れ", "--no-files"],
+        vec!["find", "石 -> 期限切れ", "--no-files"],
+        vec!["find", "expireexchangepoints", "--no-files"],
+        vec!["find", "天井ExchangePt", "--no-files"],
+    ] {
+        let out = Command::new(kcli_bin())
+            .args(["--repo"])
+            .arg(root)
+            .args(&q_parts)
+            .output()
+            .expect("find --no-files");
+        assert_eq!(out.status.code(), Some(EXIT_OK));
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            txt.contains("PROJ-11"),
+            "expected PROJ-11 for {:?}, got:\n{}",
+            q_parts,
+            txt
+        );
+    }
+
+    let file_only_hidden = Command::new(kcli_bin())
+        .args(["--repo"])
+        .arg(root)
+        .args(["find", "only_filename_secret_token", "--no-files"])
+        .output()
+        .expect("find filename excluded by --no-files");
+    assert_eq!(file_only_hidden.status.code(), Some(EXIT_OK));
+    assert!(
+        !String::from_utf8_lossy(&file_only_hidden.stdout).contains("PROJ-11"),
+        "--no-files must still exclude matches coming only from file paths:\n{}",
+        String::from_utf8_lossy(&file_only_hidden.stdout)
+    );
+
+    for q_parts in [
+        vec!["find", "石 の 期限切れ", "--in", "docs", "--ref", "HEAD"],
+        vec!["find", "石 -> 期限切れ", "--in", "docs", "--ref", "HEAD"],
+        vec![
+            "find",
+            "expireexchangepoints",
+            "--in",
+            "docs",
+            "--ref",
+            "HEAD",
+        ],
+    ] {
+        let out = Command::new(kcli_bin())
+            .args(["--repo"])
+            .arg(root)
+            .args(&q_parts)
+            .output()
+            .expect("find --in docs --ref HEAD");
+        assert_eq!(out.status.code(), Some(EXIT_OK));
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            txt.contains("docs/guide.md#limitspec"),
+            "expected docs/guide.md#limitspec for {:?}, got:\n{}",
+            q_parts,
+            txt
+        );
+    }
 }
 
 #[test]
