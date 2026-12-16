@@ -399,7 +399,7 @@ SQLite's built-in `trigram` tokenizer misses CJK terms shorter than 3 characters
 
 1. **ASCII / Identifier Tokens:**
    Splits on `camelCase`, `PascalCase`, `snake_case`, and digit boundaries, emitting both the lowercased constituent words and the original concatenated token.
-   - Example: `ExpireExchangePoints` → `expire`, `exchange`, `points`, `expireexchangepoints`
+   - Example: `ExpireRewardPoints` → `expire`, `reward`, `points`, `expirerewardpoints`
 2. **CJK Tokens:**
    Extracts contiguous CJK runs (Han/Kanji, Katakana, and Hiragana runs of 3+ chars) and emits a **unigram for 1-character terms** or **adjacent bigrams for 2+ character terms** (plus unigrams so 1-char queries still match longer compounds).
    - At query time, a 2-character CJK term becomes a single bigram token and a 3+ character CJK term becomes a quoted bigram phrase for FTS5, achieving dictionary-free recall from single characters to long compounds.
@@ -463,38 +463,38 @@ Prints a concise overview (within 25 lines) showing all 5 command syntaxes, quer
 
 **Example Output:**
 ```text
-=== BRIEF: "pity expire" (expanded: exchange_point, ceiling | --exact to disable) ===
+=== BRIEF: "points expire" (expanded: reward_point, credit_expiry | --exact to disable) ===
 
 [OKF Knowledge] (2 hits)
-* [FRESH|human-verified] features/gacha-pity — Pity exchange-point expiration conversion
-  Summary: End-of-event batch converts unused exchange points to overflow_item_id and grants via system mail
-* [STALE: code changed in PROJ-4812] glossary/currency-and-points — Points & currency terminology
+* [FRESH|human-verified] features/loyalty-points-expiry — Reward point expiration conversion
+  Summary: End-of-period batch converts expiring reward points to fallback_voucher_id and sends email notice
+* [STALE: code changed in PROJ-4812] glossary/billing-and-points — Points & billing terminology
 
 [Entrypoints & Core Code] (top 4 of 11 symbols)
-* [entrypoint] handler/lottery_batch.go:28-64 :: LotteryBatchHandler.RunExpire
-* [core]       service/lottery_pity.go:85-162 :: PityService.ExpireExchangePoints (changed in 9 tickets)
-* [core]       service/present_box.go:40-98   :: PresentService.GrantSystemMail (co-changed 6/9)
-* [value]      domain/lottery/types.go:14-32  :: ExpirePolicy (enum)
+* [entrypoint] handler/loyalty_batch.go:28-64 :: LoyaltyBatchHandler.RunExpire
+* [core]       service/point_expiry.go:85-162 :: PointExpiryService.ExpireRewardPoints (changed in 9 tickets)
+* [core]       service/notification.go:40-98  :: NotificationService.SendExpiryNotice (co-changed 6/9)
+* [value]      domain/loyalty/types.go:14-32  :: ExpirePolicy (enum)
 
 [Data Schema] (master: 1, state: 2)
-* [master] mst_lotteries (cols: id, close_at, pity_limit, overflow_item_id) — refs: 14 files
-* [state]  user_lottery_points (cols: user_id, lottery_id, point, expired_at) — refs: 8 files
-* [state]  user_presents (cols: id, user_id, item_type, item_id, reason_code) — refs: 31 files
+* [master] mst_campaigns (cols: id, end_at, expire_days, fallback_voucher_id) — refs: 14 files
+* [state]  user_reward_points (cols: user_id, campaign_id, point, expired_at) — refs: 8 files
+* [state]  user_notifications (cols: id, user_id, channel_type, template_id, reason_code) — refs: 31 files
 
 [Key History] (core: 2, recent: 2 | +14 more: PROJ-4102 PROJ-3980 PROJ-3511 ...)
-* [core]   PROJ-2100 (2025-08-14) Implement pity exchange-point expiration conversion [PityService.ExpireExchangePoints, mst_lotteries]
-* [core]   PROJ-3150 (2026-02-03) Support shared pity points across banners [PityService.ExpireExchangePoints, user_lottery_points]
-* [recent] PROJ-4812 (2026-11-28) Fix grace-period check during maintenance extension [LotteryBatchHandler.RunExpire]
-* [recent] commit:9a4f1c2 (2026-12-10) refactor: split batch lock acquisition [LotteryBatchHandler.RunExpire]
+* [core]   PROJ-2100 (2025-08-14) Implement reward-point expiration and voucher conversion [PointExpiryService.ExpireRewardPoints, mst_campaigns]
+* [core]   PROJ-3150 (2026-02-03) Support shared reward points across campaigns [PointExpiryService.ExpireRewardPoints, user_reward_points]
+* [recent] PROJ-4812 (2026-11-28) Fix grace-period check during maintenance window [LoyaltyBatchHandler.RunExpire]
+* [recent] commit:9a4f1c2 (2026-12-10) refactor: split batch lock acquisition [LoyaltyBatchHandler.RunExpire]
 
-Next: `kcli inspect features/gacha-pity service/lottery_pity.go::ExpireExchangePoints mst_lotteries`
+Next: `kcli inspect features/loyalty-points-expiry service/point_expiry.go::ExpireRewardPoints mst_campaigns`
 ```
 
 ---
 
 #### (3) `kcli inspect <targets...> [options]` — Auto-Classified Deep Dive
 
-Accepts multiple space-separated targets in a single call (e.g., `kcli inspect features/gacha PityService.Expire mst_lotteries PROJ-2100`).
+Accepts multiple space-separated targets in a single call (e.g., `kcli inspect features/loyalty-points-expiry PointExpiryService.ExpireRewardPoints mst_campaigns PROJ-2100`).
 
 **Options:**
 - `--ref <rev>`: Read code, blame, and docs at the specified Git ref
@@ -599,9 +599,9 @@ To detect only semantically meaningful code changes across languages, compute a 
 ```yaml
 ---
 type: Feature
-title: Pity Exchange-Point Expiration Conversion
-description: Converts unused exchange points into overflow items and grants them via system mail when an event ends
-tags: [gacha, batch, compensation]
+title: Reward Point Expiration Conversion
+description: Converts expiring reward points into fallback vouchers and notifies users via email at period end
+tags: [loyalty, batch, notification]
 status: stable
 generated:
   by: kcli/1.0
@@ -609,16 +609,16 @@ generated:
 verified:
   - by: human:reviewer
     at: 2026-12-16T04:30:00Z
-x-kcli-aliases: [pity, ceiling, exchange_point]
+x-kcli-aliases: [points_expiry, reward_point, credit_expiry]
 sources:
   - id: expire-fn
-    resource: code://service/lottery_pity.go#PityService.ExpireExchangePoints
-    title: Expired exchange-point conversion logic
+    resource: code://service/point_expiry.go#PointExpiryService.ExpireRewardPoints
+    title: Expired reward-point conversion logic
     x-kcli-hash: "8f3a19c2e4019b11"
     x-kcli-commit: "7b3e91a"
   - id: mst-table
-    resource: db://mst_lotteries#id,close_at,pity_limit,overflow_item_id
-    title: Lottery master definition (pity & overflow columns)
+    resource: db://mst_campaigns#id,end_at,expire_days,fallback_voucher_id
+    title: Campaign master definition (expiry & fallback voucher columns)
     x-kcli-hash: "41b0e92a00c812f4"
   - id: origin-ticket
     resource: ticket://PROJ-2100

@@ -709,7 +709,7 @@ pub mod tokenizer {
     }
 
     /// Collect deduplicated single-character Kanji/Katakana unigrams from >=2-char CJK runs
-    /// so 1-char queries (e.g. `石`) still hit multi-char compounds (e.g. `有償石`, `石を`).
+    /// so 1-char queries (e.g. `税`) still hit multi-char compounds (e.g. `消費税`, `税を`).
     pub fn extract_kanji_compound_unigrams(inputs: &[&str]) -> String {
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();

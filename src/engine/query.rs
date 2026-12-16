@@ -582,7 +582,7 @@ fn qualifier_path_or_container_matches(
         return true;
     }
 
-    // 1. Container match (e.g. `CodeIndex::new` -> `CodeIndex.new`, `PityService.Expire`)
+    // 1. Container match (e.g. `CodeIndex::new` -> `CodeIndex.new`, `PointExpiryService.Expire`)
     if target_containers.len() >= segs.len() {
         let tail = &target_containers[target_containers.len() - segs.len()..];
         if tail
