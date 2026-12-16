@@ -1,0 +1,51 @@
+{
+  "version": 2,
+  "scope": "kcli-rust-core",
+  "checks": [
+    {
+      "id": "spec-invariants",
+      "argv": ["{python}", "scripts/guardrails/check_spec_invariants.py", "--root", "."],
+      "kind": "command"
+    },
+    {
+      "id": "guardrail-tests",
+      "argv": ["{python}", "-m", "unittest", "discover", "-s", "tests/guardrails", "-v"],
+      "kind": "command",
+      "require_executed_tests": true,
+      "skip_policy": "forbid"
+    },
+    {
+      "id": "rust-fmt",
+      "argv": ["cargo", "fmt", "--all", "--", "--check"],
+      "kind": "command"
+    },
+    {
+      "id": "rust-clippy",
+      "argv": ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+      "kind": "command"
+    },
+    {
+      "id": "rust-test",
+      "argv": ["cargo", "test", "--workspace"],
+      "kind": "command",
+      "require_executed_tests": true,
+      "skip_policy": "forbid"
+    },
+    {
+      "id": "rust-boundaries",
+      "argv": [
+        "{python}",
+        "scripts/guardrails/check_rust_boundaries.py",
+        "--root",
+        ".",
+        "--rules",
+        "docs/guardrails/boundary-rules.json",
+        "--crate-name",
+        "kcli",
+        "--forbid-process-exit-outside",
+        "main,cli"
+      ],
+      "kind": "command"
+    }
+  ]
+}

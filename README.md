@@ -32,4 +32,5 @@ AI コーディングエージェントが少ない往復（ターン）と少�
 
 - **詳細設計書:** [`docs/SPEC.md`](docs/SPEC.md)
 - **設定サンプル:** [`kcli.toml.example`](kcli.toml.example)
+- **エージェント向けガイド & ガードレール:** [`AGENTS.md`](AGENTS.md) / [`docs/guardrails/README.md`](docs/guardrails/README.md)
 - **実装ロードマップ:** GitHub Issues / Milestones でフェーズ別に管理しています。

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "scope": "kcli-rust-core",
+  "owner": "heishi1HUMANITY",
+  "review_required": true,
+  "mandatory_checks": [
+    {"id": "spec-invariants", "min_evidence": "command", "skip_policy": "forbid"},
+    {"id": "guardrail-tests", "min_evidence": "command", "skip_policy": "forbid"},
+    {"id": "rust-fmt", "min_evidence": "command", "skip_policy": "forbid"},
+    {"id": "rust-clippy", "min_evidence": "command", "skip_policy": "forbid"},
+    {"id": "rust-test", "min_evidence": "command", "skip_policy": "forbid"},
+    {"id": "rust-boundaries", "min_evidence": "command", "skip_policy": "forbid"}
+  ],
+  "exceptions": []
+}
