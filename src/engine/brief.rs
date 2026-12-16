@@ -93,6 +93,7 @@ pub fn run_brief(start_dir: &Path, req: BriefRequest) -> Result<BriefReportDto, 
         &cfg,
         &store,
         &expanded,
+        req.exact,
         &matched_tickets,
         req.git_ref.as_deref(),
         entry_cap,
@@ -604,10 +605,12 @@ struct CandidateSym {
     matched_tickets: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_code_hits(
     cfg: &CompiledConfig,
     store: &Store,
     expanded: &ExpandedQuery,
+    exact: bool,
     matched_tickets: &[MatchedTicket],
     git_ref: Option<&str>,
     entry_cap: usize,
@@ -736,7 +739,7 @@ fn collect_code_hits(
         .clauses
         .iter()
         .map(|cl| {
-            if cl.alts.iter().any(|a| a.word_boundary) {
+            if exact || cl.alts.iter().any(|a| a.word_boundary) {
                 Vec::new()
             } else {
                 collect_pmi_lookup_keys_for_clause(cl)

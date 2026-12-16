@@ -448,9 +448,6 @@ impl<'a> CodeIndex<'a> {
                     is_definition: effective_def,
                 });
             }
-            if out.len() >= 15 {
-                break;
-            }
         }
         out.sort_by(|a, b| {
             b.is_definition
@@ -458,6 +455,7 @@ impl<'a> CodeIndex<'a> {
                 .then_with(|| a.display_path.cmp(&b.display_path))
                 .then_with(|| a.line_no.cmp(&b.line_no))
         });
+        out.truncate(15);
         Ok(out)
     }
 }
@@ -693,8 +691,9 @@ fn resolve_ticket(store: &Store, spec: &str) -> Option<String> {
         .strip_prefix('#')
         .or_else(|| {
             trimmed
-                .strip_prefix("pr:")
-                .or_else(|| trimmed.strip_prefix("PR:"))
+                .get(..3)
+                .filter(|p| p.eq_ignore_ascii_case("pr:"))
+                .map(|_| &trimmed[3..])
         })
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));

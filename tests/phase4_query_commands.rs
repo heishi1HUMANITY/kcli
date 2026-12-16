@@ -2427,3 +2427,292 @@ ticket_patterns = ['PROJ-\d+']
         "expected PROJ-2050 under --since despite >1000 higher-BM25 old hits, got {found_tids:?}"
     );
 }
+
+#[test]
+fn issue27_reviewer_blocker_and_warning_regressions() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "issue27-review-fixes"
+
+[history]
+ticket_patterns = ['PROJ-\d+']
+doc_only_globs = ["docs/**"]
+
+[[docs]]
+name = "spec"
+glob = "docs/**/*.md"
+"#,
+    );
+
+    write_file(
+        root,
+        "docs/notes.md",
+        "shifted_note_token = initial_note_ref()\n",
+    );
+
+    write_file(
+        root,
+        "src/shorthand.rs",
+        r#"pub struct Foo {
+    pub bar_field: i32,
+}
+
+pub fn bar_field() -> i32 {
+    99
+}
+
+pub fn pattern_binder(f: Foo) -> i32 {
+    let Foo { bar_field } = f;
+    bar_field
+}
+
+pub fn init_user(x: i32) -> Foo {
+    let bar_field = x;
+    Foo { bar_field }
+}
+"#,
+    );
+
+    write_file(
+        root,
+        "src/ns_sample.cpp",
+        r#"namespace my_ns {
+int cpp_helper() { return 7; }
+}
+int invoke_cpp() {
+    return my_ns::cpp_helper();
+}
+"#,
+    );
+
+    write_file(root, "src/run.rs", "pub fn run() -> i32 { 0 }\n");
+
+    write_file(
+        root,
+        "src/noise.php",
+        "<?php\nfunction php_local_noise() {\n    $run = 1;\n    return $run;\n}\n",
+    );
+
+    write_file(
+        root,
+        "src/exact_code_other.rs",
+        "pub fn expire_other() -> i32 { 1 }\n",
+    );
+    git(root, &["add", "src/exact_code_other.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-100 unrelated noise"],
+        "2026-02-01T10:00:00Z",
+    );
+
+    write_file(
+        root,
+        "src/exact_code.rs",
+        "pub fn ExpirePoints() -> i32 { 2 }\n",
+    );
+
+    write_file(
+        root,
+        "src/trait_impl.rs",
+        r#"pub trait MyTrait {
+    fn trait_op();
+}
+
+pub struct MyStruct;
+
+impl MyTrait for MyStruct {
+    fn trait_op() {}
+}
+
+impl MyStruct {
+    pub fn inherent_entry() {
+        Self::trait_op();
+    }
+}
+"#,
+    );
+
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &["commit", "-m", "feat: reviewer regression fixture (#19)"],
+        "2026-03-01T10:00:00Z",
+    );
+
+    let sync_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync"])
+        .output()
+        .expect("kcli sync");
+    assert_eq!(sync_out.status.code(), Some(0));
+
+    // Blocker #1: editing/adding non-source-code file (`docs/notes.md` & `docs/added.txt`) AFTER sync
+    // must refresh `worktree_stat_cache`/`blob_refs` before `find --in refs`.
+    write_file(
+        root,
+        "docs/notes.md",
+        "header line 1\nheader line 2\nheader line 3\nshifted_note_token = updated_note_ref()\nafter_sync_note_token = fresh_call()\n",
+    );
+    write_file(
+        root,
+        "docs/added.txt",
+        "brand_new_txt_token = created_after_sync()\n",
+    );
+
+    let shifted_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "shifted_note_token", "--json"])
+        .output()
+        .expect("find shifted_note_token");
+    assert_eq!(shifted_out.status.code(), Some(0));
+    let sh_j: JsonValue = serde_json::from_slice(&shifted_out.stdout).expect("json");
+    let sh_hits = sh_j["sub_queries"][0]["result"]["line_hits"]
+        .as_array()
+        .unwrap();
+    assert_eq!(sh_hits.len(), 1, "{sh_hits:?}");
+    assert_eq!(
+        sh_hits[0]["line_no"], 4,
+        "shifted line in .md file must update in blob_refs without manual sync: {sh_hits:?}"
+    );
+    assert!(sh_hits[0]["line_text"]
+        .as_str()
+        .unwrap()
+        .contains("updated_note_ref"));
+
+    let added_txt_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "brand_new_txt_token", "--json"])
+        .output()
+        .expect("find brand_new_txt_token");
+    assert_eq!(added_txt_out.status.code(), Some(0));
+    let at_j: JsonValue = serde_json::from_slice(&added_txt_out.stdout).expect("json");
+    assert_eq!(at_j["sub_queries"][0]["result"]["total_hits"], 1);
+
+    // Blocker #2: Rust shorthand_field_identifier / pattern & C++ namespace_identifier in blob_refs
+    let bar_refs = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "bar_field", "--json"])
+        .output()
+        .expect("find refs bar_field");
+    assert_eq!(bar_refs.status.code(), Some(0));
+    let br_j: JsonValue = serde_json::from_slice(&bar_refs.stdout).expect("json");
+    let br_lines: Vec<i64> = br_j["sub_queries"][0]["result"]["line_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["line_no"].as_i64())
+        .collect();
+    assert!(
+        br_lines.contains(&10) && br_lines.contains(&16),
+        "shorthand_field_identifier_pattern (line 10) & shorthand_field_identifier (line 16) must index in blob_refs: {br_lines:?}"
+    );
+
+    let ns_refs = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "my_ns", "--json"])
+        .output()
+        .expect("find refs my_ns");
+    assert_eq!(ns_refs.status.code(), Some(0));
+    let ns_j: JsonValue = serde_json::from_slice(&ns_refs.stdout).expect("json");
+    assert!(
+        ns_j["sub_queries"][0]["result"]["total_hits"]
+            .as_u64()
+            .unwrap()
+            >= 2,
+        "C++ namespace_identifier (`my_ns`) must appear in fast-path blob_refs: {ns_j}"
+    );
+
+    // Shorthand pattern destructuring must stay local_decl and NOT falsely appear in callers of `fn bar_field()`,
+    // and PHP `$run = 1` must not appear in `refs` of `fn run()`.
+    let bar_insp = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "src/shorthand.rs::bar_field", "--json"])
+        .output()
+        .expect("inspect bar_field");
+    assert_eq!(bar_insp.status.code(), Some(0));
+    let bi_j: JsonValue = serde_json::from_slice(&bar_insp.stdout).expect("json");
+    let bi_callers: Vec<&str> = bi_j["items"][0]["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        bi_callers.is_empty(),
+        "shorthand pattern/init must not falsely become caller of fn bar_field: {bi_callers:?}"
+    );
+
+    let php_insp = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "src/run.rs::run", "--json"])
+        .output()
+        .expect("inspect run vs php");
+    assert_eq!(php_insp.status.code(), Some(0));
+    let ph_j: JsonValue = serde_json::from_slice(&php_insp.stdout).expect("json");
+    let ph_refs: Vec<&str> = ph_j["items"][0]["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["display_path"].as_str())
+        .collect();
+    assert!(
+        !ph_refs.contains(&"src/noise.php"),
+        "PHP `$run` assignment must be tagged local_decl and excluded from symbol refs: {ph_refs:?}"
+    );
+
+    // Warning #1: `--exact` must not pull `expire_other` via sub-token `expire` for `"ExpirePoints"`
+    let brief_exact = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["brief", "ExpirePoints", "--exact", "--json"])
+        .output()
+        .expect("brief --exact ExpirePoints");
+    assert_eq!(brief_exact.status.code(), Some(0));
+    let be_j: JsonValue = serde_json::from_slice(&brief_exact.stdout).expect("json");
+    let be_syms: Vec<&str> = be_j["code_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["symbol_qname"].as_str())
+        .collect();
+    assert!(be_syms.contains(&"ExpirePoints"), "{be_syms:?}");
+    assert!(
+        !be_syms.contains(&"expire_other"),
+        "`brief --exact ExpirePoints` must not sub-token match `expire_other`: {be_syms:?}"
+    );
+
+    // Warning #3a: Rust `Self::trait_op()` inside `impl MyStruct` resolves caller of `MyStruct.MyTrait.trait_op`
+    let trait_insp = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "MyStruct.MyTrait.trait_op", "--json"])
+        .output()
+        .expect("inspect MyStruct.MyTrait.trait_op");
+    assert_eq!(trait_insp.status.code(), Some(0));
+    let tr_j: JsonValue = serde_json::from_slice(&trait_insp.stdout).expect("json");
+    let tr_callers: Vec<&str> = tr_j["items"][0]["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        tr_callers.iter().any(|c| c.contains("inherent_entry")),
+        "`Self::trait_op()` in `impl MyStruct` must appear as caller of `MyStruct.MyTrait.trait_op`: {tr_callers:?}"
+    );
+
+    // Nit #1: mixed-case `Pr:19` resolves synthetic `pr:19`
+    let pr_mixed = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["inspect", "Pr:19", "--json"])
+        .output()
+        .expect("inspect Pr:19");
+    assert_eq!(pr_mixed.status.code(), Some(0));
+    let pm_j: JsonValue = serde_json::from_slice(&pr_mixed.stdout).expect("json");
+    assert_eq!(pm_j["items"][0]["kind"], "ticket");
+    assert_eq!(pm_j["items"][0]["ticket_id"], "pr:19");
+}

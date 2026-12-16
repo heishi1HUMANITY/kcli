@@ -504,9 +504,10 @@ pub fn qualifier_matches_symbol(
             .filter(|s| !s.is_empty())
             .collect();
         if caller_parts.len() >= 2 {
-            let caller_c = caller_parts[caller_parts.len() - 2];
-            let target_c = target_containers[target_containers.len() - 1];
-            return caller_c == target_c;
+            let caller_containers = &caller_parts[..caller_parts.len() - 1];
+            return caller_containers
+                .iter()
+                .any(|c| target_containers.contains(c));
         }
         return true;
     }

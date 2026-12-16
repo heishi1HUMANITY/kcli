@@ -1086,7 +1086,11 @@ fn rank_agg_pairs(
 
 fn enclosing_symbol_for_line(syms: &[BlobSymbol], line_no: i64) -> String {
     syms.iter()
-        .filter(|s| s.start_line <= line_no && line_no <= s.end_line)
+        .filter(|s| {
+            matches!(s.kind, SymbolKind::Callable | SymbolKind::Container)
+                && s.start_line <= line_no
+                && line_no <= s.end_line
+        })
         .min_by_key(|s| {
             let kind_prio = if s.kind == SymbolKind::Callable {
                 0u8

@@ -2850,6 +2850,9 @@ fn is_leaf_ident_kind(kind: &str) -> bool {
         "identifier"
             | "type_identifier"
             | "field_identifier"
+            | "shorthand_field_identifier"
+            | "shorthand_field_identifier_pattern"
+            | "namespace_identifier"
             | "property_identifier"
             | "constant"
             | "name"
@@ -3096,7 +3099,8 @@ fn mark_binding_pattern_idents(node: Node<'_>, source: &[u8], local_decls: &mut 
     if matches!(
         kind,
         "identifier" | "shorthand_field_identifier_pattern" | "field_identifier"
-    ) {
+    ) || (kind == "name" && node.parent().is_some_and(|p| p.kind() == "variable_name"))
+    {
         if let Ok(text) = node.utf8_text(source) {
             let trimmed = text.trim();
             if trimmed
@@ -3273,7 +3277,9 @@ fn collect_ts_refs_walk(
                     ("def".to_string(), String::new())
                 } else if let Some(q) = call_targets.get(&node.id()) {
                     ("call".to_string(), q.clone())
-                } else if local_decls.contains(&node.id()) {
+                } else if kind == "shorthand_field_identifier_pattern"
+                    || local_decls.contains(&node.id())
+                {
                     ("local_decl".to_string(), String::new())
                 } else {
                     ("ident".to_string(), String::new())
