@@ -43,3 +43,9 @@ tail_ids_limit = 100
 max_okf_concept_chars = 9000
 max_indexed_ticket_body_chars = 20000
 max_commit_functions_tracked = 60
+
+# Optional overrides for `kcli sync --migrate-legacy`:
+# [legacy]
+# synonyms_paths = ["docs/legacy/synonyms.txt"]
+# glossary_paths = ["docs/legacy/glossary.md"]
+# notes_globs = ["docs/legacy/features/*.md"]

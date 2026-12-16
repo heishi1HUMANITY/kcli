@@ -1,0 +1,35 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/templates/harness/hooks/read-okf-check.sh"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/templates/harness/hooks/post-edit-okf-anchor.sh"
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "allow": [
+      "Bash(kcli brief:*)",
+      "Bash(kcli inspect:*)",
+      "Bash(kcli find:*)",
+      "Bash(kcli kb check:*)",
+      "Bash(kcli kb anchor:*)"
+    ]
+  }
+}

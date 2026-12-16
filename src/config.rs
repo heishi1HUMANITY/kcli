@@ -63,6 +63,15 @@ pub struct KcliConfig {
     pub schemas: Vec<SchemaConfig>,
     pub docs: Vec<DocConfig>,
     pub limits: LimitsConfig,
+    pub legacy: LegacyConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LegacyConfig {
+    pub synonyms_paths: Vec<String>,
+    pub glossary_paths: Vec<String>,
+    pub notes_globs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -203,6 +212,7 @@ pub struct CompiledConfig {
     data_roles: Vec<(String, GlobSet)>,
     doc_only_set: GlobSet,
     pub release_notes_set: Option<GlobSet>,
+    pub legacy_notes_set: Option<GlobSet>,
     pub ticket_regexes: Vec<Regex>,
     pub pr_merge_regex: Option<Regex>,
     pub parent_ticket_regex: Option<Regex>,
@@ -372,6 +382,14 @@ impl CompiledConfig {
             )?),
             _ => None,
         };
+        let legacy_notes_set = if raw.legacy.notes_globs.is_empty() {
+            None
+        } else {
+            Some(build_globset(
+                &raw.legacy.notes_globs,
+                "legacy.notes_globs",
+            )?)
+        };
 
         let mut ticket_regexes = Vec::with_capacity(raw.history.ticket_patterns.len());
         for pat in &raw.history.ticket_patterns {
@@ -449,6 +467,7 @@ impl CompiledConfig {
             data_roles,
             doc_only_set,
             release_notes_set,
+            legacy_notes_set,
             ticket_regexes,
             pr_merge_regex,
             parent_ticket_regex,
