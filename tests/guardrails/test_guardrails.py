@@ -401,8 +401,7 @@ class TestSpecInvariantsChecker(unittest.TestCase):
         code, report, _ = _run_invariants_cli(REPO_ROOT)
         self.assertEqual(code, 0, msg=report)
         self.assertEqual(report["status"], "PASS")
-        expected_phase = "rust_active" if (REPO_ROOT / "Cargo.toml").exists() else "pre_code"
-        self.assertEqual(report["rust_phase"], expected_phase)
+        self.assertEqual(report["rust_phase"], "rust_active")
         self.assertEqual(report["failures"], [])
 
     def test_pre_code_synthetic_fixture_passes(self) -> None:

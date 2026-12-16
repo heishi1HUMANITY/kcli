@@ -54,7 +54,7 @@ pub enum ConfigError {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct KcliConfig {
     pub project: ProjectConfig,
     pub paths: PathsConfig,
@@ -66,7 +66,7 @@ pub struct KcliConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ProjectConfig {
     pub name: Option<String>,
     pub index_path: String,
@@ -84,7 +84,7 @@ impl Default for ProjectConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PathsConfig {
     pub exclude: Vec<String>,
     pub strip_prefixes: Vec<String>,
@@ -105,14 +105,14 @@ impl Default for PathsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RolesConfig {
     pub code: BTreeMap<String, Vec<String>>,
     pub data: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HistoryConfig {
     pub ticket_patterns: Vec<String>,
     pub pr_merge_pattern: Option<String>,
@@ -142,6 +142,7 @@ impl Default for HistoryConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaConfig {
     pub driver: String,
     #[serde(default)]
@@ -151,6 +152,7 @@ pub struct SchemaConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DocConfig {
     pub name: String,
     pub glob: String,
@@ -163,7 +165,7 @@ fn default_split_headings() -> Vec<String> {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LimitsConfig {
     pub default_list_limit: usize,
     pub tail_ids_limit: usize,
@@ -421,6 +423,12 @@ impl CompiledConfig {
                     message: "must not be empty".to_string(),
                 });
             }
+            if doc.glob.trim().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("docs[{idx}].glob"),
+                    message: "must not be empty".to_string(),
+                });
+            }
             let glob = build_globset(
                 std::slice::from_ref(&doc.glob),
                 &format!("docs[{idx}].glob"),
@@ -502,11 +510,7 @@ impl CompiledConfig {
     }
 
     pub fn is_excluded_dir(&self, rel_dir: &str) -> bool {
-        let norm = normalize_rel_path(rel_dir);
-        if norm.is_empty() {
-            return false;
-        }
-        self.exclude_set.is_match(&norm) || self.exclude_set.is_match(format!("{norm}/_kcli_probe"))
+        self.is_excluded(rel_dir)
     }
 
     pub fn classify_code_role(&self, rel_path: &str) -> Option<&str> {
@@ -553,9 +557,16 @@ impl CompiledConfig {
 }
 
 pub fn discover_repo_root(start_dir: &Path) -> Result<PathBuf, ConfigError> {
-    let start = start_dir
-        .canonicalize()
-        .unwrap_or_else(|_| start_dir.to_path_buf());
+    let start = start_dir.canonicalize().map_err(|source| ConfigError::Io {
+        path: start_dir.to_path_buf(),
+        source,
+    })?;
+    if !start.is_dir() {
+        return Err(ConfigError::InvalidValue {
+            field: "--repo".to_string(),
+            message: format!("path is not a directory: {}", start.display()),
+        });
+    }
     let mut cur: Option<&Path> = Some(start.as_path());
     while let Some(dir) = cur {
         if dir.join(".git").exists() {
@@ -622,8 +633,15 @@ fn build_exclude_globset(patterns: &[String]) -> Result<GlobSet, ConfigError> {
         if trimmed.is_empty() {
             continue;
         }
-        let norm = trimmed.trim_start_matches("./");
-        let glob = Glob::new(norm).map_err(|source| ConfigError::InvalidGlob {
+        let mut norm = trimmed.replace('\\', "/");
+        while let Some(rest) = norm.strip_prefix("./") {
+            norm = rest.to_string();
+        }
+        norm = norm.trim_start_matches('/').to_string();
+        if norm.is_empty() {
+            continue;
+        }
+        let glob = Glob::new(&norm).map_err(|source| ConfigError::InvalidGlob {
             field: "paths.exclude".to_string(),
             pattern: pat.clone(),
             source,

@@ -227,11 +227,11 @@ pub struct KbImportArgs {
 
 #[derive(Debug, Args)]
 pub struct SyncArgs {
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["status", "migrate_legacy"])]
     pub full: bool,
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["full", "migrate_legacy"])]
     pub status: bool,
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["full", "status"])]
     pub migrate_legacy: bool,
     #[arg(long)]
     pub json: bool,
@@ -275,7 +275,7 @@ fn map_result_to_exit_code(result: Result<String, EngineError>) -> i32 {
         }
         Err(EngineError::CheckFailed(msg)) => {
             if !msg.is_empty() {
-                eprintln!("{msg}");
+                println!("{msg}");
             }
             EXIT_CHECK_WARN
         }

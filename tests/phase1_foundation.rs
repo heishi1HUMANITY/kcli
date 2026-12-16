@@ -90,6 +90,33 @@ fn config_zero_config_fallback_and_error_cases() {
         None,
     );
     assert!(bad_regex.is_err());
+
+    // Unknown field fails closed instead of silently ignoring typo
+    let unknown_field = CompiledConfig::from_toml_str(
+        "[paths]\nexcludes = [\"secrets/**\"]\n",
+        tmp.path().to_path_buf(),
+        None,
+    );
+    assert!(unknown_field.is_err());
+
+    // Empty docs.glob fails
+    let empty_doc_glob = CompiledConfig::from_toml_str(
+        "[[docs]]\nname = \"help\"\nglob = \"   \"\n",
+        tmp.path().to_path_buf(),
+        None,
+    );
+    assert!(empty_doc_glob.is_err());
+
+    // Leading slash in exclude and directory-without-glob covers nested directories
+    let norm_excl = CompiledConfig::from_toml_str(
+        "[paths]\nexclude = [\"/secrets/**\", \"vendor\"]\n",
+        tmp.path().to_path_buf(),
+        None,
+    )
+    .expect("compile normalized exclude");
+    assert!(norm_excl.is_excluded("secrets/key.pem"));
+    assert!(norm_excl.is_excluded("vendor/sub/a.go"));
+    assert!(norm_excl.is_excluded_dir("vendor/sub"));
 }
 
 #[test]
@@ -144,6 +171,37 @@ fn cli_no_args_overview_and_exit_codes() {
         .output()
         .expect("run sync status non-git");
     assert_eq!(missing_repo.status.code(), Some(EXIT_ERROR));
+
+    // 4b. Nonexistent --repo path (both relative in CWD and missing subdir inside git repo) and file path exit 2
+    let nonexistent_rel = Command::new(kcli_bin())
+        .args(["--repo", "definitely_nonexistent_rel_dir_12345"])
+        .output()
+        .expect("run kcli with nonexistent relative --repo");
+    assert_eq!(nonexistent_rel.status.code(), Some(EXIT_ERROR));
+
+    let nonexistent_sub = Command::new(kcli_bin())
+        .arg("--repo")
+        .arg(tmp.path().join("missing_subdir"))
+        .args(["sync", "--status"])
+        .output()
+        .expect("run sync status with missing subdir");
+    assert_eq!(nonexistent_sub.status.code(), Some(EXIT_ERROR));
+
+    let file_as_repo = Command::new(kcli_bin())
+        .arg("--repo")
+        .arg(tmp.path().join("kcli.toml"))
+        .output()
+        .expect("run kcli with file as --repo");
+    assert_eq!(file_as_repo.status.code(), Some(EXIT_ERROR));
+
+    // 4c. Mutually exclusive sync mode flags exit 2
+    let conflict_sync = Command::new(kcli_bin())
+        .args(["--repo"])
+        .arg(tmp.path())
+        .args(["sync", "--status", "--full"])
+        .output()
+        .expect("run conflicting sync flags");
+    assert_eq!(conflict_sync.status.code(), Some(EXIT_ERROR));
 
     // 5. KCLI_CONFIG override works and missing KCLI_CONFIG exits 2
     let custom_cfg = tmp.path().join("custom.toml");
@@ -204,6 +262,30 @@ fn store_ddl_wal_pragmas_and_hybrid_tokenizer() {
         .expect("busy_timeout");
     assert_eq!(timeout, 5000);
 
+    let sync_mode: i64 = store
+        .conn()
+        .query_row("PRAGMA synchronous", [], |r| r.get(0))
+        .expect("synchronous");
+    assert_eq!(sync_mode, 1);
+
+    let temp_store: i64 = store
+        .conn()
+        .query_row("PRAGMA temp_store", [], |r| r.get(0))
+        .expect("temp_store");
+    assert_eq!(temp_store, 2);
+
+    let mmap_size: i64 = store
+        .conn()
+        .query_row("PRAGMA mmap_size", [], |r| r.get(0))
+        .expect("mmap_size");
+    assert_eq!(mmap_size, 268_435_456);
+
+    let foreign_keys: i64 = store
+        .conn()
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .expect("foreign_keys");
+    assert_eq!(foreign_keys, 1);
+
     // Verify all 20 tables from docs/SPEC.md §4.2 exist
     let expected_tables = [
         "index_meta",
@@ -256,6 +338,12 @@ fn store_ddl_wal_pragmas_and_hybrid_tokenizer() {
         tokenizer::tokenize_for_index("期間限定天井"),
         "期間 間限 限定 定天 天井"
     );
+    assert_eq!(
+        tokenizer::tokenize_for_index("ガチャ・天井"),
+        "ガチ チャ 天井"
+    );
+    let scoped = tokenizer::encode_fts_term("PityService.Expire").expect("encode compound");
+    assert!(scoped.starts_with('(') && scoped.ends_with(')'));
 
     // FTS5 end-to-end recall checks (1-char, 2-char, multi-char Japanese, Katakana, Hiragana, camelCase, snake_case)
     store
@@ -433,6 +521,53 @@ fn multiprocess_flock_concurrency_and_snapshot_fallback() {
         out_str.contains("Tickets: 31"),
         "expected committed WAL snapshot ticket count, got:\n{out_str}"
     );
+
+    // 3. Test uninitialized 0-byte index.sqlite during held lock falls back cleanly without SQL error
+    let uninit_repo = tempfile::tempdir().expect("uninit tempdir");
+    init_empty_git_repo(uninit_repo.path());
+    let uninit_cfg = CompiledConfig::load_for_repo_root(uninit_repo.path()).expect("uninit cfg");
+    let uninit_db = uninit_cfg.index_path();
+    let uninit_lock = uninit_cfg.lock_path();
+    fs::create_dir_all(uninit_db.parent().expect("parent")).expect("mkdir");
+    fs::write(&uninit_db, b"").expect("create 0-byte index.sqlite");
+
+    let uninit_sentinel = uninit_repo.path().join("uninit-lock.ready");
+    let uninit_holder = Command::new(&self_exe)
+        .args(["stress_worker_hook", "--exact", "--quiet"])
+        .env("KCLI_STRESS_ROLE", "hold_lock")
+        .env("KCLI_STRESS_LOCK", &uninit_lock)
+        .env("KCLI_STRESS_SENTINEL", &uninit_sentinel)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn uninit lock holder");
+
+    let w2 = Instant::now();
+    while !uninit_sentinel.exists() {
+        assert!(w2.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let uninit_overview = Command::new(kcli_bin())
+        .args(["--repo"])
+        .arg(uninit_repo.path())
+        .output()
+        .expect("run overview on uninit db");
+    assert_eq!(uninit_overview.status.code(), Some(EXIT_OK));
+
+    let uninit_status = Command::new(kcli_bin())
+        .args(["--repo"])
+        .arg(uninit_repo.path())
+        .args(["sync", "--status"])
+        .output()
+        .expect("run sync --status on uninit db");
+    let _ = uninit_holder
+        .wait_with_output()
+        .expect("wait uninit holder");
+    assert_eq!(uninit_status.status.code(), Some(EXIT_OK));
+    let uninit_out = String::from_utf8_lossy(&uninit_status.stdout);
+    assert!(uninit_out.contains("[info: index sync in progress]"));
+    assert!(uninit_out.contains("sync_in_progress_uninitialized"));
 }
 
 #[test]
@@ -450,7 +585,7 @@ fn stress_worker_hook() {
                 acquire_sync_lock(&lock_path, Duration::from_secs(5)).expect("acquire hold_lock");
             assert!(matches!(guard, LockOutcome::Acquired(_)));
             fs::write(&sentinel, "held").expect("write sentinel");
-            std::thread::sleep(Duration::from_millis(3600));
+            std::thread::sleep(Duration::from_millis(4200));
             drop(guard);
         }
         "writer" => {

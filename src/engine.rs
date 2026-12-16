@@ -12,7 +12,8 @@ use crate::git_ingest;
 use crate::okf;
 use crate::schema_ingest;
 use crate::store::{
-    acquire_sync_lock, LockOutcome, Store, StoreError, StoreStats, DEFAULT_LOCK_WAIT_MS,
+    acquire_sync_lock, probe_sync_in_progress, LockOutcome, Store, StoreError, StoreStats,
+    DEFAULT_LOCK_WAIT_MS,
 };
 
 #[derive(Debug, Error)]
@@ -53,18 +54,15 @@ pub fn overview(start_dir: &Path) -> Result<OverviewDto, EngineError> {
     let bundle_dir = cfg.okf_bundle_dir();
     let disk_concepts = okf::count_bundle_concepts(&bundle_dir);
 
-    let sync_in_progress = if idx_path.is_file() {
-        matches!(
-            acquire_sync_lock(&cfg.lock_path(), Duration::ZERO)?,
-            LockOutcome::SyncInProgress
-        )
-    } else {
-        false
-    };
+    let sync_in_progress = probe_sync_in_progress(&cfg.lock_path());
 
     let (index_exists, stats) = if idx_path.is_file() {
         let store = Store::open_ro(&idx_path)?;
-        (true, store.stats()?)
+        if store.is_initialized()? {
+            (true, store.stats()?)
+        } else {
+            (false, StoreStats::default())
+        }
     } else {
         (false, StoreStats::default())
     };
@@ -104,17 +102,19 @@ pub fn sync_status(start_dir: &Path) -> Result<SyncStatusDto, EngineError> {
             (false, store.stats()?)
         }
         LockOutcome::SyncInProgress => {
+            let uninit_stats = || StoreStats {
+                db_status: "sync_in_progress_uninitialized".to_string(),
+                ..StoreStats::default()
+            };
             if idx_path.is_file() {
                 let store = Store::open_ro(&idx_path)?;
-                (true, store.stats()?)
+                if store.is_initialized()? {
+                    (true, store.stats()?)
+                } else {
+                    (true, uninit_stats())
+                }
             } else {
-                (
-                    true,
-                    StoreStats {
-                        db_status: "sync_in_progress_uninitialized".to_string(),
-                        ..StoreStats::default()
-                    },
-                )
+                (true, uninit_stats())
             }
         }
     };

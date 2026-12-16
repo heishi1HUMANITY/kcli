@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fs2::FileExt;
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use thiserror::Error;
 
 pub const DEFAULT_LOCK_WAIT_MS: u64 = 3000;
@@ -35,6 +35,21 @@ impl Drop for SyncLockGuard {
 pub enum LockOutcome {
     Acquired(SyncLockGuard),
     SyncInProgress,
+}
+
+/// Non-mutating shared probe to detect whether an exclusive writer currently holds `lock_path`.
+pub fn probe_sync_in_progress(lock_path: &Path) -> bool {
+    let Ok(file) = File::open(lock_path) else {
+        return false;
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(err) if is_would_block(&err) => true,
+        Err(_) => false,
+    }
 }
 
 pub fn acquire_sync_lock(lock_path: &Path, timeout: Duration) -> Result<LockOutcome, StoreError> {
@@ -107,7 +122,7 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open or initialize the SQLite WAL index and ensure full v1 DDL exists.
+    /// Open or initialize the SQLite WAL index and ensure full v1 DDL exists atomically.
     pub fn open_rw(index_path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = index_path.parent() {
             fs::create_dir_all(parent).map_err(|source| StoreError::Io {
@@ -115,9 +130,9 @@ impl Store {
                 source,
             })?;
         }
-        let conn = Connection::open(index_path)?;
+        let mut conn = Connection::open(index_path)?;
         apply_rw_pragmas(&conn)?;
-        run_migrations(&conn)?;
+        run_migrations(&mut conn)?;
         Ok(Self { conn })
     }
 
@@ -130,9 +145,9 @@ impl Store {
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        let conn = Connection::open_in_memory()?;
+        let mut conn = Connection::open_in_memory()?;
         apply_ro_pragmas(&conn)?;
-        run_migrations(&conn)?;
+        run_migrations(&mut conn)?;
         Ok(Self { conn })
     }
 
@@ -142,6 +157,19 @@ impl Store {
 
     pub fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+
+    /// Return true once the atomic schema migration has committed `schema_version` in `index_meta`.
+    pub fn is_initialized(&self) -> Result<bool, StoreError> {
+        let has_meta: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'index_meta'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_meta == 0 {
+            return Ok(false);
+        }
+        Ok(self.get_meta("schema_version")?.is_some())
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
@@ -170,7 +198,22 @@ impl Store {
         Ok(())
     }
 
+    /// Read consistent store counts within a single read snapshot transaction.
     pub fn stats(&self) -> Result<StoreStats, StoreError> {
+        self.conn.execute_batch("BEGIN DEFERRED;")?;
+        let res = self.stats_inner();
+        match &res {
+            Ok(_) => {
+                let _ = self.conn.execute_batch("COMMIT;");
+            }
+            Err(_) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+            }
+        }
+        res
+    }
+
+    fn stats_inner(&self) -> Result<StoreStats, StoreError> {
         let commits: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM commits", [], |r| r.get(0))?;
@@ -227,6 +270,7 @@ impl Store {
             entry.title,
             entry.alias,
             entry.summary,
+            entry.symbol,
             entry.body,
         ]);
         if !fallback_unigrams.is_empty() {
@@ -285,13 +329,15 @@ fn apply_ro_pragmas(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute_batch(SCHEMA_DDL)?;
-    conn.execute(
+fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(SCHEMA_DDL)?;
+    tx.execute(
         "INSERT INTO index_meta (key, value) VALUES ('schema_version', '1')
          ON CONFLICT(key) DO NOTHING",
         [],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -525,7 +571,10 @@ pub mod tokenizer {
             || ch == '〆'
         {
             Some(CjkScript::Kanji)
-        } else if (0x30A0..=0x30FF).contains(&code) || (0xFF65..=0xFF9F).contains(&code) {
+        } else if (0x30A1..=0x30FA).contains(&code)
+            || (0x30FC..=0x30FE).contains(&code)
+            || (0xFF66..=0xFF9F).contains(&code)
+        {
             Some(CjkScript::Katakana)
         } else if (0x3040..=0x309F).contains(&code) {
             Some(CjkScript::Hiragana)
@@ -747,7 +796,7 @@ pub mod tokenizer {
         } else if clauses.len() == 1 {
             Some(clauses.into_iter().next().unwrap_or_default())
         } else {
-            Some(clauses.join(" "))
+            Some(format!("({})", clauses.join(" ")))
         }
     }
 
