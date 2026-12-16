@@ -1,15 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
+use ignore::WalkBuilder;
 use regex::Regex;
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha256;
 use thiserror::Error;
 use tree_sitter::{Language, Node, Parser};
-use walkdir::WalkDir;
 
 use crate::config::{normalize_rel_path, sanitize_repo_rel_path, CompiledConfig};
 use crate::store::{Store, StoreError};
@@ -466,16 +466,25 @@ fn load_cached_blob_contents(
 fn persist_parsed_blob(store: &Store, parsed: &ParsedBlob) -> Result<(), CodeIntelError> {
     let conn = store.conn();
     let tx = conn.unchecked_transaction()?;
-    tx.execute(
+    persist_parsed_blob_on_conn(&tx, parsed)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn persist_parsed_blob_on_conn(
+    conn: &rusqlite::Connection,
+    parsed: &ParsedBlob,
+) -> Result<(), CodeIntelError> {
+    conn.execute(
         "DELETE FROM blob_meta WHERE blob_sha = ?1",
         [&parsed.blob_sha],
     )?;
-    tx.execute(
+    conn.execute(
         "INSERT INTO blob_meta (blob_sha, lang, parser_ver) VALUES (?1, ?2, ?3)",
         rusqlite::params![parsed.blob_sha, parsed.lang, PARSER_VER],
     )?;
     {
-        let mut sym_stmt = tx.prepare(
+        let mut sym_stmt = conn.prepare(
             "INSERT OR IGNORE INTO blob_symbols
              (blob_sha, symbol_qname, symbol_name, kind, start_line, doc_start_line, end_line, signature, norm_ast_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -495,7 +504,7 @@ fn persist_parsed_blob(store: &Store, parsed: &ParsedBlob) -> Result<(), CodeInt
         }
     }
     {
-        let mut ref_stmt = tx.prepare(
+        let mut ref_stmt = conn.prepare(
             "INSERT INTO blob_refs
              (blob_sha, target_name, target_lower, enclosing_qname, line_no, is_definition)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -511,7 +520,6 @@ fn persist_parsed_blob(store: &Store, parsed: &ParsedBlob) -> Result<(), CodeInt
             ])?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -529,7 +537,6 @@ pub fn safe_resolve_worktree_path(
         return None;
     }
 
-    let canonical_root = fs::canonicalize(&cfg.repo_root).ok()?;
     let mut cur_full = cfg.repo_root.clone();
     let mut cur_rel = String::new();
     let components: Vec<&str> = norm.split('/').collect();
@@ -557,13 +564,6 @@ pub fn safe_resolve_worktree_path(
         } else if !meta.is_dir() {
             return None;
         }
-    }
-
-    let canonical_full = fs::canonicalize(&cur_full).ok()?;
-    let canonical_rel = canonical_full.strip_prefix(&canonical_root).ok()?;
-    let canonical_rel_str = sanitize_repo_rel_path(&canonical_rel.to_string_lossy())?;
-    if canonical_rel_str.is_empty() || cfg.is_excluded(&canonical_rel_str) {
-        return None;
     }
 
     Some((norm, cur_full))
@@ -691,6 +691,110 @@ pub fn resolve_worktree_file_ro(
     Ok(Some(parsed))
 }
 
+fn resolve_worktree_parsed_and_text(
+    cfg: &CompiledConfig,
+    store: &Store,
+    rel_path: &str,
+    write_cache: bool,
+) -> Result<Option<(ParsedBlob, String)>, CodeIntelError> {
+    let Some((norm, full_path)) = safe_resolve_worktree_path(cfg, rel_path) else {
+        return Ok(None);
+    };
+    let meta = match fs::symlink_metadata(&full_path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => m,
+        _ => return Ok(None),
+    };
+
+    let byte_size = meta.len() as i64;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+
+    let cached_sha: Option<String> = store
+        .conn()
+        .query_row(
+            "SELECT blob_sha FROM worktree_stat_cache
+             WHERE file_path = ?1 AND mtime_ns = ?2 AND byte_size = ?3",
+            rusqlite::params![norm, mtime_ns, byte_size],
+            |r| r.get(0),
+        )
+        .ok();
+
+    if let Some(sha) = cached_sha {
+        let lang_opt: Option<String> = store
+            .conn()
+            .query_row(
+                "SELECT lang FROM blob_meta WHERE blob_sha = ?1 AND parser_ver = ?2",
+                rusqlite::params![sha, PARSER_VER],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(lang) = lang_opt {
+            let bytes = fs::read(&full_path).map_err(|source| CodeIntelError::Io {
+                path: full_path.display().to_string(),
+                source,
+            })?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            return Ok(Some((load_cached_blob_contents(store, &sha, lang)?, text)));
+        }
+    }
+
+    let bytes = fs::read(&full_path).map_err(|source| CodeIntelError::Io {
+        path: full_path.display().to_string(),
+        source,
+    })?;
+    let blob_sha = git_blob_sha(&bytes);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let parsed = if write_cache {
+        load_or_parse_blob(store, &blob_sha, &norm, || Ok(bytes))?
+    } else {
+        load_or_parse_blob_ro(store, &blob_sha, &norm, || Ok(bytes))?
+    };
+
+    if write_cache {
+        store.conn().execute(
+            "INSERT INTO worktree_stat_cache (file_path, mtime_ns, byte_size, blob_sha)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(file_path) DO UPDATE SET
+                 mtime_ns = excluded.mtime_ns,
+                 byte_size = excluded.byte_size,
+                 blob_sha = excluded.blob_sha",
+            rusqlite::params![norm, mtime_ns, byte_size, blob_sha],
+        )?;
+    }
+
+    Ok(Some((parsed, text)))
+}
+
+fn load_git_blob_bytes_fast(
+    cfg: &CompiledConfig,
+    store: &Store,
+    norm: &str,
+    blob_sha: &str,
+) -> Result<Vec<u8>, CodeIntelError> {
+    let stat_hit: bool = store
+        .conn()
+        .query_row(
+            "SELECT 1 FROM worktree_stat_cache WHERE file_path = ?1 AND blob_sha = ?2",
+            rusqlite::params![norm, blob_sha],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if stat_hit {
+        if let Some((_, full_path)) = safe_resolve_worktree_path(cfg, norm) {
+            if let Ok(bytes) = fs::read(&full_path) {
+                if git_blob_sha(&bytes) == blob_sha {
+                    return Ok(bytes);
+                }
+            }
+        }
+    }
+    git_cat_file_blob(&cfg.repo_root, blob_sha)
+}
+
 /// Resolve a file's parsed symbols/refs and optional source text at worktree or a specific `--ref`.
 pub fn resolve_file_at_ref(
     cfg: &CompiledConfig,
@@ -699,20 +803,7 @@ pub fn resolve_file_at_ref(
     git_ref: Option<&str>,
 ) -> Result<Option<(ParsedBlob, String)>, CodeIntelError> {
     match git_ref {
-        None => {
-            let Some((_, full_path)) = safe_resolve_worktree_path(cfg, rel_path) else {
-                return Ok(None);
-            };
-            let Some(parsed) = resolve_worktree_file(cfg, store, rel_path)? else {
-                return Ok(None);
-            };
-            let bytes = fs::read(&full_path).map_err(|source| CodeIntelError::Io {
-                path: full_path.display().to_string(),
-                source,
-            })?;
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            Ok(Some((parsed, text)))
-        }
+        None => resolve_worktree_parsed_and_text(cfg, store, rel_path, true),
         Some(rev) => {
             let Some(norm) = sanitize_repo_rel_path(rel_path) else {
                 return Ok(None);
@@ -723,7 +814,7 @@ pub fn resolve_file_at_ref(
             let Some(blob_sha) = git_resolve_tree_blob_sha(&cfg.repo_root, rev, &norm)? else {
                 return Ok(None);
             };
-            let bytes = git_cat_file_blob(&cfg.repo_root, &blob_sha)?;
+            let bytes = load_git_blob_bytes_fast(cfg, store, &norm, &blob_sha)?;
             let text = String::from_utf8_lossy(&bytes).into_owned();
             let parsed = load_or_parse_blob(store, &blob_sha, &norm, || Ok(bytes))?;
             Ok(Some((parsed, text)))
@@ -739,19 +830,97 @@ pub fn resolve_file_at_ref_ro(
     git_ref: Option<&str>,
 ) -> Result<Option<(ParsedBlob, String)>, CodeIntelError> {
     match git_ref {
-        None => {
-            let Some((_, full_path)) = safe_resolve_worktree_path(cfg, rel_path) else {
+        None => resolve_worktree_parsed_and_text(cfg, store, rel_path, false),
+        Some(rev) => {
+            let clean_rev = validate_git_rev(rev)?;
+            let Some(norm) = sanitize_repo_rel_path(rel_path) else {
                 return Ok(None);
             };
-            let Some(parsed) = resolve_worktree_file_ro(cfg, store, rel_path)? else {
+            if norm.is_empty() || cfg.is_excluded(&norm) {
+                return Ok(None);
+            }
+            let Some(blob_sha) = git_resolve_tree_blob_sha(&cfg.repo_root, &clean_rev, &norm)?
+            else {
+                return Ok(None);
+            };
+            let bytes = load_git_blob_bytes_fast(cfg, store, &norm, &blob_sha)?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let parsed = load_or_parse_blob_ro(store, &blob_sha, &norm, || Ok(bytes))?;
+            Ok(Some((parsed, text)))
+        }
+    }
+}
+
+/// Read-only resolution of `ParsedBlob` only (skips reading text or spawning `git cat-file` when `blob_meta` hits).
+pub fn resolve_parsed_at_ref_ro(
+    cfg: &CompiledConfig,
+    store: &Store,
+    rel_path: &str,
+    git_ref: Option<&str>,
+) -> Result<Option<ParsedBlob>, CodeIntelError> {
+    match git_ref {
+        None => resolve_worktree_file_ro(cfg, store, rel_path),
+        Some(rev) => {
+            let clean_rev = validate_git_rev(rev)?;
+            let Some(norm) = sanitize_repo_rel_path(rel_path) else {
+                return Ok(None);
+            };
+            if norm.is_empty() || cfg.is_excluded(&norm) {
+                return Ok(None);
+            }
+            let Some(blob_sha) = git_resolve_tree_blob_sha(&cfg.repo_root, &clean_rev, &norm)?
+            else {
+                return Ok(None);
+            };
+            let parsed = load_or_parse_blob_ro(store, &blob_sha, &norm, || {
+                load_git_blob_bytes_fast(cfg, store, &norm, &blob_sha)
+            })?;
+            Ok(Some(parsed))
+        }
+    }
+}
+
+/// Resolve a `ParsedBlob` when `(rel_path, blob_sha)` is already known (e.g. from `list_git_tree_blobs`).
+/// Avoids both `git ls-tree` and `git cat-file` whenever `blob_meta` hits.
+pub fn resolve_git_blob_by_sha_ro(
+    cfg: &CompiledConfig,
+    store: &Store,
+    rel_path: &str,
+    blob_sha: &str,
+) -> Result<ParsedBlob, CodeIntelError> {
+    load_or_parse_blob_ro(store, blob_sha, rel_path, || {
+        load_git_blob_bytes_fast(cfg, store, rel_path, blob_sha)
+    })
+}
+
+/// Read raw blob bytes by `(rel_path, blob_sha)`, reading from the worktree only when
+/// `worktree_stat_cache` and `git_blob_sha(&bytes)` match `blob_sha` (otherwise `git cat-file blob`).
+pub fn read_git_blob_bytes_by_sha(
+    cfg: &CompiledConfig,
+    store: &Store,
+    rel_path: &str,
+    blob_sha: &str,
+) -> Result<Vec<u8>, CodeIntelError> {
+    load_git_blob_bytes_fast(cfg, store, rel_path, blob_sha)
+}
+
+/// Read file text at worktree or `--ref` without Tree-sitter parsing.
+pub fn read_file_text_at_ref(
+    cfg: &CompiledConfig,
+    store: &Store,
+    rel_path: &str,
+    git_ref: Option<&str>,
+) -> Result<Option<String>, CodeIntelError> {
+    match git_ref {
+        None => {
+            let Some((_, full_path)) = safe_resolve_worktree_path(cfg, rel_path) else {
                 return Ok(None);
             };
             let bytes = fs::read(&full_path).map_err(|source| CodeIntelError::Io {
                 path: full_path.display().to_string(),
                 source,
             })?;
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            Ok(Some((parsed, text)))
+            Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
         }
         Some(rev) => {
             let clean_rev = validate_git_rev(rev)?;
@@ -765,10 +934,8 @@ pub fn resolve_file_at_ref_ro(
             else {
                 return Ok(None);
             };
-            let bytes = git_cat_file_blob(&cfg.repo_root, &blob_sha)?;
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            let parsed = load_or_parse_blob_ro(store, &blob_sha, &norm, || Ok(bytes))?;
-            Ok(Some((parsed, text)))
+            let bytes = load_git_blob_bytes_fast(cfg, store, &norm, &blob_sha)?;
+            Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
         }
     }
 }
@@ -790,9 +957,190 @@ pub fn resolve_git_blob_cached(
         return Ok(None);
     };
     let parsed = load_or_parse_blob(store, &blob_sha, &norm, || {
-        git_cat_file_blob(&cfg.repo_root, &blob_sha)
+        load_git_blob_bytes_fast(cfg, store, &norm, &blob_sha)
     })?;
     Ok(Some(parsed))
+}
+
+#[derive(Debug, Clone)]
+pub struct WorktreeEntry {
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    pub mtime_ns: i64,
+    pub byte_size: i64,
+}
+
+/// Walk non-ignored, non-excluded, non-symlink worktree files honoring `.gitignore` and `.git/info/exclude`.
+pub fn walk_worktree_entries(cfg: &CompiledConfig) -> Result<Vec<WorktreeEntry>, CodeIntelError> {
+    walk_worktree_entries_inner(cfg, None)
+}
+
+/// Walk non-ignored, non-excluded, non-symlink worktree files strictly within `subdir_rel`.
+pub fn walk_worktree_entries_in_subdir(
+    cfg: &CompiledConfig,
+    subdir_rel: &str,
+) -> Result<Vec<WorktreeEntry>, CodeIntelError> {
+    let Some(norm_sub) = sanitize_repo_rel_path(subdir_rel) else {
+        return Ok(Vec::new());
+    };
+    if norm_sub.is_empty()
+        || norm_sub == ".git"
+        || norm_sub.starts_with(".git/")
+        || cfg.is_excluded_dir(&norm_sub)
+    {
+        return Ok(Vec::new());
+    }
+    walk_worktree_entries_inner(cfg, Some(norm_sub))
+}
+
+fn walk_worktree_entries_inner(
+    cfg: &CompiledConfig,
+    subdir_filter: Option<String>,
+) -> Result<Vec<WorktreeEntry>, CodeIntelError> {
+    let repo_root = cfg.repo_root.clone();
+    let exclude_matcher = cfg.exclude_matcher();
+    let sub_for_filter = subdir_filter.clone();
+
+    let mut builder = WalkBuilder::new(&repo_root);
+    builder
+        .standard_filters(false)
+        .hidden(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .git_global(false)
+        .parents(false)
+        .ignore(false)
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let Some(ft) = entry.file_type() else {
+                return false;
+            };
+            if ft.is_symlink() || entry.file_name() == ".git" {
+                return false;
+            }
+            let Ok(rel_p) = entry.path().strip_prefix(&repo_root) else {
+                return false;
+            };
+            let Some(rel) = sanitize_repo_rel_path(&rel_p.to_string_lossy()) else {
+                return false;
+            };
+            if rel.is_empty() {
+                return false;
+            }
+            let is_dir = ft.is_dir();
+            if is_dir {
+                if exclude_matcher.is_excluded_dir(&rel) {
+                    return false;
+                }
+                if let Some(ref sub) = sub_for_filter {
+                    let sub_slash = format!("{sub}/");
+                    let rel_slash = format!("{rel}/");
+                    return rel == *sub
+                        || rel.starts_with(&sub_slash)
+                        || sub.starts_with(&rel_slash);
+                }
+            } else {
+                if exclude_matcher.is_excluded(&rel) {
+                    return false;
+                }
+                if let Some(ref sub) = sub_for_filter {
+                    let sub_slash = format!("{sub}/");
+                    return rel.starts_with(&sub_slash);
+                }
+            }
+            true
+        });
+
+    let mut entries = Vec::new();
+    let sub_prefix = subdir_filter.as_ref().map(|s| format!("{s}/"));
+    for entry in builder.build().flatten() {
+        let Some(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let Ok(rel_p) = entry.path().strip_prefix(&cfg.repo_root) else {
+            continue;
+        };
+        let Some(norm) = sanitize_repo_rel_path(&rel_p.to_string_lossy()) else {
+            continue;
+        };
+        if norm.is_empty() || cfg.is_excluded(&norm) {
+            continue;
+        }
+        if let Some(ref sub_slash) = sub_prefix {
+            if !norm.starts_with(sub_slash) {
+                continue;
+            }
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let byte_size = meta.len() as i64;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+            .unwrap_or(0);
+        entries.push(WorktreeEntry {
+            rel_path: norm,
+            abs_path: entry.into_path(),
+            mtime_ns,
+            byte_size,
+        });
+    }
+    entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(entries)
+}
+
+/// List sorted `(rel_path, blob_sha)` regular files at `rev` using a single `git ls-tree -r -z` call.
+pub fn list_git_tree_blobs(
+    cfg: &CompiledConfig,
+    rev: &str,
+) -> Result<Vec<(String, String)>, CodeIntelError> {
+    let clean_rev = validate_git_rev(rev)?;
+    let out = Command::new("git")
+        .args(["-C", &cfg.repo_root.to_string_lossy()])
+        .args(["ls-tree", "-r", "-z", &clean_rev])
+        .output()
+        .map_err(|e| CodeIntelError::Git(format!("failed to invoke git ls-tree: {e}")))?;
+    if !out.status.success() {
+        return Err(CodeIntelError::Git(format!(
+            "git ls-tree {clean_rev} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    let mut files = Vec::new();
+    for chunk in out.stdout.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let entry = String::from_utf8_lossy(chunk);
+        let Some((meta, raw_path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let mut meta_parts = meta.split_whitespace();
+        let mode = meta_parts.next().unwrap_or("");
+        let obj_type = meta_parts.next().unwrap_or("");
+        let sha = meta_parts.next().unwrap_or("");
+        // Keep only regular tracked files (skip 160000 gitlinks/submodules and 120000 symlinks)
+        if obj_type != "blob" || (mode != "100644" && mode != "100755") || sha.is_empty() {
+            continue;
+        }
+        if let Some(norm) = sanitize_repo_rel_path(raw_path) {
+            if !norm.is_empty() && !cfg.is_excluded(&norm) {
+                files.push((norm, sha.to_string()));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
 }
 
 pub fn list_files_at_ref(
@@ -800,115 +1148,129 @@ pub fn list_files_at_ref(
     git_ref: Option<&str>,
 ) -> Result<Vec<String>, CodeIntelError> {
     match git_ref {
-        None => {
-            let mut files = Vec::new();
-            let walker = WalkDir::new(&cfg.repo_root)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|entry| {
-                    if entry.depth() == 0 {
-                        return true;
-                    }
-                    if entry.file_type().is_symlink() {
-                        return false;
-                    }
-                    let name = entry.file_name().to_string_lossy();
-                    if name == ".git" {
-                        return false;
-                    }
-                    if let Ok(rel) = entry.path().strip_prefix(&cfg.repo_root) {
-                        let rel_str = normalize_rel_path(&rel.to_string_lossy());
-                        if entry.file_type().is_dir() {
-                            return !cfg.is_excluded_dir(&rel_str);
-                        }
-                        return !cfg.is_excluded(&rel_str);
-                    }
-                    true
-                });
-            for entry in walker.flatten() {
-                if entry.file_type().is_symlink() || !entry.file_type().is_file() {
-                    continue;
-                }
-                if let Ok(rel) = entry.path().strip_prefix(&cfg.repo_root) {
-                    if let Some(norm) = sanitize_repo_rel_path(&rel.to_string_lossy()) {
-                        if !norm.is_empty() && !cfg.is_excluded(&norm) {
-                            files.push(norm);
-                        }
-                    }
-                }
-            }
-            files.sort();
-            Ok(files)
-        }
-        Some(rev) => {
-            let clean_rev = validate_git_rev(rev)?;
-            let out = Command::new("git")
-                .args(["-C", &cfg.repo_root.to_string_lossy()])
-                .args(["ls-tree", "-r", "-z", &clean_rev])
-                .output()
-                .map_err(|e| CodeIntelError::Git(format!("failed to invoke git ls-tree: {e}")))?;
-            if !out.status.success() {
-                return Err(CodeIntelError::Git(format!(
-                    "git ls-tree {clean_rev} failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                )));
-            }
-            let mut files = Vec::new();
-            for chunk in out.stdout.split(|&b| b == 0) {
-                if chunk.is_empty() {
-                    continue;
-                }
-                let entry = String::from_utf8_lossy(chunk);
-                let Some((meta, raw_path)) = entry.split_once('\t') else {
-                    continue;
-                };
-                let mut meta_parts = meta.split_whitespace();
-                let mode = meta_parts.next().unwrap_or("");
-                let obj_type = meta_parts.next().unwrap_or("");
-                // Keep only regular tracked files (skip 160000 gitlinks/submodules and 120000 symlinks)
-                if obj_type != "blob" || (mode != "100644" && mode != "100755") {
-                    continue;
-                }
-                if let Some(norm) = sanitize_repo_rel_path(raw_path) {
-                    if !norm.is_empty() && !cfg.is_excluded(&norm) {
-                        files.push(norm);
-                    }
-                }
-            }
-            files.sort();
-            Ok(files)
-        }
+        None => Ok(walk_worktree_entries(cfg)?
+            .into_iter()
+            .map(|e| e.rel_path)
+            .collect()),
+        Some(rev) => Ok(list_git_tree_blobs(cfg, rev)?
+            .into_iter()
+            .map(|(rel, _)| rel)
+            .collect()),
     }
 }
 
 pub fn sync_worktree_code(cfg: &CompiledConfig, store: &Store) -> Result<usize, CodeIntelError> {
-    let files = list_files_at_ref(cfg, None)?;
-    let present: BTreeSet<String> = files.iter().cloned().collect();
-    let mut indexed = 0usize;
-    for rel in &files {
-        if resolve_worktree_file(cfg, store, rel)?.is_some() {
-            indexed += 1;
-        }
-    }
+    let entries = walk_worktree_entries(cfg)?;
+    sync_worktree_code_entries(cfg, store, &entries)
+}
 
-    // Prune deleted or newly excluded entries from worktree_stat_cache
-    let existing_paths: Vec<String> = {
+/// Sync worktree code files from pre-walked `entries` in a single batched SQLite transaction.
+pub fn sync_worktree_code_entries(
+    _cfg: &CompiledConfig,
+    store: &Store,
+    entries: &[WorktreeEntry],
+) -> Result<usize, CodeIntelError> {
+    let stat_cache: HashMap<String, (i64, i64, String)> = {
         let mut stmt = store
             .conn()
-            .prepare("SELECT file_path FROM worktree_stat_cache")?;
+            .prepare("SELECT file_path, mtime_ns, byte_size, blob_sha FROM worktree_stat_cache")?;
         let rows = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<Vec<String>, _>>()?;
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ),
+                ))
+            })?
+            .collect::<Result<HashMap<_, _>, _>>()?;
         rows
     };
-    for old_path in existing_paths {
-        if !present.contains(&old_path) {
-            store.conn().execute(
-                "DELETE FROM worktree_stat_cache WHERE file_path = ?1",
-                [&old_path],
-            )?;
+
+    let valid_blobs: HashSet<String> = {
+        let mut stmt = store
+            .conn()
+            .prepare("SELECT blob_sha FROM blob_meta WHERE parser_ver = ?1")?;
+        let rows = stmt
+            .query_map([PARSER_VER], |r| r.get::<_, String>(0))?
+            .collect::<Result<HashSet<_>, _>>()?;
+        rows
+    };
+
+    let mut present: HashSet<&str> = HashSet::with_capacity(entries.len());
+    let mut queued_shas: HashSet<String> = HashSet::new();
+    let mut parsed_to_persist: Vec<ParsedBlob> = Vec::new();
+    let mut stat_upserts: Vec<(&str, i64, i64, String)> = Vec::new();
+    let mut indexed = 0usize;
+
+    for entry in entries {
+        present.insert(entry.rel_path.as_str());
+        if let Some((cached_mtime, cached_size, cached_sha)) = stat_cache.get(&entry.rel_path) {
+            if *cached_mtime == entry.mtime_ns
+                && *cached_size == entry.byte_size
+                && valid_blobs.contains(cached_sha)
+            {
+                indexed += 1;
+                continue;
+            }
         }
+
+        let bytes = match fs::read(&entry.abs_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(CodeIntelError::Io {
+                    path: entry.abs_path.display().to_string(),
+                    source,
+                })
+            }
+        };
+        let blob_sha = git_blob_sha(&bytes);
+        if !valid_blobs.contains(&blob_sha) && queued_shas.insert(blob_sha.clone()) {
+            let mut parsed = parse_source_in_memory(&entry.rel_path, &bytes);
+            parsed.blob_sha = blob_sha.clone();
+            parsed_to_persist.push(parsed);
+        }
+        stat_upserts.push((&entry.rel_path, entry.mtime_ns, entry.byte_size, blob_sha));
+        indexed += 1;
     }
+
+    let stale_paths: Vec<String> = stat_cache
+        .keys()
+        .filter(|old| !present.contains(old.as_str()))
+        .cloned()
+        .collect();
+
+    if !parsed_to_persist.is_empty() || !stat_upserts.is_empty() || !stale_paths.is_empty() {
+        let tx = store.conn().unchecked_transaction()?;
+        for parsed in &parsed_to_persist {
+            persist_parsed_blob_on_conn(&tx, parsed)?;
+        }
+        if !stat_upserts.is_empty() {
+            let mut upsert_stmt = tx.prepare(
+                "INSERT INTO worktree_stat_cache (file_path, mtime_ns, byte_size, blob_sha)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(file_path) DO UPDATE SET
+                     mtime_ns = excluded.mtime_ns,
+                     byte_size = excluded.byte_size,
+                     blob_sha = excluded.blob_sha",
+            )?;
+            for (rel_path, mtime_ns, byte_size, blob_sha) in &stat_upserts {
+                upsert_stmt.execute(rusqlite::params![rel_path, mtime_ns, byte_size, blob_sha])?;
+            }
+        }
+        if !stale_paths.is_empty() {
+            let mut del_stmt =
+                tx.prepare("DELETE FROM worktree_stat_cache WHERE file_path = ?1")?;
+            for old_path in &stale_paths {
+                del_stmt.execute([old_path])?;
+            }
+        }
+        tx.commit()?;
+    }
+
     Ok(indexed)
 }
 

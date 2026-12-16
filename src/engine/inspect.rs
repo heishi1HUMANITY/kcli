@@ -3,8 +3,9 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::code_intel::{
-    self, is_source_code_for_diff, list_files_at_ref, resolve_file_at_ref_ro, validate_git_rev,
-    BlobRef, BlobSymbol, SymbolKind,
+    self, is_source_code_for_diff, list_files_at_ref, list_git_tree_blobs, read_file_text_at_ref,
+    resolve_file_at_ref_ro, resolve_git_blob_by_sha_ro, validate_git_rev, BlobRef, BlobSymbol,
+    SymbolKind,
 };
 use crate::config::{normalize_rel_path, sanitize_repo_rel_path, CompiledConfig};
 use crate::format::{
@@ -62,13 +63,20 @@ struct SymbolMatch {
 
 type FileParsedText = (Vec<BlobSymbol>, Vec<BlobRef>, String);
 
+#[derive(Clone)]
+struct RefBlobEntry {
+    symbols: Vec<BlobSymbol>,
+    refs: Vec<BlobRef>,
+    text: Option<String>,
+}
+
 struct CodeIndex<'a> {
     cfg: &'a CompiledConfig,
     store: &'a Store,
     git_ref: Option<&'a str>,
     loaded_ref: bool,
     ref_files: Vec<String>,
-    ref_blobs: HashMap<String, FileParsedText>,
+    ref_blobs: HashMap<String, RefBlobEntry>,
 }
 
 impl<'a> CodeIndex<'a> {
@@ -89,17 +97,25 @@ impl<'a> CodeIndex<'a> {
         }
         self.loaded_ref = true;
         if let Some(rev) = self.git_ref {
-            let files = list_files_at_ref(self.cfg, Some(rev))?;
-            for rel in &files {
-                if self.cfg.is_excluded(rel) {
+            let blobs = list_git_tree_blobs(self.cfg, rev)?;
+            let mut files = Vec::with_capacity(blobs.len());
+            for (rel, blob_sha) in blobs {
+                if self.cfg.is_excluded(&rel) {
                     continue;
                 }
-                if is_source_code_for_diff(self.cfg, rel) {
-                    if let Ok(Some((parsed, text))) =
-                        resolve_file_at_ref_ro(self.cfg, self.store, rel, Some(rev))
+                files.push(rel.clone());
+                if is_source_code_for_diff(self.cfg, &rel) {
+                    if let Ok(parsed) =
+                        resolve_git_blob_by_sha_ro(self.cfg, self.store, &rel, &blob_sha)
                     {
-                        self.ref_blobs
-                            .insert(rel.clone(), (parsed.symbols, parsed.refs, text));
+                        self.ref_blobs.insert(
+                            rel,
+                            RefBlobEntry {
+                                symbols: parsed.symbols,
+                                refs: parsed.refs,
+                                text: None,
+                            },
+                        );
                     }
                 }
             }
@@ -125,15 +141,34 @@ impl<'a> CodeIndex<'a> {
         }
         if let Some(rev) = self.git_ref {
             self.ensure_ref_loaded()?;
-            if let Some(hit) = self.ref_blobs.get(rel_path) {
-                return Ok(Some(hit.clone()));
+            if let Some(hit) = self.ref_blobs.get(rel_path).cloned() {
+                if let Some(text) = hit.text {
+                    return Ok(Some((hit.symbols, hit.refs, text)));
+                }
+                if let Some(text) =
+                    read_file_text_at_ref(self.cfg, self.store, rel_path, Some(rev))?
+                {
+                    let syms = hit.symbols;
+                    let refs = hit.refs;
+                    if let Some(slot) = self.ref_blobs.get_mut(rel_path) {
+                        slot.text = Some(text.clone());
+                    }
+                    return Ok(Some((syms, refs, text)));
+                }
+                return Ok(None);
             }
             if let Some((parsed, text)) =
                 resolve_file_at_ref_ro(self.cfg, self.store, rel_path, Some(rev))?
             {
-                let tup = (parsed.symbols, parsed.refs, text);
-                self.ref_blobs.insert(rel_path.to_string(), tup.clone());
-                return Ok(Some(tup));
+                self.ref_blobs.insert(
+                    rel_path.to_string(),
+                    RefBlobEntry {
+                        symbols: parsed.symbols.clone(),
+                        refs: parsed.refs.clone(),
+                        text: Some(text.clone()),
+                    },
+                );
+                return Ok(Some((parsed.symbols, parsed.refs, text)));
             }
             return Ok(None);
         }
@@ -147,8 +182,8 @@ impl<'a> CodeIndex<'a> {
         if self.git_ref.is_some() {
             self.ensure_ref_loaded()?;
             let mut out = Vec::new();
-            for (fp, (syms, _, _)) in &self.ref_blobs {
-                for s in syms {
+            for (fp, entry) in &self.ref_blobs {
+                for s in &entry.symbols {
                     out.push((fp.clone(), s.clone()));
                 }
             }
@@ -199,8 +234,8 @@ impl<'a> CodeIndex<'a> {
 
         if self.git_ref.is_some() {
             self.ensure_ref_loaded()?;
-            for (fp, (_, refs, _)) in &self.ref_blobs {
-                for r in refs {
+            for (fp, entry) in &self.ref_blobs {
+                for r in &entry.refs {
                     if !r.is_definition
                         && !r.enclosing_qname.is_empty()
                         && (r.target_lower == n_low || r.target_lower == q_low)
@@ -310,8 +345,8 @@ impl<'a> CodeIndex<'a> {
         let mut raw: Vec<(String, i64, String, bool)> = Vec::new();
         if self.git_ref.is_some() {
             self.ensure_ref_loaded()?;
-            for (fp, (_, refs, _)) in &self.ref_blobs {
-                for r in refs {
+            for (fp, entry) in &self.ref_blobs {
+                for r in &entry.refs {
                     if r.target_lower == n_low || r.target_lower == q_low {
                         raw.push((
                             fp.clone(),

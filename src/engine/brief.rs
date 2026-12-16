@@ -2,8 +2,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use crate::code_intel::{
-    self, is_source_code_for_diff, list_files_at_ref, resolve_file_at_ref_ro, validate_git_rev,
-    BlobSymbol, SymbolKind,
+    self, is_source_code_for_diff, list_git_tree_blobs, resolve_git_blob_by_sha_ro,
+    validate_git_rev, BlobRef, BlobSymbol, SymbolKind,
 };
 use crate::config::CompiledConfig;
 use crate::format::{
@@ -605,25 +605,22 @@ fn collect_code_hits(
     entry_cap: usize,
     core_cap: usize,
 ) -> Result<(usize, Vec<BriefCodeHitDto>), EngineError> {
-    // Load symbols + caller file mapping either from worktree DB cache or specified --ref.
+    // Load symbols + valid source file set either from worktree DB cache or specified --ref.
     let mut all_syms: Vec<(String, BlobSymbol)> = Vec::new();
     let mut callers_by_name_lower: HashMap<String, HashSet<String>> = HashMap::new();
     let mut n_files_set: HashSet<String> = HashSet::new();
+    let mut ref_raw_refs: Vec<(String, Vec<BlobRef>)> = Vec::new();
+    let mut valid_source_files: HashSet<String> = HashSet::new();
 
     if let Some(rev) = git_ref {
-        for rel in list_files_at_ref(cfg, Some(rev))? {
+        for (rel, blob_sha) in list_git_tree_blobs(cfg, rev)? {
             if !is_source_code_for_diff(cfg, &rel) || cfg.is_excluded(&rel) {
                 continue;
             }
-            if let Ok(Some((parsed, _))) = resolve_file_at_ref_ro(cfg, store, &rel, Some(rev)) {
+            if let Ok(parsed) = resolve_git_blob_by_sha_ro(cfg, store, &rel, &blob_sha) {
                 n_files_set.insert(rel.clone());
-                for r in parsed.refs {
-                    if !r.is_definition {
-                        callers_by_name_lower
-                            .entry(r.target_lower)
-                            .or_default()
-                            .insert(rel.clone());
-                    }
+                if !parsed.refs.is_empty() {
+                    ref_raw_refs.push((rel.clone(), parsed.refs));
                 }
                 for sym in parsed.symbols {
                     all_syms.push((rel.clone(), sym));
@@ -631,6 +628,19 @@ fn collect_code_hits(
             }
         }
     } else {
+        {
+            let mut f_stmt = store
+                .conn()
+                .prepare("SELECT file_path FROM worktree_stat_cache")?;
+            let f_rows = f_stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for fp in f_rows {
+                if is_source_code_for_diff(cfg, &fp) && !cfg.is_excluded(&fp) {
+                    valid_source_files.insert(fp);
+                }
+            }
+        }
         {
             let mut stmt = store.conn().prepare(
                 "SELECT w.file_path, bs.symbol_qname, bs.symbol_name, bs.kind, bs.start_line,
@@ -656,27 +666,11 @@ fn collect_code_hits(
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             for (fp, sym) in rows {
-                if !is_source_code_for_diff(cfg, &fp) || cfg.is_excluded(&fp) {
+                if !valid_source_files.contains(&fp) {
                     continue;
                 }
                 n_files_set.insert(fp.clone());
                 all_syms.push((fp, sym));
-            }
-        }
-        {
-            let mut r_stmt = store.conn().prepare(
-                "SELECT r.target_lower, w.file_path
-                 FROM worktree_stat_cache w
-                 JOIN blob_refs r ON r.blob_sha = w.blob_sha
-                 WHERE r.is_definition = 0",
-            )?;
-            let r_rows = r_stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (tgt, fp) in r_rows {
-                if is_source_code_for_diff(cfg, &fp) && !cfg.is_excluded(&fp) {
-                    callers_by_name_lower.entry(tgt).or_default().insert(fp);
-                }
             }
         }
     }
@@ -733,7 +727,8 @@ fn collect_code_hits(
         .map(|s| s.to_ascii_lowercase())
         .collect();
 
-    let mut scored: Vec<CandidateSym> = Vec::new();
+    let mut pre_candidates: Vec<(&String, &BlobSymbol, f64, usize)> = Vec::new();
+    let mut needed_names: HashSet<String> = HashSet::new();
     for (fp, sym) in &all_syms {
         let name_hay = format!("{fp} {} {}", sym.symbol_qname, sym.symbol_name);
         let name_hay_low = name_hay.to_ascii_lowercase();
@@ -789,6 +784,47 @@ fn collect_code_hits(
             continue;
         }
 
+        needed_names.insert(sym.symbol_name.to_ascii_lowercase());
+        pre_candidates.push((fp, sym, name_match, t_cnt));
+    }
+
+    if !needed_names.is_empty() {
+        if git_ref.is_some() {
+            for (fp, refs) in &ref_raw_refs {
+                for r in refs {
+                    if !r.is_definition && needed_names.contains(&r.target_lower) {
+                        callers_by_name_lower
+                            .entry(r.target_lower.clone())
+                            .or_default()
+                            .insert(fp.clone());
+                    }
+                }
+            }
+        } else {
+            let mut r_stmt = store.conn().prepare(
+                "SELECT DISTINCT w.file_path
+                 FROM blob_refs r
+                 JOIN worktree_stat_cache w ON w.blob_sha = r.blob_sha
+                 WHERE r.target_lower = ?1 AND r.is_definition = 0",
+            )?;
+            for tgt in &needed_names {
+                let rows = r_stmt
+                    .query_map([tgt], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for fp in rows {
+                    if valid_source_files.contains(&fp) {
+                        callers_by_name_lower
+                            .entry(tgt.clone())
+                            .or_default()
+                            .insert(fp);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut scored: Vec<CandidateSym> = Vec::with_capacity(pre_candidates.len());
+    for (fp, sym, name_match, t_cnt) in pre_candidates {
         let sym_lower = sym.symbol_name.to_ascii_lowercase();
         let caller_files = callers_by_name_lower
             .get(&sym_lower)

@@ -2,13 +2,19 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::Instant;
 
 use kcli::code_intel::{
     compute_effective_diff_counts, detect_language, list_files_at_ref, load_or_parse_blob,
-    parse_source_in_memory, resolve_file_at_ref, resolve_worktree_file, sync_worktree_code,
-    CodeIntelError, SymbolKind,
+    parse_source_in_memory, resolve_file_at_ref, resolve_file_at_ref_ro,
+    resolve_git_blob_by_sha_ro, resolve_worktree_file, sync_worktree_code, CodeIntelError,
+    SymbolKind,
 };
 use kcli::config::CompiledConfig;
+use kcli::engine::{
+    run_brief, run_find, sync_incremental, BriefRequest, FindAxisKind, FindRequest, FindSortKind,
+};
+use kcli::format::FindAxisResultDto;
 use kcli::git_ingest::sync_git_history;
 use kcli::store::tokenizer::encode_fts_term;
 use kcli::store::Store;
@@ -1441,4 +1447,408 @@ exclude = ["vendor/**"]
         )
         .unwrap();
     assert_eq!((old_amend_reach, new_amend_reach), (0, 1));
+}
+
+#[test]
+fn test_issue23_gitignore_info_exclude_warm_speed_single_tx_and_ref_cache() {
+    let dir = init_git_repo("main");
+    let root = dir.path();
+
+    // Zero [paths].exclude configuration: `.gitignore` and `.git/info/exclude` alone must exclude generated/ignored trees.
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "issue23-fixture"
+
+[[schemas]]
+driver = "mysql"
+migrations_dir = "db/migrations"
+
+[[docs]]
+name = "docs"
+glob = "docs/**/*.md"
+"#,
+    );
+    write_file(
+        root,
+        ".gitignore",
+        "target/\ndist/\n*.generated.rs\n*_ignored.sql\ndocs/ignored/\n",
+    );
+    write_file(root, "src/.gitignore", "local_scratch.rs\n");
+    write_file(root, ".git/info/exclude", "info_excluded.rs\n");
+
+    // Tracked active source, workflow dotdir, migration, and docs files.
+    write_file(
+        root,
+        "src/billing.rs",
+        "pub fn calculate_invoice_total(amount: i32) -> i32 {\n    amount * 2\n}\n",
+    );
+    write_file(
+        root,
+        ".github/workflows/ci.yml",
+        "name: RealWorkflowToken\non: [push]\n",
+    );
+    write_file(
+        root,
+        "db/migrations/001_init.sql",
+        "CREATE TABLE invoices (id INT PRIMARY KEY, total INT NOT NULL);\n",
+    );
+    write_file(
+        root,
+        "docs/guide.md",
+        "# Billing Guide\nDocuments `calculate_invoice_total` behavior.\n",
+    );
+
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-23 Initial active project"],
+        "2026-03-01T10:00:00Z",
+    );
+
+    // Populate 1,200 ignored dummy files in target/, plus dist/, *.generated.rs, nested .gitignore,
+    // .git/info/exclude, ignored migration, and ignored docs.
+    for i in 0..1200 {
+        write_file(
+            root,
+            &format!("target/debug/build/pkg_{i}/bindgen_{i}.rs"),
+            &format!(
+                "pub const BINDGEN_NOISE_{i}: i32 = 1;\npub fn calculate_invoice_total_bindgen_{i}() -> i32 {{ 0 }}\n"
+            ),
+        );
+    }
+    write_file(
+        root,
+        "dist/bundle.js",
+        "function calculate_invoice_total_dist() { return 1; }\n",
+    );
+    write_file(
+        root,
+        "src/auto.generated.rs",
+        "pub fn calculate_invoice_total_generated() -> i32 { 1 }\n",
+    );
+    write_file(
+        root,
+        "src/local_scratch.rs",
+        "pub fn calculate_invoice_total_scratch() -> i32 { 1 }\n",
+    );
+    write_file(
+        root,
+        "info_excluded.rs",
+        "pub fn calculate_invoice_total_info_excluded() -> i32 { 1 }\n",
+    );
+    write_file(
+        root,
+        "db/migrations/999_ignored.sql",
+        "CREATE TABLE ignored_noise_table (id INT PRIMARY KEY);\n",
+    );
+    write_file(
+        root,
+        "docs/ignored/secret_doc.md",
+        "# Ignored Noise Doc\ncalculate_invoice_total secret doc\n",
+    );
+
+    let cfg = CompiledConfig::load_from_dir(root).expect("load cfg");
+    let listed = list_files_at_ref(&cfg, None).expect("list worktree files");
+    assert!(listed.iter().any(|p| p == "src/billing.rs"));
+    assert!(
+        listed.iter().any(|p| p == ".github/workflows/ci.yml"),
+        "non-ignored dotdir .github/ files must remain visible"
+    );
+    for forbidden in [
+        "target/debug/build/pkg_0/bindgen_0.rs",
+        "dist/bundle.js",
+        "src/auto.generated.rs",
+        "src/local_scratch.rs",
+        "info_excluded.rs",
+        "db/migrations/999_ignored.sql",
+        "docs/ignored/secret_doc.md",
+    ] {
+        assert!(
+            !listed.iter().any(|p| p == forbidden),
+            "ignored path `{forbidden}` must not appear in worktree walk"
+        );
+    }
+
+    let rep = sync_incremental(root).expect("sync_incremental");
+    assert!(!rep.skipped);
+
+    {
+        let store = Store::open_ro(&cfg.index_path()).expect("open ro");
+        let ignored_stat_cnt: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM worktree_stat_cache
+                 WHERE file_path LIKE 'target/%'
+                    OR file_path LIKE 'dist/%'
+                    OR file_path LIKE '%.generated.rs'
+                    OR file_path = 'src/local_scratch.rs'
+                    OR file_path = 'info_excluded.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ignored_stat_cnt, 0);
+
+        let bindgen_sym_cnt: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM blob_symbols WHERE symbol_qname LIKE '%bindgen%' OR symbol_qname LIKE '%BINDGEN_NOISE%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bindgen_sym_cnt, 0);
+
+        let active_tbl: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM db_tables WHERE table_name = 'invoices'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_tbl, 1);
+
+        let ignored_tbl: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM db_tables WHERE table_name = 'ignored_noise_table'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ignored_tbl, 0);
+
+        let active_doc: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM doc_sections WHERE file_path = 'docs/guide.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(active_doc >= 1);
+
+        let ignored_doc: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM doc_sections WHERE file_path = 'docs/ignored/secret_doc.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ignored_doc, 0);
+    }
+
+    let brief_noise = run_brief(
+        root,
+        BriefRequest {
+            terms: vec!["BINDGEN_NOISE_0".to_string()],
+            exact: false,
+            git_ref: None,
+            limit: None,
+        },
+    )
+    .expect("brief noise");
+    assert_eq!(brief_noise.code_total_hits, 0);
+
+    let t_warm = Instant::now();
+    let brief_active = run_brief(
+        root,
+        BriefRequest {
+            terms: vec!["calculate_invoice_total".to_string()],
+            exact: false,
+            git_ref: None,
+            limit: None,
+        },
+    )
+    .expect("warm brief");
+    let warm_ms = t_warm.elapsed().as_millis();
+    assert!(
+        brief_active
+            .code_hits
+            .iter()
+            .any(|h| h.symbol_qname == "calculate_invoice_total"
+                && h.display_path == "src/billing.rs"),
+        "expected calculate_invoice_total hit in {:?}",
+        brief_active.code_hits
+    );
+    assert!(
+        !brief_active
+            .code_hits
+            .iter()
+            .any(|h| h.display_path.starts_with("target/") || h.symbol_qname.contains("bindgen")),
+        "ignored hits leaked into brief: {:?}",
+        brief_active.code_hits
+    );
+    assert!(
+        warm_ms < 1500,
+        "warm run_brief with 1200 gitignored dummy files took too long: {warm_ms}ms"
+    );
+
+    let sym_find = run_find(
+        root,
+        FindRequest {
+            terms: vec!["calculate_invoice_total".to_string()],
+            axis: Some(FindAxisKind::Symbols),
+            agg: false,
+            limit: Some(50),
+            all: false,
+            since: None,
+            not_terms: Vec::new(),
+            no_files: false,
+            funcs: false,
+            part: true,
+            lines: false,
+            ignore_case: true,
+            sort: FindSortKind::Relevance,
+            git_ref: None,
+            exact: false,
+            full: false,
+        },
+    )
+    .expect("find symbols");
+    match &sym_find.sub_queries[0].result {
+        FindAxisResultDto::Symbols(s) => {
+            assert!(
+                s.shown
+                    .iter()
+                    .all(|r| r.display_path == "src/billing.rs"
+                        && !r.display_path.contains("target/"))
+            );
+        }
+        other => panic!("expected Symbols result, got {other:?}"),
+    }
+
+    let ref_find = run_find(
+        root,
+        FindRequest {
+            terms: vec!["RealWorkflowToken".to_string()],
+            axis: Some(FindAxisKind::Refs),
+            agg: false,
+            limit: Some(20),
+            all: false,
+            since: None,
+            not_terms: Vec::new(),
+            no_files: false,
+            funcs: false,
+            part: false,
+            lines: false,
+            ignore_case: false,
+            sort: FindSortKind::Relevance,
+            git_ref: None,
+            exact: false,
+            full: false,
+        },
+    )
+    .expect("find refs workflow");
+    match &ref_find.sub_queries[0].result {
+        FindAxisResultDto::Refs(r) => {
+            assert!(
+                r.total_hits >= 1
+                    && r.line_hits
+                        .iter()
+                        .any(|h| h.display_path == ".github/workflows/ci.yml"),
+                "expected .github/workflows/ci.yml hit, got {:?}",
+                r
+            );
+        }
+        other => panic!("expected Refs result, got {other:?}"),
+    }
+
+    // Verify worktree_stat_cache pruning on file deletion and newly added .gitignore entry.
+    write_file(root, "src/temp_mod.rs", "pub fn temp_mod_fn() {}\n");
+    write_file(root, "src/extra_mod.rs", "pub fn extra_mod_fn() {}\n");
+    sync_incremental(root).expect("sync after temp add");
+    {
+        let store = Store::open_ro(&cfg.index_path()).expect("open ro");
+        let cnt: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM worktree_stat_cache WHERE file_path IN ('src/temp_mod.rs', 'src/extra_mod.rs')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 2);
+    }
+
+    fs::remove_file(root.join("src/temp_mod.rs")).expect("remove temp_mod.rs");
+    write_file(
+        root,
+        ".gitignore",
+        "target/\ndist/\n*.generated.rs\n*_ignored.sql\ndocs/ignored/\nsrc/extra_mod.rs\n",
+    );
+    sync_incremental(root).expect("sync after delete and gitignore");
+    {
+        let store = Store::open_ro(&cfg.index_path()).expect("open ro");
+        let cnt: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM worktree_stat_cache WHERE file_path IN ('src/temp_mod.rs', 'src/extra_mod.rs')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 0, "deleted and newly gitignored files must be pruned");
+    }
+
+    // Verify cached `--ref` blob resolution skips `git cat-file` when `blob_meta` hits:
+    // insert a synthetic blob_sha not present in git object store.
+    let fake_sha = "0000000000000000000000000000000000000042";
+    {
+        let rw = Store::open_rw(&cfg.index_path()).expect("open rw");
+        load_or_parse_blob(&rw, fake_sha, "src/cached_only.rs", || {
+            Ok(b"pub fn cached_only_fn() -> i32 { 7 }\n".to_vec())
+        })
+        .expect("seed synthetic blob_meta");
+    }
+    {
+        let ro = Store::open_ro(&cfg.index_path()).expect("open ro");
+        let cached = resolve_git_blob_by_sha_ro(&cfg, &ro, "src/cached_only.rs", fake_sha)
+            .expect("resolve cached blob without invoking git cat-file");
+        assert!(cached
+            .symbols
+            .iter()
+            .any(|s| s.symbol_qname == "cached_only_fn"));
+    }
+
+    // Verify dirty worktree SHA mismatch falls back to `git cat-file blob` for `--ref HEAD`.
+    write_file(
+        root,
+        "src/billing.rs",
+        "pub fn calculate_invoice_dirty_only(amount: i32) -> i32 {\n    amount * 99\n}\n",
+    );
+    sync_incremental(root).expect("sync dirty worktree");
+    {
+        let ro = Store::open_ro(&cfg.index_path()).expect("open ro");
+        let (head_parsed, head_text) =
+            resolve_file_at_ref_ro(&cfg, &ro, "src/billing.rs", Some("HEAD"))
+                .expect("resolve HEAD file")
+                .expect("HEAD file exists");
+        assert!(head_parsed
+            .symbols
+            .iter()
+            .any(|s| s.symbol_qname == "calculate_invoice_total"));
+        assert!(head_text.contains("calculate_invoice_total"));
+        assert!(!head_text.contains("calculate_invoice_dirty_only"));
+    }
+
+    let brief_head = run_brief(
+        root,
+        BriefRequest {
+            terms: vec!["calculate_invoice_total".to_string()],
+            exact: false,
+            git_ref: Some("HEAD".to_string()),
+            limit: None,
+        },
+    )
+    .expect("brief @ HEAD");
+    assert!(brief_head
+        .code_hits
+        .iter()
+        .any(|h| h.symbol_qname == "calculate_invoice_total"));
 }

@@ -11,11 +11,10 @@ use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use walkdir::WalkDir;
 
 use crate::code_intel::{
-    git_cat_file_blob, is_source_code_for_diff, list_files_at_ref, safe_resolve_worktree_path,
-    sha256_16hex,
+    git_cat_file_blob, is_source_code_for_diff, safe_resolve_worktree_path, sha256_16hex,
+    walk_worktree_entries, walk_worktree_entries_in_subdir, WorktreeEntry,
 };
 use crate::config::{sanitize_repo_rel_path, CompiledConfig, ConfigError, SchemaConfig};
 use crate::store::{insert_fts_row_on_conn, FtsEntry, Store, StoreError};
@@ -650,69 +649,24 @@ fn collect_ddl_state_and_events(
     Ok((state, events, ddl_owners))
 }
 
+fn collect_safe_sql_entries(
+    cfg: &CompiledConfig,
+    rel_dir: &str,
+) -> Result<Vec<WorktreeEntry>, SchemaIngestError> {
+    let mut entries = walk_worktree_entries_in_subdir(cfg, rel_dir)
+        .map_err(|e| SchemaIngestError::Io(e.to_string()))?;
+    entries.retain(|entry| entry.rel_path.to_ascii_lowercase().ends_with(".sql"));
+    Ok(entries)
+}
+
 fn collect_safe_sql_files(
     cfg: &CompiledConfig,
     rel_dir: &str,
 ) -> Result<Vec<String>, SchemaIngestError> {
-    if rel_dir.is_empty() || rel_dir.split('/').any(|c| c == ".git" || c.is_empty()) {
-        return Ok(Vec::new());
-    }
-    let mut cur = cfg.repo_root.clone();
-    for comp in rel_dir.split('/') {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => return Ok(Vec::new()),
-            Ok(_) => {}
-            Err(_) => return Ok(Vec::new()),
-        }
-    }
-    let (Ok(canon_root), Ok(canon_start)) = (cfg.repo_root.canonicalize(), cur.canonicalize())
-    else {
-        return Ok(Vec::new());
-    };
-    if !canon_start.starts_with(&canon_root) || !canon_start.is_dir() {
-        return Ok(Vec::new());
-    }
-    let start_abs = cur;
-
-    let mut out = Vec::new();
-    let walker = WalkDir::new(&start_abs)
-        .follow_links(false)
+    Ok(collect_safe_sql_entries(cfg, rel_dir)?
         .into_iter()
-        .filter_entry(|entry| {
-            if entry.file_type().is_symlink() {
-                return false;
-            }
-            let name = entry.file_name().to_string_lossy();
-            if name == ".git" {
-                return false;
-            }
-            if let Ok(rel) = entry.path().strip_prefix(&cfg.repo_root) {
-                if let Some(norm) = sanitize_repo_rel_path(&rel.to_string_lossy()) {
-                    if entry.file_type().is_dir() {
-                        return !cfg.is_excluded_dir(&norm);
-                    }
-                    return !cfg.is_excluded(&norm);
-                }
-                return false;
-            }
-            true
-        });
-
-    for entry in walker.flatten() {
-        if entry.file_type().is_symlink() || !entry.file_type().is_file() {
-            continue;
-        }
-        if let Ok(rel) = entry.path().strip_prefix(&cfg.repo_root) {
-            if let Some(norm) = sanitize_repo_rel_path(&rel.to_string_lossy()) {
-                if norm.to_ascii_lowercase().ends_with(".sql") && !cfg.is_excluded(&norm) {
-                    out.push(norm);
-                }
-            }
-        }
-    }
-
-    Ok(out)
+        .map(|entry| entry.rel_path)
+        .collect())
 }
 
 /// Strip SQL comments cleanly while preserving quoted strings and identifiers.
@@ -1986,18 +1940,16 @@ fn count_table_references_in_worktree(
     }
     let known: HashSet<String> = table_names.iter().map(|t| t.to_ascii_lowercase()).collect();
 
-    let Ok(files) = list_files_at_ref(cfg, None) else {
+    let Ok(entries) = walk_worktree_entries(cfg) else {
         return counts;
     };
 
-    for rel in files {
-        if rel.to_ascii_lowercase().ends_with(".sql") || !is_source_code_for_diff(cfg, &rel) {
+    for entry in entries {
+        let rel = &entry.rel_path;
+        if rel.to_ascii_lowercase().ends_with(".sql") || !is_source_code_for_diff(cfg, rel) {
             continue;
         }
-        let Some((_, full_path)) = safe_resolve_worktree_path(cfg, &rel) else {
-            continue;
-        };
-        let Ok(bytes) = fs::read(&full_path) else {
+        let Ok(bytes) = fs::read(&entry.abs_path) else {
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
@@ -2100,19 +2052,12 @@ pub fn compute_migrations_signature(cfg: &CompiledConfig) -> String {
         }
         if let Some(ref raw_dir) = s.migrations_dir {
             if let Some(norm) = sanitize_repo_rel_path(raw_dir) {
-                if let Ok(files) = collect_safe_sql_files(cfg, &norm) {
-                    for f in files {
-                        if let Some((_, full)) = safe_resolve_worktree_path(cfg, &f) {
-                            if let Ok(meta) = fs::symlink_metadata(&full) {
-                                let mtime_ns = meta
-                                    .modified()
-                                    .ok()
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_nanos())
-                                    .unwrap_or(0);
-                                entries.push(format!("file:{f}:{mtime_ns}:{}", meta.len()));
-                            }
-                        }
+                if let Ok(sql_entries) = collect_safe_sql_entries(cfg, &norm) {
+                    for entry in sql_entries {
+                        entries.push(format!(
+                            "file:{}:{}:{}",
+                            entry.rel_path, entry.mtime_ns, entry.byte_size
+                        ));
                     }
                 }
             }
