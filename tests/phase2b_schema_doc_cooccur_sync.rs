@@ -11,7 +11,8 @@ use kcli::engine::ensure_index_fresh;
 use kcli::git_ingest::sync_git_history;
 use kcli::schema_ingest::{
     compute_norm_col_hash, compute_norm_schema_hash, parse_and_apply_sql_ddl_for_test,
-    sync_schemas, ColumnSpec, TableSpec,
+    prepare_postgres_config_for_test, sync_schemas, validate_postgres_tls_connector_for_test,
+    ColumnSpec, TableSpec, PG_COLUMNS_METADATA_SQL,
 };
 use kcli::store::tokenizer::encode_fts_term;
 use kcli::store::Store;
@@ -1436,4 +1437,496 @@ Done.
         heading_paths
     );
     assert!(heading_paths.contains(&"Closing ATX Style"));
+}
+
+#[test]
+fn test_sql_ddl_pg_dollar_quotes_pg_alter_column_and_mysql_positioning() {
+    let ddl = r#"
+        CREATE OR REPLACE FUNCTION audit_trigger_fn()
+        RETURNS trigger AS $$
+        BEGIN
+            -- comment with ; and 'unclosed single quote;
+            /* another ; comment */
+            CREATE TABLE fake_inside_fn (id INT PRIMARY KEY);
+            INSERT INTO audit_log (msg) VALUES ('semi;colon');
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+
+        CREATE OR REPLACE FUNCTION nested_tag_fn(x INT)
+        RETURNS TEXT AS $outer$
+        BEGIN
+            PERFORM $1 + $2;
+            RETURN $$ inner; $$ || ';';
+        END;
+        $outer$ LANGUAGE plpgsql;
+
+        CREATE TABLE invoices (
+            id BIGINT PRIMARY KEY,
+            total INTEGER NOT NULL,
+            status VARCHAR(32) NOT NULL,
+            notes TEXT NOT NULL,
+            currency VARCHAR(8),
+            legacy_flag BOOLEAN DEFAULT true
+        );
+
+        ALTER TABLE invoices
+            ALTER COLUMN total TYPE NUMERIC(12, 2) USING total::numeric(12, 2),
+            ALTER status SET DATA TYPE order_status USING status::order_status,
+            ALTER COLUMN notes DROP NOT NULL,
+            ALTER COLUMN currency SET NOT NULL,
+            ALTER COLUMN currency SET DEFAULT 'JPY',
+            ALTER COLUMN legacy_flag DROP DEFAULT,
+            ALTER CONSTRAINT fk_invoices_user DEFERRABLE;
+
+        CREATE TABLE products (
+            id BIGINT PRIMARY KEY,
+            name VARCHAR(100) NOT NULL
+        );
+
+        ALTER TABLE products
+            ADD COLUMN sku VARCHAR(32) NOT NULL AFTER id,
+            ADD COLUMN tenant_id INT NOT NULL FIRST,
+            ADD COLUMN note VARCHAR(64) COMMENT 'goes FIRST' AFTER name;
+
+        ALTER TABLE products
+            MODIFY COLUMN sku VARCHAR(64) NOT NULL FIRST;
+
+        ALTER TABLE products
+            CHANGE COLUMN note description TEXT COMMENT 'AFTER id' AFTER sku;
+
+        ALTER TABLE products
+            ADD COLUMN first INT,
+            ADD COLUMN after_first VARCHAR(16) AFTER first;
+    "#;
+
+    let (tables, ops) = parse_and_apply_sql_ddl_for_test(ddl);
+    let by_name: BTreeMap<String, TableSpec> = tables
+        .into_iter()
+        .map(|t| (t.table_name.to_ascii_lowercase(), t))
+        .collect();
+
+    assert!(
+        !by_name.contains_key("fake_inside_fn"),
+        "DDL inside PG dollar-quoted function body must not be parsed: {:?}",
+        by_name.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !ops.iter()
+            .any(|(tbl, _)| tbl.eq_ignore_ascii_case("fake_inside_fn")),
+        "no ddl_events must be recorded from PG dollar-quoted function body"
+    );
+
+    let invoices = &by_name["invoices"];
+    let inv_cols: BTreeMap<String, &ColumnSpec> = invoices
+        .columns
+        .iter()
+        .map(|c| (c.column_name.to_ascii_lowercase(), c))
+        .collect();
+    assert_eq!(inv_cols["total"].column_type, "NUMERIC(12, 2)");
+    assert_eq!(inv_cols["status"].column_type, "order_status");
+    assert!(inv_cols["notes"].is_nullable, "DROP NOT NULL missed");
+    assert!(!inv_cols["currency"].is_nullable, "SET NOT NULL missed");
+    assert_eq!(inv_cols["currency"].default_val.as_deref(), Some("'JPY'"));
+    assert_eq!(inv_cols["legacy_flag"].default_val, None);
+
+    let products = &by_name["products"];
+    let prod_order: Vec<(&str, i64)> = products
+        .columns
+        .iter()
+        .map(|c| (c.column_name.as_str(), c.ordinal_pos))
+        .collect();
+    assert_eq!(
+        prod_order,
+        vec![
+            ("sku", 1),
+            ("description", 2),
+            ("tenant_id", 3),
+            ("id", 4),
+            ("name", 5),
+            ("first", 6),
+            ("after_first", 7),
+        ]
+    );
+    let prod_cols: BTreeMap<String, &ColumnSpec> = products
+        .columns
+        .iter()
+        .map(|c| (c.column_name.to_ascii_lowercase(), c))
+        .collect();
+    assert_eq!(prod_cols["sku"].column_type, "VARCHAR(64)");
+    assert_eq!(prod_cols["description"].column_type, "TEXT");
+    assert_eq!(prod_cols["description"].column_comment, "AFTER id");
+    assert_eq!(prod_cols["after_first"].column_type, "VARCHAR(16)");
+}
+
+#[test]
+fn test_postgres_tls_config_format_type_query_and_wire_sslrequest() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    assert_eq!(
+        prepare_postgres_config_for_test("postgres://u:p@db.example.com:5432/app?sslmode=disable")
+            .unwrap(),
+        "disable"
+    );
+    assert_eq!(
+        prepare_postgres_config_for_test("postgres://u:p@db.example.com:5432/app?sslmode=prefer")
+            .unwrap(),
+        "prefer"
+    );
+    assert_eq!(
+        prepare_postgres_config_for_test("postgres://u:p@db.example.com:5432/app?sslmode=require")
+            .unwrap(),
+        "require"
+    );
+    assert_eq!(
+        prepare_postgres_config_for_test(
+            "postgresql://u:p@db.example.com:5432/app?sslmode=verify-full"
+        )
+        .unwrap(),
+        "require"
+    );
+    assert_eq!(
+        prepare_postgres_config_for_test(
+            "postgres://u:p@db.example.com:5432/app?sslmode=verify-ca"
+        )
+        .unwrap(),
+        "require"
+    );
+    assert_eq!(
+        prepare_postgres_config_for_test("postgres://u:p@db.example.com:5432/app?sslmode=allow")
+            .unwrap(),
+        "prefer"
+    );
+    assert_eq!(
+        prepare_postgres_config_for_test(
+            "host=db.example.com user='my user' sslmode='verify-full'"
+        )
+        .unwrap(),
+        "require"
+    );
+    assert_eq!(
+        prepare_postgres_config_for_test(
+            "postgres://u:p@db.example.com:5432/app?SSLMODE=verify-full"
+        )
+        .unwrap(),
+        "require"
+    );
+    assert_eq!(
+        prepare_postgres_config_for_test("postgres://u:p@db.example.com:5432/app?SSLMODE=require")
+            .unwrap(),
+        "require"
+    );
+    assert_eq!(
+        prepare_postgres_config_for_test("host = db.example.com sslmode = verify-full").unwrap(),
+        "require"
+    );
+    assert_eq!(
+        prepare_postgres_config_for_test("host=db.example.com sslmode = 'verify-ca'").unwrap(),
+        "require"
+    );
+    assert_eq!(
+        prepare_postgres_config_for_test(
+            "postgres://u:p@db.example.com:5432/app?sslmode=verify-full&sslnegotiation=direct"
+        )
+        .unwrap(),
+        "require"
+    );
+    assert!(prepare_postgres_config_for_test(
+        "postgres://u:p@db.example.com:5432/app?sslmode=bogus"
+    )
+    .is_err());
+
+    validate_postgres_tls_connector_for_test(false).expect("rustls default connector");
+    validate_postgres_tls_connector_for_test(true).expect("rustls direct postgresql ALPN");
+
+    assert!(PG_COLUMNS_METADATA_SQL.contains("pg_catalog.format_type(a.atttypid, a.atttypmod)"));
+    assert!(PG_COLUMNS_METADATA_SQL.contains("pg_catalog.pg_attribute"));
+
+    // Wire-level verification: ensure `sslmode=require` actually transmits PostgreSQL SSLRequest.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let saw_ssl_request = Arc::new(AtomicBool::new(false));
+    let saw_flag = Arc::clone(&saw_ssl_request);
+
+    let srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 8];
+            if stream.read_exact(&mut buf).is_ok() {
+                // Postgres SSLRequest packet: int32(8), int32(80877103)
+                if buf == [0, 0, 0, 8, 4, 210, 22, 47] {
+                    saw_flag.store(true, Ordering::SeqCst);
+                }
+                let _ = stream.write_all(b"N");
+            }
+        }
+    });
+
+    let dir = init_git_repo();
+    let root = dir.path();
+    let env_var = "KCLI_TEST_PG_SSLREQUEST_DSN_25";
+    std::env::set_var(
+        env_var,
+        format!(
+            "postgres://u:p@127.0.0.1:{}/testdb?sslmode=require",
+            addr.port()
+        ),
+    );
+    write_file(
+        root,
+        "kcli.toml",
+        &format!(
+            r#"
+[project]
+name = "pg-tls-wire-test"
+
+[[schemas]]
+driver = "postgres"
+dsn_env = "{env_var}"
+migrations_dir = "db/migrations"
+"#
+        ),
+    );
+    write_file(
+        root,
+        "db/migrations/001.sql",
+        "CREATE TABLE fallback_orders (id INT PRIMARY KEY);\n",
+    );
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "PG-1: tls probe"]);
+
+    let cfg = CompiledConfig::load_from_dir(root).expect("load cfg");
+    let store = Store::open_rw(&cfg.index_path()).expect("open rw");
+    sync_git_history(&cfg, &store).expect("git sync");
+    sync_worktree_code(&cfg, &store).expect("code sync");
+    let stats = sync_schemas(&cfg, &store, true).expect("graceful fallback on TLS refusal");
+    std::env::remove_var(env_var);
+
+    srv.join().expect("server thread join");
+    assert!(
+        saw_ssl_request.load(Ordering::SeqCst),
+        "expected postgres client to send wire SSLRequest for sslmode=require"
+    );
+    assert!(
+        stats.db_status.starts_with("ddl_fallback"),
+        "expected ddl_fallback after TLS refusal, got {}",
+        stats.db_status
+    );
+    assert_eq!(stats.fallback_tables, 1);
+}
+
+#[test]
+fn test_table_ref_count_uses_blob_refs_without_disk_reread() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "blob-refs-count-test"
+
+[paths]
+exclude = ["vendor/**"]
+
+[[schemas]]
+driver = "ddl_only"
+migrations_dir = "db/migrations"
+"#,
+    );
+    write_file(
+        root,
+        "db/migrations/001.sql",
+        "
+        CREATE TABLE orders (id BIGINT PRIMARY KEY);
+        CREATE TABLE users (id BIGINT PRIMARY KEY);
+        CREATE TABLE audit_events (id BIGINT PRIMARY KEY);
+        ",
+    );
+    write_file(
+        root,
+        "src/order_repo.rs",
+        r#"
+pub fn fetch() -> &'static str {
+    "SELECT * FROM orders JOIN audit_events ON 1=1"
+}
+"#,
+    );
+    write_file(
+        root,
+        "src/user_repo.rs",
+        r#"
+pub fn touch() {
+    let _u = "UPDATE users SET active = 1";
+    let _o = "INSERT INTO orders (id) VALUES (1)";
+}
+"#,
+    );
+    write_file(
+        root,
+        "src/quoted_repo.rs",
+        r#"
+pub fn run_quoted() {
+    let _q1 = "SELECT * FROM \"public\".\"orders\"";
+    let _q2 = "INSERT INTO `app`.`users` (id) VALUES (1)";
+    let _q3 = "CREATE TEMPORARY TABLE IF NOT EXISTS audit_events (id INT)";
+}
+"#,
+    );
+    write_file(
+        root,
+        "src/ddl_ops_repo.rs",
+        r#"
+pub fn cleanup() {
+    let _t = "TRUNCATE TABLE audit_events";
+    let _d = "DROP TABLE IF EXISTS orders";
+}
+"#,
+    );
+    write_file(
+        root,
+        "src/mssql_repo.cs",
+        r#"
+class MssqlRepo {
+    string Query() => @"SELECT * FROM [dbo].[orders]";
+}
+"#,
+    );
+    write_file(
+        root,
+        "vendor/gen.rs",
+        r#"pub const Q: &str = "SELECT * FROM orders JOIN users JOIN audit_events"; "#,
+    );
+
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "REFS-1: populate blob_refs"]);
+
+    let cfg = CompiledConfig::load_from_dir(root).expect("load cfg");
+    let store = Store::open_rw(&cfg.index_path()).expect("open rw");
+    sync_git_history(&cfg, &store).expect("git sync");
+    sync_worktree_code(&cfg, &store).expect("code sync");
+
+    // Delete source files on disk while leaving `worktree_stat_cache` and `blob_refs` populated.
+    // If `sync_schemas` still performed disk reads, `ref_file_count` would drop to 0.
+    fs::remove_file(root.join("src/order_repo.rs")).expect("remove order_repo.rs");
+    fs::remove_file(root.join("src/user_repo.rs")).expect("remove user_repo.rs");
+    fs::remove_file(root.join("src/quoted_repo.rs")).expect("remove quoted_repo.rs");
+    fs::remove_file(root.join("src/ddl_ops_repo.rs")).expect("remove ddl_ops_repo.rs");
+    fs::remove_file(root.join("src/mssql_repo.cs")).expect("remove mssql_repo.cs");
+
+    let stats = sync_schemas(&cfg, &store, false).expect("sync_schemas via blob_refs");
+    assert_eq!(stats.tables_indexed, 3);
+
+    let counts: BTreeMap<String, i64> = store
+        .conn()
+        .prepare("SELECT table_name, ref_file_count FROM db_tables")
+        .expect("prep")
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .expect("query")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect")
+        .into_iter()
+        .collect();
+
+    assert_eq!(counts["orders"], 5);
+    assert_eq!(counts["users"], 2);
+    assert_eq!(counts["audit_events"], 3);
+}
+
+#[test]
+fn test_parser_ver_upgrade_invalidates_sig_code_and_refreshes_ref_count() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "parser-ver-upgrade-test"
+
+[[schemas]]
+driver = "ddl_only"
+migrations_dir = "db/migrations"
+"#,
+    );
+    write_file(
+        root,
+        "db/migrations/001.sql",
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY);\n",
+    );
+    write_file(
+        root,
+        "src/repo.rs",
+        "pub fn query() -> &'static str { \"SELECT * FROM orders\" }\n",
+    );
+
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "UPG-1: seed index"]);
+
+    let cfg = CompiledConfig::load_from_dir(root).expect("load cfg");
+    assert!(
+        !ensure_index_fresh(&cfg).expect("initial sync"),
+        "expected synchronous initial sync"
+    );
+
+    {
+        let rw = Store::open_rw(&cfg.index_path()).expect("open rw");
+        let sig_code = rw.get_meta("sig_code").expect("sig_code").expect("present");
+        assert!(!sig_code.is_empty());
+
+        let ref_cnt: i64 = rw
+            .conn()
+            .query_row(
+                "SELECT ref_file_count FROM db_tables WHERE table_name = 'orders'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("initial ref_cnt");
+        assert_eq!(ref_cnt, 1);
+
+        // Simulate pre-v3 index state without touching worktree files on disk.
+        rw.conn()
+            .execute("UPDATE blob_meta SET parser_ver = 2", [])
+            .expect("downgrade parser_ver");
+        rw.conn()
+            .execute("DELETE FROM blob_refs WHERE target_lower = 'orders'", [])
+            .expect("clear orders blob_refs");
+        rw.conn()
+            .execute(
+                "UPDATE db_tables SET ref_file_count = 0 WHERE table_name = 'orders'",
+                [],
+            )
+            .expect("zero ref_file_count");
+        rw.set_meta("sig_code", "pre_v3_legacy_sig")
+            .expect("set stale sig_code");
+    }
+
+    assert!(
+        !ensure_index_fresh(&cfg).expect("upgrade sync"),
+        "expected synchronous upgrade refresh"
+    );
+
+    let ro = Store::open_ro(&cfg.index_path()).expect("open ro");
+    let min_ver: i64 = ro
+        .conn()
+        .query_row("SELECT MIN(parser_ver) FROM blob_meta", [], |r| r.get(0))
+        .expect("min parser_ver");
+    assert_eq!(min_ver, kcli::code_intel::PARSER_VER);
+
+    let refreshed_cnt: i64 = ro
+        .conn()
+        .query_row(
+            "SELECT ref_file_count FROM db_tables WHERE table_name = 'orders'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("refreshed ref_file_count");
+    assert_eq!(refreshed_cnt, 1);
 }
