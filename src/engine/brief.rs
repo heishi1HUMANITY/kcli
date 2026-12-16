@@ -287,9 +287,10 @@ fn collect_okf_hits(
                         "STALE-ANCHOR" | "STALE" => 0,
                         "UPSTREAM-CHANGED" => 1,
                         c if c.starts_with("MISSING-") => 2,
-                        "STALE-AFTER" => 3,
-                        "INVALID-OKF" | "INVALID-URI" | "STRUCTURE" => 4,
-                        _ => 5,
+                        "UNHASHED-ANCHOR" => 3,
+                        "STALE-AFTER" => 4,
+                        "INVALID-OKF" | "INVALID-URI" | "STRUCTURE" => 5,
+                        _ => 6,
                     })
                     .unwrap_or(&rep.issues[0]);
                 summarize_okf_issue(&first.code, &first.message, &tier)
@@ -353,6 +354,7 @@ fn summarize_okf_issue(code: &str, msg: &str, tier: &str) -> String {
             }
             format!("STALE: UPSTREAM-CHANGED {src_tag}({tier})")
         }
+        "UNHASHED-ANCHOR" => format!("UNHASHED: {src_tag}missing x-kcli-hash ({tier})"),
         _ => format!("STALE: {code} {src_tag}({tier})"),
     }
 }

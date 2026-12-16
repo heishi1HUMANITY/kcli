@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
@@ -1320,7 +1322,17 @@ pub fn sync_okf(cfg: &CompiledConfig, store: &Store) -> Result<OkfSyncStats, Okf
         }
 
         let mut seen_terms: HashSet<String> = HashSet::new();
-        for term in c.aliases.iter().chain(c.tags.iter()) {
+        let domain_term_title = c
+            .concept_type
+            .trim()
+            .eq_ignore_ascii_case("Domain Term")
+            .then_some(c.title.as_str());
+        for term in c
+            .aliases
+            .iter()
+            .map(String::as_str)
+            .chain(domain_term_title)
+        {
             let lower = term.trim().to_ascii_lowercase();
             if lower.is_empty() || !seen_terms.insert(lower.clone()) {
                 continue;
@@ -1513,6 +1525,8 @@ pub fn append_log_md(
     Ok(log_path)
 }
 
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), OkfError> {
     let parent = target.parent().ok_or_else(|| OkfError::InvalidPath {
         path: target.display().to_string(),
@@ -1523,10 +1537,42 @@ fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), OkfError> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
-    let tmp = parent.join(format!(".{fname}.tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    if let Err(e) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
+
+    let mut tmp_file_opt = None;
+    let mut tmp_path = PathBuf::new();
+    for _ in 0..128 {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cand = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(f) => {
+                tmp_path = cand;
+                tmp_file_opt = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(OkfError::Io(e)),
+        }
+    }
+    let Some(mut tmp_file) = tmp_file_opt else {
+        return Err(OkfError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file",
+        )));
+    };
+
+    if let Err(e) = tmp_file.write_all(bytes).and_then(|()| tmp_file.flush()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(OkfError::Io(e));
+    }
+    drop(tmp_file);
+
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
         return Err(OkfError::Io(e));
     }
     Ok(())
@@ -1764,6 +1810,53 @@ fn resolve_source_uri(
                 None => (rest.trim(), None),
             };
             let candidates = build_code_candidate_paths(cfg, raw_path);
+            if let Some(rev) = git_ref {
+                for cand in &candidates {
+                    if cfg.is_excluded(cand) {
+                        continue;
+                    }
+                    let Some(doc_cfg) = cfg.docs.iter().find(|d| d.glob.is_match(cand)) else {
+                        continue;
+                    };
+                    let Ok(Some(text)) =
+                        code_intel::read_file_text_at_ref(cfg, store, cand, Some(rev))
+                    else {
+                        continue;
+                    };
+                    if code_intel::is_probably_binary(text.as_bytes()) {
+                        continue;
+                    }
+                    let low = cand.to_ascii_lowercase();
+                    let secs = if low.ends_with(".html") || low.ends_with(".htm") {
+                        doc_ingest::section_html(doc_cfg, cand, &text)
+                    } else {
+                        doc_ingest::section_markdown(doc_cfg, cand, &text)
+                    };
+                    if let Some(slug) = opt_slug {
+                        let target_sid = format!("{cand}#{slug}");
+                        if let Some(sec) = secs.iter().find(|s| s.section_id == target_sid) {
+                            return Ok(SourceResolve::Resolved {
+                                hash: sec.norm_sec_hash.clone(),
+                                commit_short,
+                                canonical_path: cand.clone(),
+                                canonical_symbol: Some(slug.to_string()),
+                            });
+                        }
+                    } else if !secs.is_empty() {
+                        let hashes: Vec<&str> =
+                            secs.iter().map(|s| s.norm_sec_hash.as_str()).collect();
+                        return Ok(SourceResolve::Resolved {
+                            hash: sha256_16hex(hashes.join(":").as_bytes()),
+                            commit_short,
+                            canonical_path: cand.clone(),
+                            canonical_symbol: None,
+                        });
+                    }
+                }
+                return Ok(SourceResolve::MissingDoc {
+                    raw_target: rest.to_string(),
+                });
+            }
             for cand in &candidates {
                 if cfg.is_excluded(cand) {
                     continue;
@@ -1935,6 +2028,64 @@ fn find_code_changes_after(
                     }
                     hits.push(format!("{tid} ({sha7})"));
                 }
+            }
+        }
+    }
+
+    hits.truncate(3);
+    hits
+}
+
+fn find_doc_changes_after(
+    cfg: &CompiledConfig,
+    store: &Store,
+    resource_uri: &str,
+    file_path: &str,
+    recorded_commit: Option<&str>,
+    since_dt: Option<DateTime<Utc>>,
+    recorded_hash: &str,
+) -> Vec<String> {
+    let mut hits = Vec::new();
+    let rec_prefix = recorded_commit.map(str::trim).unwrap_or("");
+
+    if let Ok(SourceResolve::Resolved {
+        hash: head_hash, ..
+    }) = resolve_source_uri(cfg, store, resource_uri, Some("HEAD"))
+    {
+        if head_hash == recorded_hash {
+            hits.push("UNCOMMITTED worktree changes".to_string());
+        }
+    }
+
+    if let Ok(mut stmt) = store.conn().prepare(
+        "SELECT DISTINCT c.ticket_id, substr(c.commit_sha, 1, 7), c.author_date, c.commit_sha
+         FROM commit_files cf
+         JOIN commits c ON c.commit_sha = cf.commit_sha
+         WHERE c.is_reachable = 1 AND cf.file_path = ?1
+         ORDER BY c.author_date DESC
+         LIMIT 5",
+    ) {
+        if let Ok(rows) = stmt.query_map([file_path], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        }) {
+            for (tid, sha7, adate, full_sha) in rows.flatten() {
+                if !rec_prefix.is_empty() && full_sha.starts_with(rec_prefix) {
+                    continue;
+                }
+                if let (Some(sdt), Some(cdt)) = (since_dt, parse_timestamp_utc(&adate)) {
+                    if !rec_prefix.is_empty() && cdt < sdt {
+                        continue;
+                    }
+                    if rec_prefix.is_empty() && cdt <= sdt {
+                        continue;
+                    }
+                }
+                hits.push(format!("{tid} ({sha7})"));
             }
         }
     }
@@ -2313,12 +2464,17 @@ fn check_layer3_unanchored(
     store: &Store,
     concept: &ParsedConcept,
 ) -> Vec<CheckIssue> {
-    let Some(gen_dt) = concept
-        .generated_at
-        .as_deref()
-        .and_then(parse_timestamp_utc)
-    else {
-        return Vec::new();
+    let baseline_dt = match (
+        concept
+            .generated_at
+            .as_deref()
+            .and_then(parse_timestamp_utc),
+        concept.verified_at.as_deref().and_then(parse_timestamp_utc),
+    ) {
+        (Some(g), Some(v)) => g.max(v),
+        (Some(g), None) => g,
+        (None, Some(v)) => v,
+        (None, None) => return Vec::new(),
     };
     let raw_uris: Vec<String> = concept.sources.iter().map(|s| s.resource.clone()).collect();
     let anchored = AnchoredTargets::from_uris(cfg, &raw_uris);
@@ -2348,14 +2504,14 @@ fn check_layer3_unanchored(
                         ))
                     }) {
                         for (tid, sha7, edate) in rows.flatten() {
-                            if parse_timestamp_utc(&edate).is_some_and(|dt| dt > gen_dt) {
+                            if parse_timestamp_utc(&edate).is_some_and(|dt| dt > baseline_dt) {
                                 issues.push(CheckIssue {
                                     concept_id: concept.concept_id.clone(),
                                     file_path: concept.file_path.clone(),
                                     layer: 3,
                                     code: "UNANCHORED".to_string(),
                                     message: format!(
-                                        "[UNANCHORED] table `{tbl_name}` referenced in body changed in {} ({sha7}) after generated_at",
+                                        "[UNANCHORED] table `{tbl_name}` referenced in body changed in {} ({sha7}) after generated_at/verified_at",
                                         if tid.is_empty() { "DDL" } else { &tid }
                                     ),
                                 });
@@ -2407,14 +2563,14 @@ fn check_layer3_unanchored(
                         ))
                     }) {
                         for (tid, sha7, adate) in rows.flatten() {
-                            if parse_timestamp_utc(&adate).is_some_and(|dt| dt > gen_dt) {
+                            if parse_timestamp_utc(&adate).is_some_and(|dt| dt > baseline_dt) {
                                 issues.push(CheckIssue {
                                     concept_id: concept.concept_id.clone(),
                                     file_path: concept.file_path.clone(),
                                     layer: 3,
                                     code: "UNANCHORED".to_string(),
                                     message: format!(
-                                        "[UNANCHORED] file `{tok}` changed in {tid} ({sha7}) after generated_at"
+                                        "[UNANCHORED] file `{tok}` changed in {tid} ({sha7}) after generated_at/verified_at"
                                     ),
                                 });
                                 break;
@@ -2426,7 +2582,7 @@ fn check_layer3_unanchored(
             continue;
         }
 
-        // Check symbol match in commit_symbols (unanchored symbol modified since generated_at)
+        // Check symbol match in commit_symbols (unanchored symbol modified since baseline_dt)
         if !anchored.symbols.contains(&lower) {
             if let Ok(mut stmt) = store.conn().prepare(
                 "SELECT c.ticket_id, substr(c.commit_sha, 1, 7), c.author_date, cs.file_path
@@ -2447,14 +2603,14 @@ fn check_layer3_unanchored(
                         if cfg.is_excluded(&fpath) {
                             continue;
                         }
-                        if parse_timestamp_utc(&adate).is_some_and(|dt| dt > gen_dt) {
+                        if parse_timestamp_utc(&adate).is_some_and(|dt| dt > baseline_dt) {
                             issues.push(CheckIssue {
                                 concept_id: concept.concept_id.clone(),
                                 file_path: concept.file_path.clone(),
                                 layer: 3,
                                 code: "UNANCHORED".to_string(),
                                 message: format!(
-                                    "[UNANCHORED] symbol `{tok}` ({fpath}) changed in {tid} ({sha7}) after generated_at"
+                                    "[UNANCHORED] symbol `{tok}` ({fpath}) changed in {tid} ({sha7}) after generated_at/verified_at"
                                 ),
                             });
                             break;
@@ -2750,6 +2906,7 @@ pub fn check_bundle(
                     canonical_symbol,
                     ..
                 } => {
+                    let res_lower = src.resource.to_ascii_lowercase();
                     if let Some(ref rec_hash) = src.recorded_hash {
                         if rec_hash != &cur_hash {
                             let src_since = resolve_since_timestamp(
@@ -2759,14 +2916,22 @@ pub fn check_bundle(
                                 parsed.generated_at.as_deref(),
                             )
                             .or(since_dt);
-                            let changes = if src.resource.starts_with("code://")
-                                || src.resource.starts_with("doc://")
-                            {
+                            let changes = if res_lower.starts_with("code://") {
                                 find_code_changes_after(
                                     cfg,
                                     store,
                                     &canonical_path,
                                     canonical_symbol.as_deref(),
+                                    src.recorded_commit.as_deref(),
+                                    src_since,
+                                    rec_hash,
+                                )
+                            } else if res_lower.starts_with("doc://") {
+                                find_doc_changes_after(
+                                    cfg,
+                                    store,
+                                    &src.resource,
+                                    &canonical_path,
                                     src.recorded_commit.as_deref(),
                                     src_since,
                                     rec_hash,
@@ -2792,7 +2957,9 @@ pub fn check_bundle(
                                     src.id, src.resource
                                 ),
                             });
-                        } else if git_ref.is_none() && src.resource.starts_with("code://") {
+                        } else if git_ref.is_none()
+                            && (res_lower.starts_with("code://") || res_lower.starts_with("doc://"))
+                        {
                             // Worktree matches recorded hash cleanly -> inspect downstream_branch if configured.
                             if let Some(ds_branch) = downstream_active {
                                 match resolve_source_uri(
@@ -2816,7 +2983,8 @@ pub fn check_bundle(
                                         });
                                     }
                                     SourceResolve::MissingFile { .. }
-                                    | SourceResolve::MissingSymbol { .. } => {
+                                    | SourceResolve::MissingSymbol { .. }
+                                    | SourceResolve::MissingDoc { .. } => {
                                         report.issues.push(CheckIssue {
                                             concept_id: parsed.concept_id.clone(),
                                             file_path: parsed.file_path.clone(),
@@ -2832,6 +3000,17 @@ pub fn check_bundle(
                                 }
                             }
                         }
+                    } else {
+                        report.issues.push(CheckIssue {
+                            concept_id: parsed.concept_id.clone(),
+                            file_path: parsed.file_path.clone(),
+                            layer: 1,
+                            code: "UNHASHED-ANCHOR".to_string(),
+                            message: format!(
+                                "[UNHASHED-ANCHOR] [^{}] ({}) missing `x-kcli-hash` (run `kcli kb anchor --refresh-hashes`) — cited at {cite_summary}",
+                                src.id, src.resource
+                            ),
+                        });
                     }
                 }
                 SourceResolve::MissingFile { raw_path, symbol } => {
@@ -3045,20 +3224,18 @@ pub fn write_concept(
         mapping.insert(yaml_key("status"), yaml_key("stable"));
     }
 
-    let now_rfc = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let actor = req
-        .by
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("kcli/1.0");
-    let mut gen_map = match mapping.get(yaml_key("generated")) {
-        Some(YamlValue::Mapping(m)) => m.clone(),
-        _ => Mapping::new(),
+    let normalize_body_for_compare = |s: &str| {
+        let mut n = s.replace("\r\n", "\n");
+        if !n.ends_with('\n') {
+            n.push('\n');
+        }
+        n
     };
-    gen_map.insert(yaml_key("by"), yaml_key(actor));
-    gen_map.insert(yaml_key("at"), yaml_key(&now_rfc));
-    mapping.insert(yaml_key("generated"), YamlValue::Mapping(gen_map));
+    let body_changed = !exists
+        || req.body.as_deref().is_some_and(|b| {
+            normalize_body_for_compare(b) != normalize_body_for_compare(&existing_body)
+        });
+    let prev_sources = mapping.get(yaml_key("sources")).cloned();
 
     let mut refreshed_count = 0usize;
     if !req.sources.is_empty() {
@@ -3089,6 +3266,31 @@ pub fn write_concept(
         }
         mapping.insert(yaml_key("sources"), YamlValue::Sequence(src_seq));
     }
+    let sources_changed =
+        !req.sources.is_empty() && mapping.get(yaml_key("sources")) != prev_sources.as_ref();
+
+    let now_rfc = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let explicit_by = req.by.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mut gen_map = match mapping.get(yaml_key("generated")) {
+        Some(YamlValue::Mapping(m)) => m.clone(),
+        _ => Mapping::new(),
+    };
+    let has_existing_at = gen_map
+        .get(yaml_key("at"))
+        .and_then(yaml_scalar_to_string)
+        .is_some();
+    if !exists || body_changed || sources_changed || !has_existing_at {
+        gen_map.insert(yaml_key("by"), yaml_key(explicit_by.unwrap_or("kcli/1.0")));
+        gen_map.insert(yaml_key("at"), yaml_key(&now_rfc));
+        mapping.insert(yaml_key("generated"), YamlValue::Mapping(gen_map.clone()));
+    } else if let Some(by) = explicit_by {
+        gen_map.insert(yaml_key("by"), yaml_key(by));
+        mapping.insert(yaml_key("generated"), YamlValue::Mapping(gen_map.clone()));
+    }
+    let log_actor = explicit_by
+        .or_else(|| yaml_get_str(&gen_map, "by"))
+        .unwrap_or("kcli/1.0")
+        .to_string();
 
     let new_body = req.body.unwrap_or(existing_body);
     let rendered = render_frontmatter_and_body(&mapping, &new_body)?;
@@ -3096,7 +3298,7 @@ pub fn write_concept(
 
     let _ = sync_index_md(cfg)?;
     let verb = if exists { "update" } else { "create" };
-    let _ = append_log_md(cfg, "kb write", &format!("{verb} `{cid}` (by {actor})"))?;
+    let _ = append_log_md(cfg, "kb write", &format!("{verb} `{cid}` (by {log_actor})"))?;
 
     Ok(MutationOutcome {
         action: "kb write".to_string(),
@@ -3394,10 +3596,12 @@ pub fn update_aliases(
     atomic_write_file(&abs_path, rendered.as_bytes())?;
 
     let verb = if remove { "removed" } else { "added" };
+    let summary = format!("{verb} aliases [{}] on `{cid}`", terms.join(", "));
+    let _ = append_log_md(cfg, "kb alias", &summary)?;
     Ok(MutationOutcome {
         action: "kb alias".to_string(),
         concept_ids: vec![cid.clone()],
-        summary: format!("{verb} aliases [{}] on `{cid}`", terms.join(", ")),
+        summary,
         discovered_count: 0,
         refreshed_count: 0,
     })
@@ -3953,4 +4157,45 @@ pub fn write_migrated_concept(
     } else {
         MigrateWriteOutcome::Created
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::atomic_write_file;
+    use std::fs;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    #[test]
+    fn atomic_write_file_is_thread_safe_and_leaves_no_tmp_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("concurrent.md");
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for tid in 0..8 {
+            let b = Arc::clone(&barrier);
+            let p = target.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for iter in 0..20 {
+                    let payload = format!("thread={tid} iter={iter}\n");
+                    atomic_write_file(&p, payload.as_bytes()).expect("atomic_write_file");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
+        let final_txt = fs::read_to_string(&target).expect("read final");
+        assert!(final_txt.starts_with("thread=") && final_txt.ends_with('\n'));
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .expect("readdir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected temporary files leftover: {leftovers:?}"
+        );
+    }
 }

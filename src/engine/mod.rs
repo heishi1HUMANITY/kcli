@@ -182,48 +182,57 @@ pub fn ensure_index_fresh(cfg: &CompiledConfig) -> Result<bool, EngineError> {
     )? {
         LockOutcome::SyncInProgress => Ok(true),
         LockOutcome::Acquired(_guard) => {
-            let started = Instant::now();
             let store = Store::open_rw(&idx_path)?;
-            if signatures_match(&store, &sigs)? {
-                return Ok(false);
-            }
-
-            let git_dirty = store.get_meta("sig_git")?.as_deref() != Some(sigs.git.as_str());
-            let code_dirty = store.get_meta("sig_code")?.as_deref() != Some(sigs.code.as_str());
-            let schema_dirty =
-                store.get_meta("sig_schema")?.as_deref() != Some(sigs.schema.as_str());
-            let docs_dirty = store.get_meta("sig_docs")?.as_deref() != Some(sigs.docs.as_str());
-            let okf_dirty = store.get_meta("sig_okf")?.as_deref() != Some(sigs.okf.as_str());
-            let pmi_missing = store.get_meta("pmi_built")?.is_none();
-
-            let mut git_touched_tickets = 0usize;
-            if git_dirty {
-                git_touched_tickets = git_ingest::sync_git_history(cfg, &store)?.touched_tickets;
-            }
-            if code_dirty {
-                code_intel::sync_worktree_code_entries(cfg, &store, &entries)?;
-            }
-            if git_dirty || code_dirty || schema_dirty {
-                let allow_live = schema_dirty || store.get_meta("db_status")?.is_none();
-                schema_ingest::sync_schemas(cfg, &store, allow_live)?;
-            }
-            if docs_dirty {
-                doc_ingest::sync_docs(cfg, &store)?;
-            }
-            if okf_dirty {
-                okf::sync_okf(cfg, &store)?;
-            }
-            if git_touched_tickets > 0 || schema_dirty || pmi_missing {
-                cooccur::rebuild_pmi(cfg, &store)?;
-                store.set_meta("pmi_built", "1")?;
-            }
-
-            persist_signatures(&store, &sigs)?;
-            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            store.touch_sync_timestamp(elapsed_ms)?;
+            ensure_index_fresh_locked_with(cfg, &store, &sigs, &entries)?;
             Ok(false)
         }
     }
+}
+
+fn ensure_index_fresh_locked_with(
+    cfg: &CompiledConfig,
+    store: &Store,
+    sigs: &SyncSignatures,
+    entries: &[code_intel::WorktreeEntry],
+) -> Result<(), EngineError> {
+    if signatures_match(store, sigs)? {
+        return Ok(());
+    }
+
+    let started = Instant::now();
+    let git_dirty = store.get_meta("sig_git")?.as_deref() != Some(sigs.git.as_str());
+    let code_dirty = store.get_meta("sig_code")?.as_deref() != Some(sigs.code.as_str());
+    let schema_dirty = store.get_meta("sig_schema")?.as_deref() != Some(sigs.schema.as_str());
+    let docs_dirty = store.get_meta("sig_docs")?.as_deref() != Some(sigs.docs.as_str());
+    let okf_dirty = store.get_meta("sig_okf")?.as_deref() != Some(sigs.okf.as_str());
+    let pmi_missing = store.get_meta("pmi_built")?.is_none();
+
+    let mut git_touched_tickets = 0usize;
+    if git_dirty {
+        git_touched_tickets = git_ingest::sync_git_history(cfg, store)?.touched_tickets;
+    }
+    if code_dirty {
+        code_intel::sync_worktree_code_entries(cfg, store, entries)?;
+    }
+    if git_dirty || code_dirty || schema_dirty {
+        let allow_live = schema_dirty || store.get_meta("db_status")?.is_none();
+        schema_ingest::sync_schemas(cfg, store, allow_live)?;
+    }
+    if docs_dirty {
+        doc_ingest::sync_docs(cfg, store)?;
+    }
+    if okf_dirty {
+        okf::sync_okf(cfg, store)?;
+    }
+    if git_touched_tickets > 0 || schema_dirty || pmi_missing {
+        cooccur::rebuild_pmi(cfg, store)?;
+        store.set_meta("pmi_built", "1")?;
+    }
+
+    persist_signatures(store, sigs)?;
+    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    store.touch_sync_timestamp(elapsed_ms)?;
+    Ok(())
 }
 
 pub(crate) fn sync_incremental_locked(
@@ -654,24 +663,33 @@ pub fn kb_check(
 
 pub use crate::okf::WriteRequest as KbWriteRequest;
 
-pub fn kb_write(start_dir: &Path, req: KbWriteRequest) -> Result<String, EngineError> {
-    let cfg = CompiledConfig::load_from_dir(start_dir)?;
-    let _ = ensure_index_fresh(&cfg)?;
-    let outcome = match acquire_sync_lock(
+fn with_kb_write_lock<T, F>(cfg: &CompiledConfig, op: F) -> Result<T, EngineError>
+where
+    F: FnOnce(&CompiledConfig, &Store) -> Result<T, EngineError>,
+{
+    match acquire_sync_lock(
         &cfg.lock_path(),
         Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
     )? {
+        LockOutcome::SyncInProgress => Err(EngineError::Runtime(
+            "another sync or kb write process holds the lock; retry after it finishes (no files were modified)".to_string(),
+        )),
         LockOutcome::Acquired(_guard) => {
+            let (sigs, entries) = compute_signatures(cfg)?;
             let store = Store::open_rw(&cfg.index_path())?;
-            let out = okf::write_concept(&cfg, &store, req)?;
-            sync_okf_after_mutation(&cfg, &store)?;
-            out
+            ensure_index_fresh_locked_with(cfg, &store, &sigs, &entries)?;
+            op(cfg, &store)
         }
-        LockOutcome::SyncInProgress => {
-            let store = open_ro_for_kb(&cfg)?;
-            okf::write_concept(&cfg, &store, req)?
-        }
-    };
+    }
+}
+
+pub fn kb_write(start_dir: &Path, req: KbWriteRequest) -> Result<String, EngineError> {
+    let cfg = CompiledConfig::load_from_dir(start_dir)?;
+    let outcome = with_kb_write_lock(&cfg, |cfg, store| {
+        let out = okf::write_concept(cfg, store, req)?;
+        sync_okf_after_mutation(cfg, store)?;
+        Ok(out)
+    })?;
     Ok(render_kb_action(&to_action_dto(outcome)))
 }
 
@@ -682,22 +700,11 @@ pub fn kb_anchor(
     refresh_hashes: bool,
 ) -> Result<String, EngineError> {
     let cfg = CompiledConfig::load_from_dir(start_dir)?;
-    let _ = ensure_index_fresh(&cfg)?;
-    let outcome = match acquire_sync_lock(
-        &cfg.lock_path(),
-        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
-    )? {
-        LockOutcome::Acquired(_guard) => {
-            let store = Store::open_rw(&cfg.index_path())?;
-            let out = okf::anchor_concepts(&cfg, &store, targets, discover, refresh_hashes)?;
-            sync_okf_after_mutation(&cfg, &store)?;
-            out
-        }
-        LockOutcome::SyncInProgress => {
-            let store = open_ro_for_kb(&cfg)?;
-            okf::anchor_concepts(&cfg, &store, targets, discover, refresh_hashes)?
-        }
-    };
+    let outcome = with_kb_write_lock(&cfg, |cfg, store| {
+        let out = okf::anchor_concepts(cfg, store, targets, discover, refresh_hashes)?;
+        sync_okf_after_mutation(cfg, store)?;
+        Ok(out)
+    })?;
     Ok(render_kb_action(&to_action_dto(outcome)))
 }
 
@@ -708,40 +715,21 @@ pub fn kb_alias(
     remove: bool,
 ) -> Result<String, EngineError> {
     let cfg = CompiledConfig::load_from_dir(start_dir)?;
-    let _ = ensure_index_fresh(&cfg)?;
-    let outcome = match acquire_sync_lock(
-        &cfg.lock_path(),
-        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
-    )? {
-        LockOutcome::Acquired(_guard) => {
-            let store = Store::open_rw(&cfg.index_path())?;
-            let out = okf::update_aliases(&cfg, concept_id, terms, remove)?;
-            sync_okf_after_mutation(&cfg, &store)?;
-            out
-        }
-        LockOutcome::SyncInProgress => okf::update_aliases(&cfg, concept_id, terms, remove)?,
-    };
+    let outcome = with_kb_write_lock(&cfg, |cfg, store| {
+        let out = okf::update_aliases(cfg, concept_id, terms, remove)?;
+        sync_okf_after_mutation(cfg, store)?;
+        Ok(out)
+    })?;
     Ok(render_kb_action(&to_action_dto(outcome)))
 }
 
 pub fn kb_verify(start_dir: &Path, concept_id: &str, by: &str) -> Result<String, EngineError> {
     let cfg = CompiledConfig::load_from_dir(start_dir)?;
-    let _ = ensure_index_fresh(&cfg)?;
-    let outcome = match acquire_sync_lock(
-        &cfg.lock_path(),
-        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
-    )? {
-        LockOutcome::Acquired(_guard) => {
-            let store = Store::open_rw(&cfg.index_path())?;
-            let out = okf::verify_concept(&cfg, &store, concept_id, by)?;
-            sync_okf_after_mutation(&cfg, &store)?;
-            out
-        }
-        LockOutcome::SyncInProgress => {
-            let store = open_ro_for_kb(&cfg)?;
-            okf::verify_concept(&cfg, &store, concept_id, by)?
-        }
-    };
+    let outcome = with_kb_write_lock(&cfg, |cfg, store| {
+        let out = okf::verify_concept(cfg, store, concept_id, by)?;
+        sync_okf_after_mutation(cfg, store)?;
+        Ok(out)
+    })?;
     Ok(render_kb_action(&to_action_dto(outcome)))
 }
 
@@ -751,19 +739,11 @@ pub fn kb_deprecate(
     superseded_by: Option<&str>,
 ) -> Result<String, EngineError> {
     let cfg = CompiledConfig::load_from_dir(start_dir)?;
-    let _ = ensure_index_fresh(&cfg)?;
-    let outcome = match acquire_sync_lock(
-        &cfg.lock_path(),
-        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
-    )? {
-        LockOutcome::Acquired(_guard) => {
-            let store = Store::open_rw(&cfg.index_path())?;
-            let out = okf::deprecate_concept(&cfg, concept_id, superseded_by)?;
-            sync_okf_after_mutation(&cfg, &store)?;
-            out
-        }
-        LockOutcome::SyncInProgress => okf::deprecate_concept(&cfg, concept_id, superseded_by)?,
-    };
+    let outcome = with_kb_write_lock(&cfg, |cfg, store| {
+        let out = okf::deprecate_concept(cfg, concept_id, superseded_by)?;
+        sync_okf_after_mutation(cfg, store)?;
+        Ok(out)
+    })?;
     Ok(render_kb_action(&to_action_dto(outcome)))
 }
 
@@ -775,33 +755,28 @@ pub fn kb_pack(start_dir: &Path, out_archive: &Path) -> Result<String, EngineErr
 
 pub fn kb_import(start_dir: &Path, src: &Path, check: bool) -> Result<String, EngineError> {
     let cfg = CompiledConfig::load_from_dir(start_dir)?;
-    let _ = ensure_index_fresh(&cfg)?;
-    let outcome = match acquire_sync_lock(
-        &cfg.lock_path(),
-        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
-    )? {
-        LockOutcome::Acquired(_guard) => {
-            let store = Store::open_rw(&cfg.index_path())?;
-            let out = okf::import_bundle(&cfg, src)?;
-            sync_okf_after_mutation(&cfg, &store)?;
-            out
-        }
-        LockOutcome::SyncInProgress => okf::import_bundle(&cfg, src)?,
-    };
+    let (outcome, check_report) = with_kb_write_lock(&cfg, |cfg, store| {
+        let out = okf::import_bundle(cfg, src)?;
+        sync_okf_after_mutation(cfg, store)?;
+        let report = if check && !out.concept_ids.is_empty() {
+            Some(okf::check_bundle(cfg, store, &out.concept_ids, None)?)
+        } else {
+            None
+        };
+        Ok((out, report))
+    })?;
 
     let action_line = render_kb_action(&to_action_dto(outcome.clone()));
     if !check {
         return Ok(action_line);
     }
 
-    if outcome.concept_ids.is_empty() {
+    let Some(report) = check_report else {
         return Ok(format!(
             "{action_line}\nOKF check OK: 0/0 imported concepts to check"
         ));
-    }
+    };
 
-    let ro_store = open_ro_for_kb(&cfg)?;
-    let report = okf::check_bundle(&cfg, &ro_store, &outcome.concept_ids, None)?;
     let dto = to_check_dto(report);
     let check_text = render_kb_check(&dto, false);
     let combined = format!("{action_line}\n{check_text}");
