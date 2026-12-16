@@ -261,39 +261,44 @@ impl Store {
     }
 
     pub fn insert_fts_row(&self, entry: &FtsEntry<'_>) -> Result<(), StoreError> {
-        let title_tok = tokenizer::tokenize_for_index(entry.title);
-        let alias_tok = tokenizer::tokenize_for_index(entry.alias);
-        let summary_tok = tokenizer::tokenize_for_index(entry.summary);
-        let symbol_tok = tokenizer::tokenize_for_index(entry.symbol);
-        let mut body_tok = tokenizer::tokenize_for_index(entry.body);
-        let fallback_unigrams = tokenizer::extract_kanji_compound_unigrams(&[
-            entry.title,
-            entry.alias,
-            entry.summary,
-            entry.symbol,
-            entry.body,
-        ]);
-        if !fallback_unigrams.is_empty() {
-            if !body_tok.is_empty() {
-                body_tok.push(' ');
-            }
-            body_tok.push_str(&fallback_unigrams);
-        }
-        self.conn.execute(
-            "INSERT INTO fts_all (entity_kind, entity_id, title_tok, alias_tok, summary_tok, symbol_tok, body_tok)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            [
-                entry.entity_kind,
-                entry.entity_id,
-                &title_tok,
-                &alias_tok,
-                &summary_tok,
-                &symbol_tok,
-                &body_tok,
-            ],
-        )?;
-        Ok(())
+        insert_fts_row_on_conn(&self.conn, entry)
     }
+}
+
+/// Tokenize and insert a row into `fts_all` using any active `Connection` or `Transaction`.
+pub fn insert_fts_row_on_conn(conn: &Connection, entry: &FtsEntry<'_>) -> Result<(), StoreError> {
+    let title_tok = tokenizer::tokenize_for_index(entry.title);
+    let alias_tok = tokenizer::tokenize_for_index(entry.alias);
+    let summary_tok = tokenizer::tokenize_for_index(entry.summary);
+    let symbol_tok = tokenizer::tokenize_for_index(entry.symbol);
+    let mut body_tok = tokenizer::tokenize_for_index(entry.body);
+    let fallback_unigrams = tokenizer::extract_kanji_compound_unigrams(&[
+        entry.title,
+        entry.alias,
+        entry.summary,
+        entry.symbol,
+        entry.body,
+    ]);
+    if !fallback_unigrams.is_empty() {
+        if !body_tok.is_empty() {
+            body_tok.push(' ');
+        }
+        body_tok.push_str(&fallback_unigrams);
+    }
+    conn.execute(
+        "INSERT INTO fts_all (entity_kind, entity_id, title_tok, alias_tok, summary_tok, symbol_tok, body_tok)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        [
+            entry.entity_kind,
+            entry.entity_id,
+            &title_tok,
+            &alias_tok,
+            &summary_tok,
+            &symbol_tok,
+            &body_tok,
+        ],
+    )?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-
 use std::sync::LazyLock;
 
+use chrono::{DateTime, Utc};
 use globset::{Glob, GlobMatcher};
 use regex::Regex;
+use rusqlite::Connection;
 use thiserror::Error;
 
 use crate::code_intel::{
@@ -14,8 +15,8 @@ use crate::code_intel::{
     git_cat_file_blob, is_source_code_for_diff, resolve_git_blob_cached, slice_lines,
     symbols_by_qname, BlobSymbol, CodeIntelError, ParsedBlob, SymbolKind,
 };
-use crate::config::{normalize_rel_path, CompiledConfig, ConfigError};
-use crate::store::{FtsEntry, Store, StoreError};
+use crate::config::{sanitize_repo_rel_path, CompiledConfig, ConfigError};
+use crate::store::{insert_fts_row_on_conn, FtsEntry, Store, StoreError};
 
 static REVERT_COMMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)This reverts commit ([0-9a-fA-F]{7,40})").expect("valid regex")
@@ -65,6 +66,7 @@ struct DiffFileEntry {
     old_path: Option<String>,
     new_path: String,
     is_sql_doc: bool,
+    is_release_note: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -104,13 +106,24 @@ pub fn is_ready(_cfg: &CompiledConfig, _store: &Store) -> bool {
     true
 }
 
-/// Enumerate all branches, remotes, and detached HEAD tip SHAs as a sorted ref map.
+fn normalize_author_date_utc(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return dt
+            .with_timezone(&Utc)
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Enumerate all non-symbolic branches, remotes, and detached HEAD tip SHAs as a sorted ref map.
 pub fn current_git_refs(repo_root: &Path) -> Result<BTreeMap<String, String>, GitIngestError> {
     let out = Command::new("git")
         .args(["-C", &repo_root.to_string_lossy()])
         .args([
             "for-each-ref",
-            "--format=%(refname) %(objectname)",
+            "--format=%(refname)%09%(objectname)%09%(symref)",
             "refs/heads",
             "refs/remotes",
         ])
@@ -126,16 +139,25 @@ pub fn current_git_refs(repo_root: &Path) -> Result<BTreeMap<String, String>, Gi
 
     let mut refs = BTreeMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let trimmed = line.trim();
+        let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             continue;
         }
-        if let Some((ref_name, tip_sha)) = trimmed.split_once(' ') {
-            refs.insert(ref_name.to_string(), tip_sha.to_string());
+        let mut parts = trimmed.split('\t');
+        let ref_name = parts.next().unwrap_or("").trim();
+        let tip_sha = parts.next().unwrap_or("").trim();
+        let symref = parts.next().unwrap_or("").trim();
+        if ref_name.is_empty()
+            || tip_sha.is_empty()
+            || !symref.is_empty()
+            || ref_name.ends_with("/HEAD")
+        {
+            continue;
         }
+        refs.insert(ref_name.to_string(), tip_sha.to_string());
     }
 
-    // Check if HEAD is detached (so detached checkouts or tags checked out directly are also indexed).
+    // Include detached HEAD if HEAD is not currently a symbolic branch ref.
     let sym_head = Command::new("git")
         .args(["-C", &repo_root.to_string_lossy()])
         .args(["symbolic-ref", "-q", "HEAD"])
@@ -160,7 +182,7 @@ pub fn current_git_refs(repo_root: &Path) -> Result<BTreeMap<String, String>, Gi
     Ok(refs)
 }
 
-/// Synchronize Git commit history, AST symbol diffs, release notes, and ticket aggregates incrementally.
+/// Synchronize Git commit history, AST symbol diffs, release notes, and ticket aggregates atomically.
 pub fn sync_git_history(
     cfg: &CompiledConfig,
     store: &Store,
@@ -187,9 +209,16 @@ pub fn sync_git_history(
     };
 
     if current_refs.is_empty() {
-        // Repo now has zero refs (all branches deleted or empty repo).
         let existing_rows = load_existing_commits(store)?;
         let mut touched_tickets = BTreeSet::new();
+        for row in &existing_rows {
+            if row.is_reachable != 0 {
+                touched_tickets.insert(row.ticket_id.clone());
+            }
+        }
+        let rt_ctx = ReleaseBranchContext::empty();
+        let release_blob_cache: HashMap<(String, String), String> = HashMap::new();
+
         let tx = store.conn().unchecked_transaction()?;
         for row in &existing_rows {
             if row.is_reachable != 0 {
@@ -198,16 +227,14 @@ pub fn sync_git_history(
                     [&row.commit_sha],
                 )?;
                 stats.unreachable_marked += 1;
-                touched_tickets.insert(row.ticket_id.clone());
             }
+        }
+        for ticket_id in &touched_tickets {
+            reaggregate_ticket_in_tx(&tx, cfg, ticket_id, &rt_ctx, &release_blob_cache)?;
         }
         replace_indexed_refs(&tx, &current_refs)?;
         tx.commit()?;
 
-        let mut rt_ctx = ReleaseBranchContext::empty();
-        for ticket_id in &touched_tickets {
-            reaggregate_ticket(cfg, store, ticket_id, &mut rt_ctx)?;
-        }
         stats.touched_tickets = touched_tickets.len();
         return Ok(stats);
     }
@@ -284,7 +311,7 @@ pub fn sync_git_history(
         }
     }
 
-    // Check changed or deleted release branches so existing tickets update their release_targets/summary.
+    // Check changed, newly added, or deleted/rewound release branches.
     let mut release_ctx = ReleaseBranchContext::build(cfg, &current_refs, &prev_refs)?;
     for sha in &release_ctx.newly_reached_release_commits {
         if let Some(&idx) = existing_by_sha.get(sha) {
@@ -303,16 +330,21 @@ pub fn sync_git_history(
         touched_tickets.extend(r_rows);
     }
 
-    // Track reachable non-empty patch_ids for cherry-pick deduplication (`reapply`).
-    let mut active_patch_ids: HashMap<String, String> = HashMap::new();
+    // Track reachable non-empty `(ticket_id, patch_id)` pairs per SPEC §6.1(4),
+    // and track `commit_sha -> patch_id` for reverse-patch revert detection.
+    let mut active_patch_ids: HashMap<(String, String), String> = HashMap::new();
+    let mut commit_patch_ids: HashMap<String, String> = HashMap::new();
     for row in &existing_rows {
+        if !row.patch_id.is_empty() {
+            commit_patch_ids.insert(row.commit_sha.clone(), row.patch_id.clone());
+        }
         if row.is_reachable == 1
             && !newly_reactivated.contains(&row.commit_sha)
             && !row.patch_id.is_empty()
             && row.commit_kind != "reapply"
         {
             active_patch_ids
-                .entry(row.patch_id.clone())
+                .entry((row.ticket_id.clone(), row.patch_id.clone()))
                 .or_insert_with(|| row.commit_sha.clone());
         }
     }
@@ -324,52 +356,71 @@ pub fn sync_git_history(
             if !newly_reactivated.contains(&row.commit_sha) || row.patch_id.is_empty() {
                 continue;
             }
-            if active_patch_ids.contains_key(&row.patch_id) {
-                if row.commit_kind != "reapply" {
-                    row.commit_kind = "reapply".to_string();
-                    kind_promotions.push((row.commit_sha.clone(), "reapply".to_string()));
-                    touched_tickets.insert(row.ticket_id.clone());
+            let key = (row.ticket_id.clone(), row.patch_id.clone());
+            match active_patch_ids.entry(key) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    if row.commit_kind == "reapply" {
+                        let promoted = infer_base_commit_kind(cfg, store, row)?;
+                        row.commit_kind = promoted.clone();
+                        kind_promotions.push((row.commit_sha.clone(), promoted));
+                        touched_tickets.insert(row.ticket_id.clone());
+                    }
+                    e.insert(row.commit_sha.clone());
                 }
-            } else {
-                if row.commit_kind == "reapply" {
-                    let promoted = infer_base_commit_kind(cfg, store, row)?;
-                    row.commit_kind = promoted.clone();
-                    kind_promotions.push((row.commit_sha.clone(), promoted));
-                    touched_tickets.insert(row.ticket_id.clone());
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    if row.commit_kind != "reapply" {
+                        row.commit_kind = "reapply".to_string();
+                        kind_promotions.push((row.commit_sha.clone(), "reapply".to_string()));
+                        touched_tickets.insert(row.ticket_id.clone());
+                    }
                 }
-                active_patch_ids.insert(row.patch_id.clone(), row.commit_sha.clone());
             }
         }
     }
     if needs_recompute {
         for row in &mut existing_rows {
-            if row.is_reachable == 1
-                && row.commit_kind == "reapply"
-                && !row.patch_id.is_empty()
-                && !active_patch_ids.contains_key(&row.patch_id)
-            {
-                let promoted_kind = infer_base_commit_kind(cfg, store, row)?;
-                active_patch_ids.insert(row.patch_id.clone(), row.commit_sha.clone());
-                row.commit_kind = promoted_kind.clone();
-                kind_promotions.push((row.commit_sha.clone(), promoted_kind));
-                touched_tickets.insert(row.ticket_id.clone());
+            if row.is_reachable == 1 && row.commit_kind == "reapply" && !row.patch_id.is_empty() {
+                let key = (row.ticket_id.clone(), row.patch_id.clone());
+                if let std::collections::hash_map::Entry::Vacant(e) = active_patch_ids.entry(key) {
+                    let promoted_kind = infer_base_commit_kind(cfg, store, row)?;
+                    e.insert(row.commit_sha.clone());
+                    row.commit_kind = promoted_kind.clone();
+                    kind_promotions.push((row.commit_sha.clone(), promoted_kind));
+                    touched_tickets.insert(row.ticket_id.clone());
+                }
             }
         }
     }
 
-    // Fetch raw commit metadata and prepare AST diffs (note: blob resolution persists outside TX).
+    // Fetch raw commit metadata, compute AST diffs outside TX (since blob caching uses its own TX).
     let raw_metas = fetch_commit_metadata_batch(&cfg.repo_root, &new_commit_shas)?;
     let mut prepared_commits = Vec::with_capacity(raw_metas.len());
 
     for meta in raw_metas {
-        let prepared = prepare_single_commit(cfg, store, meta, &mut active_patch_ids)?;
+        let prepared = prepare_single_commit(
+            cfg,
+            store,
+            meta,
+            &mut active_patch_ids,
+            &mut commit_patch_ids,
+        )?;
         touched_tickets.insert(prepared.ticket_id.clone());
         prepared_commits.push(prepared);
     }
 
     stats.new_commits = prepared_commits.len();
 
-    // Persist reachability updates, kind promotions, new commits/files/symbols, and updated refs atomically.
+    // Pre-load release branch membership and all release note blob texts OUTSIDE the SQLite transaction
+    // so the commit + ticket + fts_all + indexed_refs write transaction succeeds or rolls back as one unit.
+    release_ctx.ensure_loaded(&cfg.repo_root)?;
+    let release_blob_cache = preload_release_note_blobs(
+        cfg,
+        store,
+        &touched_tickets,
+        &prepared_commits,
+        &newly_reactivated,
+    )?;
+
     {
         let tx = store.conn().unchecked_transaction()?;
 
@@ -459,17 +510,85 @@ pub fn sync_git_history(
             }
         }
 
+        for ticket_id in &touched_tickets {
+            reaggregate_ticket_in_tx(&tx, cfg, ticket_id, &release_ctx, &release_blob_cache)?;
+        }
+
         replace_indexed_refs(&tx, &current_refs)?;
         tx.commit()?;
     }
 
-    // Incrementally re-aggregate touched tickets and refresh `fts_all`.
-    for ticket_id in &touched_tickets {
-        reaggregate_ticket(cfg, store, ticket_id, &mut release_ctx)?;
-    }
-
     stats.touched_tickets = touched_tickets.len();
     Ok(stats)
+}
+
+fn preload_release_note_blobs(
+    cfg: &CompiledConfig,
+    store: &Store,
+    touched_tickets: &BTreeSet<String>,
+    prepared_commits: &[PreparedCommit],
+    newly_reactivated: &HashSet<String>,
+) -> Result<HashMap<(String, String), String>, GitIngestError> {
+    let mut cache = HashMap::new();
+    if cfg.release_notes_set.is_none() || touched_tickets.is_empty() {
+        return Ok(cache);
+    }
+
+    let mut candidate_files: Vec<(String, String)> = Vec::new();
+
+    for pc in prepared_commits {
+        if touched_tickets.contains(&pc.ticket_id) {
+            for f in &pc.files {
+                if f.is_release_note && f.change_type != "D" && !cfg.is_excluded(&f.new_path) {
+                    candidate_files.push((pc.meta.commit_sha.clone(), f.new_path.clone()));
+                }
+            }
+        }
+    }
+
+    let mut stmt = store.conn().prepare(
+        "SELECT cf.commit_sha, cf.file_path, cf.change_type, c.is_reachable
+         FROM commit_files cf
+         JOIN commits c ON c.commit_sha = cf.commit_sha
+         WHERE c.ticket_id = ?1",
+    )?;
+    for ticket_id in touched_tickets {
+        let rows = stmt
+            .query_map([ticket_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (sha, fpath, change_type, is_reach) in rows {
+            if (is_reach == 1 || newly_reactivated.contains(&sha))
+                && change_type != "D"
+                && !cfg.is_excluded(&fpath)
+                && cfg
+                    .release_notes_set
+                    .as_ref()
+                    .map(|s| s.is_match(&fpath))
+                    .unwrap_or(false)
+            {
+                candidate_files.push((sha, fpath));
+            }
+        }
+    }
+
+    for (sha, fpath) in candidate_files {
+        let key = (sha.clone(), fpath.clone());
+        if cache.contains_key(&key) {
+            continue;
+        }
+        if let Ok(bytes) = git_cat_file_blob(&cfg.repo_root, &format!("{sha}:{fpath}")) {
+            cache.insert(key, String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+
+    Ok(cache)
 }
 
 fn load_indexed_refs(store: &Store) -> Result<BTreeMap<String, String>, GitIngestError> {
@@ -486,7 +605,7 @@ fn load_indexed_refs(store: &Store) -> Result<BTreeMap<String, String>, GitInges
 }
 
 fn replace_indexed_refs(
-    conn: &rusqlite::Connection,
+    conn: &Connection,
     refs: &BTreeMap<String, String>,
 ) -> Result<(), rusqlite::Error> {
     conn.execute("DELETE FROM indexed_refs", [])?;
@@ -642,7 +761,7 @@ fn fetch_commit_metadata_batch(
             }
             let mut parts = rec.splitn(5, '\0');
             let Some(sha) = parts.next() else { continue };
-            let Some(author_date) = parts.next() else {
+            let Some(author_date_raw) = parts.next() else {
                 continue;
             };
             let Some(subject) = parts.next() else {
@@ -659,7 +778,7 @@ fn fetch_commit_metadata_batch(
 
             results.push(RawCommitMeta {
                 commit_sha: sha.trim().to_string(),
-                author_date: author_date.trim().to_string(),
+                author_date: normalize_author_date_utc(author_date_raw),
                 subject: subject.trim_end_matches(['\r', '\n']).to_string(),
                 body: body.trim_matches(['\r', '\n']).to_string(),
                 parents,
@@ -673,18 +792,45 @@ fn prepare_single_commit(
     cfg: &CompiledConfig,
     store: &Store,
     meta: RawCommitMeta,
-    active_patch_ids: &mut HashMap<String, String>,
+    active_patch_ids: &mut HashMap<(String, String), String>,
+    commit_patch_ids: &mut HashMap<String, String>,
 ) -> Result<PreparedCommit, GitIngestError> {
-    let patch_id = compute_commit_patch_id(&cfg.repo_root, &meta.commit_sha)?;
     let files = collect_commit_diff_files(cfg, &meta.commit_sha, meta.parents.len())?;
+    let patch_id = compute_commit_patch_id(&cfg.repo_root, &meta.commit_sha, &files, None)?;
 
     let pr_number = extract_pr_number(cfg, &meta.subject, &meta.body);
     let ticket_id = extract_ticket_id(cfg, &meta.subject, &meta.body, &pr_number, &meta.commit_sha);
 
-    let is_reapply = !patch_id.is_empty() && active_patch_ids.contains_key(&patch_id);
+    let patch_key = (ticket_id.clone(), patch_id.clone());
+    let is_reapply = !patch_id.is_empty() && active_patch_ids.contains_key(&patch_key);
+
+    let is_reverse_of_parent = if !is_reapply
+        && !files.is_empty()
+        && !is_revert_commit(&meta.subject, &meta.body)
+        && meta.parents.len() == 1
+    {
+        if let Some(parent_pid) = commit_patch_ids.get(&meta.parents[0]) {
+            if !parent_pid.is_empty() {
+                let rev_pid = compute_commit_patch_id(
+                    &cfg.repo_root,
+                    &meta.commit_sha,
+                    &files,
+                    Some(&meta.parents[0]),
+                )?;
+                !rev_pid.is_empty() && &rev_pid == parent_pid
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
     let commit_kind = if is_reapply {
         "reapply".to_string()
-    } else if is_revert_commit(&meta.subject, &meta.body) {
+    } else if is_revert_commit(&meta.subject, &meta.body) || is_reverse_of_parent {
         "revert".to_string()
     } else if !files.is_empty()
         && files
@@ -696,12 +842,14 @@ fn prepare_single_commit(
         "code".to_string()
     };
 
-    if !is_reapply && !patch_id.is_empty() {
-        active_patch_ids.insert(patch_id.clone(), meta.commit_sha.clone());
+    if !patch_id.is_empty() {
+        commit_patch_ids.insert(meta.commit_sha.clone(), patch_id.clone());
+        if !is_reapply {
+            active_patch_ids.insert(patch_key, meta.commit_sha.clone());
+        }
     }
 
-    // Extract symbol diffs for single-parent and root commits (skip clean multi-parent merge commits
-    // whose branch commits are already individually recorded, avoiding double-counting LOC).
+    // Extract symbol diffs for single-parent and root commits (skip clean multi-parent merge commits).
     let mut symbol_diffs = Vec::new();
     if meta.parents.len() <= 1 {
         let parent_rev = meta.parents.first().map(|s| s.as_str());
@@ -720,7 +868,6 @@ fn prepare_single_commit(
         }
     }
 
-    // Deduplicate on (file_path, symbol_qname) just in case overloads produce the same qname.
     let mut deduped: BTreeMap<(String, String), SymbolDiffEntry> = BTreeMap::new();
     for entry in symbol_diffs {
         let key = (entry.file_path.clone(), entry.symbol_qname.clone());
@@ -764,19 +911,51 @@ fn prepare_single_commit(
     })
 }
 
-fn compute_commit_patch_id(repo_root: &Path, commit_sha: &str) -> Result<String, GitIngestError> {
-    let diff_out = Command::new("git")
-        .args(["-C", &repo_root.to_string_lossy()])
-        .args(["diff-tree", "--no-commit-id", "-p", "--root", commit_sha])
-        .output()
-        .map_err(|e| GitIngestError::Git(format!("failed to invoke git diff-tree -p: {e}")))?;
-    if !diff_out.status.success() {
-        return Err(GitIngestError::Git(format!(
-            "git diff-tree -p {commit_sha} failed: {}",
-            String::from_utf8_lossy(&diff_out.stderr)
-        )));
+fn compute_commit_patch_id(
+    repo_root: &Path,
+    commit_sha: &str,
+    files: &[DiffFileEntry],
+    reverse_to_parent: Option<&str>,
+) -> Result<String, GitIngestError> {
+    if files.is_empty() {
+        return Ok(String::new());
     }
-    if diff_out.stdout.is_empty() {
+
+    let mut pathspecs: BTreeSet<String> = BTreeSet::new();
+    for f in files {
+        pathspecs.insert(f.new_path.clone());
+        if let Some(ref old_p) = f.old_path {
+            pathspecs.insert(old_p.clone());
+        }
+    }
+    let ordered_paths: Vec<String> = pathspecs.into_iter().collect();
+
+    let mut combined_diff = Vec::new();
+    for chunk in ordered_paths.chunks(300) {
+        let mut cmd = Command::new("git");
+        cmd.args(["-C", &repo_root.to_string_lossy()]);
+        if let Some(parent_sha) = reverse_to_parent {
+            cmd.args(["diff", "-p", commit_sha, parent_sha]);
+        } else {
+            cmd.args(["diff-tree", "--no-commit-id", "-p", "--root", commit_sha]);
+        }
+        cmd.arg("--");
+        for p in chunk {
+            cmd.arg(p);
+        }
+        let diff_out = cmd
+            .output()
+            .map_err(|e| GitIngestError::Git(format!("failed to invoke git diff-tree -p: {e}")))?;
+        if !diff_out.status.success() {
+            return Err(GitIngestError::Git(format!(
+                "git diff -p {commit_sha} failed: {}",
+                String::from_utf8_lossy(&diff_out.stderr)
+            )));
+        }
+        combined_diff.extend_from_slice(&diff_out.stdout);
+    }
+
+    if combined_diff.is_empty() {
         return Ok(String::new());
     }
 
@@ -791,7 +970,7 @@ fn compute_commit_patch_id(repo_root: &Path, commit_sha: &str) -> Result<String,
 
     if let Some(mut stdin) = patch_child.stdin.take() {
         stdin
-            .write_all(&diff_out.stdout)
+            .write_all(&combined_diff)
             .map_err(|e| GitIngestError::Git(format!("failed writing to git patch-id: {e}")))?;
     }
 
@@ -814,6 +993,10 @@ fn compute_commit_patch_id(repo_root: &Path, commit_sha: &str) -> Result<String,
         .to_string())
 }
 
+fn is_regular_file_mode(mode: &str) -> bool {
+    matches!(mode.trim(), "100644" | "100755")
+}
+
 fn collect_commit_diff_files(
     cfg: &CompiledConfig,
     commit_sha: &str,
@@ -828,7 +1011,7 @@ fn collect_commit_diff_files(
             "-r",
             "--first-parent",
             "-M",
-            "--name-status",
+            "--raw",
             "-z",
             commit_sha,
         ]);
@@ -839,18 +1022,18 @@ fn collect_commit_diff_files(
             "-r",
             "--root",
             "-M",
-            "--name-status",
+            "--raw",
             "-z",
             commit_sha,
         ]);
     }
 
-    let out = cmd.output().map_err(|e| {
-        GitIngestError::Git(format!("failed to run git diff-tree --name-status: {e}"))
-    })?;
+    let out = cmd
+        .output()
+        .map_err(|e| GitIngestError::Git(format!("failed to run git diff-tree --raw: {e}")))?;
     if !out.status.success() {
         return Err(GitIngestError::Git(format!(
-            "git diff-tree --name-status {commit_sha} failed: {}",
+            "git diff-tree --raw {commit_sha} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         )));
     }
@@ -867,29 +1050,46 @@ fn collect_commit_diff_files(
     let mut i = 0usize;
 
     while i < tokens.len() {
-        let status_raw = &tokens[i];
-        let kind_char = status_raw.chars().next().unwrap_or('M');
+        let header = &tokens[i];
         i += 1;
+        let parts: Vec<&str> = header.trim_start_matches(':').split_whitespace().collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let old_mode = parts[0];
+        let new_mode = parts[1];
+        let status_raw = parts[4];
+        let kind_char = status_raw.chars().next().unwrap_or('M');
+        let old_reg = is_regular_file_mode(old_mode);
+        let new_reg = is_regular_file_mode(new_mode);
 
         match kind_char {
             'R' | 'C' => {
                 if i + 1 >= tokens.len() {
                     break;
                 }
-                let old_norm = normalize_rel_path(&tokens[i]);
-                let new_norm = normalize_rel_path(&tokens[i + 1]);
+                let raw_old = &tokens[i];
+                let raw_new = &tokens[i + 1];
                 i += 2;
 
-                let old_excl = cfg.is_excluded(&old_norm);
-                let new_excl = cfg.is_excluded(&new_norm);
-                if old_excl && new_excl {
+                if !old_reg && !new_reg {
+                    continue;
+                }
+                let old_san = sanitize_repo_rel_path(raw_old);
+                let new_san = sanitize_repo_rel_path(raw_new);
+                let old_norm = old_san.unwrap_or_default();
+                let new_norm = new_san.unwrap_or_default();
+
+                let old_usable = old_reg && !old_norm.is_empty() && !cfg.is_excluded(&old_norm);
+                let new_usable = new_reg && !new_norm.is_empty() && !cfg.is_excluded(&new_norm);
+                if !old_usable && !new_usable {
                     continue;
                 }
 
                 if kind_char == 'R' {
-                    if old_excl && !new_excl {
+                    if !old_usable && new_usable {
                         push_diff_entry(cfg, &mut entries, &mut seen_paths, "A", None, new_norm);
-                    } else if !old_excl && new_excl {
+                    } else if old_usable && !new_usable {
                         push_diff_entry(
                             cfg,
                             &mut entries,
@@ -908,12 +1108,8 @@ fn collect_commit_diff_files(
                             new_norm,
                         );
                     }
-                } else {
-                    // Copy ('C') into new_norm
-                    if new_excl {
-                        continue;
-                    }
-                    let old_opt = if old_excl { None } else { Some(old_norm) };
+                } else if new_usable {
+                    let old_opt = if old_usable { Some(old_norm) } else { None };
                     push_diff_entry(cfg, &mut entries, &mut seen_paths, "A", old_opt, new_norm);
                 }
             }
@@ -921,19 +1117,33 @@ fn collect_commit_diff_files(
                 if i >= tokens.len() {
                     break;
                 }
-                let path_norm = normalize_rel_path(&tokens[i]);
+                let raw_path = &tokens[i];
                 i += 1;
 
+                // Skip pure gitlink (`160000`) / symlink (`120000`) entries.
+                if !old_reg && !new_reg {
+                    continue;
+                }
+                let Some(path_norm) = sanitize_repo_rel_path(raw_path) else {
+                    continue;
+                };
                 if path_norm.is_empty() || cfg.is_excluded(&path_norm) {
                     continue;
                 }
-                let change_type = match kind_char {
-                    'A' => "A",
-                    'D' => "D",
-                    'T' => "T",
-                    _ => "M",
+
+                let effective_type = if !old_reg && new_reg {
+                    "A"
+                } else if old_reg && !new_reg {
+                    "D"
+                } else {
+                    match kind_char {
+                        'A' => "A",
+                        'D' => "D",
+                        'T' => "T",
+                        _ => "M",
+                    }
                 };
-                let old_opt = if change_type == "A" {
+                let old_opt = if effective_type == "A" {
                     None
                 } else {
                     Some(path_norm.clone())
@@ -942,7 +1152,7 @@ fn collect_commit_diff_files(
                     cfg,
                     &mut entries,
                     &mut seen_paths,
-                    change_type,
+                    effective_type,
                     old_opt,
                     path_norm,
                 );
@@ -977,6 +1187,7 @@ fn push_diff_entry(
         old_path,
         new_path,
         is_sql_doc,
+        is_release_note,
     });
 }
 
@@ -999,9 +1210,12 @@ fn diff_file_symbols(
         None
     };
 
-    if let (Some(old_p), Some(new_p)) = (&old_parsed, &new_parsed) {
-        if old_p.blob_sha == new_p.blob_sha {
-            return Ok(Vec::new());
+    let is_file_rename = file.change_type == "R";
+    if !is_file_rename {
+        if let (Some(old_p), Some(new_p)) = (&old_parsed, &new_parsed) {
+            if old_p.blob_sha == new_p.blob_sha {
+                return Ok(Vec::new());
+            }
         }
     }
 
@@ -1044,7 +1258,6 @@ fn diff_file_symbols(
         }
     };
 
-    let is_file_rename = file.change_type == "R";
     let mut results = Vec::new();
     let mut pure_added: Vec<&BlobSymbol> = Vec::new();
     let mut pure_deleted: Vec<&BlobSymbol> = Vec::new();
@@ -1160,6 +1373,7 @@ fn diff_file_symbols(
         }
     }
 
+    let del_file_path = file.old_path.as_deref().unwrap_or(&file.new_path);
     for (del_idx, old_sym) in pure_deleted.into_iter().enumerate() {
         if matched_del_idx.contains(&del_idx) {
             continue;
@@ -1169,7 +1383,7 @@ fn diff_file_symbols(
         let deleted = count_effective_lines(&slice) as i64;
         if deleted > 0 || old_sym.kind == SymbolKind::Callable {
             results.push(SymbolDiffEntry {
-                file_path: file.new_path.clone(),
+                file_path: del_file_path.to_string(),
                 symbol_qname: old_sym.symbol_qname.clone(),
                 symbol_name: old_sym.symbol_name.clone(),
                 change_kind: "del",
@@ -1197,7 +1411,6 @@ fn eligible_symbol_for_diff(sym: &BlobSymbol, parsed: Option<&ParsedBlob>) -> bo
     if !has_child_callable {
         return true;
     }
-    // Container with child Callables is still eligible if its non-callable span has extra lines (fields, etc.).
     let total_lines = (sym.end_line - sym.start_line + 1).max(0);
     let child_lines: i64 = p
         .symbols
@@ -1419,13 +1632,12 @@ impl ReleaseBranchContext {
 
         for (ref_name, tip_sha) in current_refs {
             let candidates = ref_name_candidates(ref_name);
-            let mut matched_idx = None;
-            for pat in &patterns {
-                if candidates.iter().any(|c| pat.matcher.is_match(c)) {
-                    matched_idx = Some(pat.priority_idx);
-                    break;
-                }
-            }
+            // Later entries in `release_branches` take higher priority (SPEC §3).
+            let matched_idx = patterns
+                .iter()
+                .rev()
+                .find(|pat| candidates.iter().any(|c| pat.matcher.is_match(c)))
+                .map(|pat| pat.priority_idx);
             let Some(priority_idx) = matched_idx else {
                 continue;
             };
@@ -1466,9 +1678,10 @@ impl ReleaseBranchContext {
             });
         }
 
+        // Order descending by priority_idx so higher-priority overwriting branches come first.
         release_refs.sort_by(|a, b| {
-            a.priority_idx
-                .cmp(&b.priority_idx)
+            b.priority_idx
+                .cmp(&a.priority_idx)
                 .then_with(|| a.target_label.cmp(&b.target_label))
         });
 
@@ -1569,13 +1782,14 @@ fn clean_summary_excerpt(raw: &str, max_chars: usize) -> String {
     truncate_chars(&lines.join(" "), max_chars)
 }
 
-fn reaggregate_ticket(
+fn reaggregate_ticket_in_tx(
+    conn: &Connection,
     cfg: &CompiledConfig,
-    store: &Store,
     ticket_id: &str,
-    release_ctx: &mut ReleaseBranchContext,
+    release_ctx: &ReleaseBranchContext,
+    release_blob_cache: &HashMap<(String, String), String>,
 ) -> Result<(), GitIngestError> {
-    let mut stmt = store.conn().prepare(
+    let mut stmt = conn.prepare(
         "SELECT commit_sha, author_date, subject, body, pr_number, commit_kind
          FROM commits
          WHERE ticket_id = ?1 AND is_reachable = 1
@@ -1595,17 +1809,13 @@ fn reaggregate_ticket(
         .collect::<Result<Vec<_>, _>>()?;
 
     if commits.is_empty() {
-        let tx = store.conn().unchecked_transaction()?;
-        tx.execute("DELETE FROM tickets WHERE ticket_id = ?1", [ticket_id])?;
-        tx.execute(
+        conn.execute("DELETE FROM tickets WHERE ticket_id = ?1", [ticket_id])?;
+        conn.execute(
             "DELETE FROM fts_all WHERE entity_kind = 'ticket' AND entity_id = ?1",
             [ticket_id],
         )?;
-        tx.commit()?;
         return Ok(());
     }
-
-    release_ctx.ensure_loaded(&cfg.repo_root)?;
 
     let first_date = commits.first().map(|c| c.1.clone()).unwrap_or_default();
     let last_date = commits.last().map(|c| c.1.clone()).unwrap_or_default();
@@ -1615,7 +1825,6 @@ fn reaggregate_ticket(
     let mut pr_set: BTreeSet<String> = BTreeSet::new();
     let mut parent_ticket_id: Option<String> = None;
 
-    // Select representative subject: prefer earliest non-revert, non-reapply commit; else first commit.
     let rep_subject_raw = commits
         .iter()
         .find(|c| c.5 != "revert" && c.5 != "reapply")
@@ -1630,11 +1839,15 @@ fn reaggregate_ticket(
     };
 
     let mut branch_targets_map: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
-    let mut release_note_bodies: Vec<(bool, usize, String, String)> = Vec::new();
-    let mut fallback_bodies: Vec<(usize, String, String)> = Vec::new();
+    let mut release_note_bodies: Vec<(bool, Option<usize>, String, String)> = Vec::new();
+    let mut fallback_bodies: Vec<(Option<usize>, String, String)> = Vec::new();
 
     let mut file_paths: BTreeSet<String> = BTreeSet::new();
     let mut release_doc_texts: Vec<String> = Vec::new();
+
+    let mut f_stmt = conn.prepare(
+        "SELECT file_path, change_type, is_sql_doc FROM commit_files WHERE commit_sha = ?1 ORDER BY file_path ASC",
+    )?;
 
     for (sha, author_date, subject, body, pr_num, kind) in &commits {
         if kind == "code" {
@@ -1651,10 +1864,11 @@ fn reaggregate_ticket(
             parent_ticket_id = extract_parent_ticket_id(cfg, subject, body);
         }
 
-        let mut min_prio = usize::MAX;
+        // Higher index in `release_branches` overwrites earlier branches (`Option<usize>::max`).
+        let mut max_prio: Option<usize> = None;
         if let Some(memberships) = release_ctx.commit_membership.get(sha) {
             for (prio, label) in memberships {
-                min_prio = min_prio.min(*prio);
+                max_prio = Some(max_prio.map(|m| m.max(*prio)).unwrap_or(*prio));
                 branch_targets_map
                     .entry(*prio)
                     .or_default()
@@ -1663,13 +1877,9 @@ fn reaggregate_ticket(
         }
 
         if !body.trim().is_empty() && kind != "revert" {
-            fallback_bodies.push((min_prio, author_date.clone(), body.clone()));
+            fallback_bodies.push((max_prio, author_date.clone(), body.clone()));
         }
 
-        // Gather changed files (and release note contents) for this commit.
-        let mut f_stmt = store.conn().prepare(
-            "SELECT file_path, change_type, is_sql_doc FROM commit_files WHERE commit_sha = ?1 ORDER BY file_path ASC",
-        )?;
         let c_files = f_stmt
             .query_map([sha], |r| {
                 Ok((
@@ -1692,18 +1902,17 @@ fn reaggregate_ticket(
                 .map(|s| s.is_match(&fpath))
                 .unwrap_or(false);
             if matches_release_glob && change_type != "D" {
-                if let Ok(bytes) = git_cat_file_blob(&cfg.repo_root, &format!("{sha}:{fpath}")) {
-                    let content = String::from_utf8_lossy(&bytes).into_owned();
-                    let excerpt = clean_summary_excerpt(&content, 300);
+                if let Some(content) = release_blob_cache.get(&(sha.clone(), fpath.clone())) {
+                    let excerpt = clean_summary_excerpt(content, 300);
                     if !excerpt.is_empty() {
                         release_note_bodies.push((
                             !is_sql_doc,
-                            min_prio,
+                            max_prio,
                             author_date.clone(),
                             excerpt,
                         ));
                     }
-                    let body_snippet = truncate_chars(&content, 2000);
+                    let body_snippet = truncate_chars(content, 2000);
                     if !body_snippet.is_empty() {
                         release_doc_texts.push(body_snippet);
                     }
@@ -1712,28 +1921,28 @@ fn reaggregate_ticket(
         }
     }
 
-    // Priority sort for summary selection:
+    // Priority sort (SPEC §3):
     // 1. Non-SQL release note > SQL release note
-    // 2. Lowest branch priority index (earliest in `release_branches`)
-    // 3. Newest author_date
+    // 2. Highest priority index in `release_branches` (`Some(later)` > `Some(earlier)` > `None`)
+    // 3. Newest author_date (UTC Z)
     let summary = if !release_note_bodies.is_empty() {
         release_note_bodies.sort_by(|a, b| {
             b.0.cmp(&a.0)
-                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| b.2.cmp(&a.2))
         });
         release_note_bodies[0].3.clone()
     } else if !fallback_bodies.is_empty() {
-        fallback_bodies.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        fallback_bodies.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         clean_summary_excerpt(&fallback_bodies[0].2, 300)
     } else {
         String::new()
     };
 
-    // Release branch target labels ordered by `release_branches` priority.
+    // List release branch target labels starting from highest-priority overwriting branch.
     let mut release_targets_vec = Vec::new();
     let mut seen_labels = HashSet::new();
-    for (_prio, labels) in branch_targets_map {
+    for (_prio, labels) in branch_targets_map.into_iter().rev() {
         for label in labels {
             if seen_labels.insert(label.clone()) {
                 release_targets_vec.push(label);
@@ -1748,8 +1957,7 @@ fn reaggregate_ticket(
         0i64
     };
 
-    // Aggregate effective LOC across reachable commits, excluding cherry-pick `reapply` commits.
-    let total_effective_loc: i64 = store.conn().query_row(
+    let total_effective_loc: i64 = conn.query_row(
         "SELECT COALESCE(SUM(cs.added_lines + cs.deleted_lines), 0)
          FROM commit_symbols cs
          JOIN commits c ON c.commit_sha = cs.commit_sha
@@ -1758,8 +1966,7 @@ fn reaggregate_ticket(
         |r| r.get(0),
     )?;
 
-    // Gather changed symbols across reachable commits for search indexing.
-    let mut sym_stmt = store.conn().prepare(
+    let mut sym_stmt = conn.prepare(
         "SELECT DISTINCT cs.symbol_qname, cs.symbol_name
          FROM commit_symbols cs
          JOIN commits c ON c.commit_sha = cs.commit_sha
@@ -1781,7 +1988,6 @@ fn reaggregate_ticket(
     }
     let symbols_text = symbol_tokens.into_iter().collect::<Vec<_>>().join(" ");
 
-    // Build bounded search_body.
     let mut body_parts = Vec::new();
     for (_sha, _date, subject, body, _pr, _kind) in &commits {
         if !subject.is_empty() {
@@ -1814,8 +2020,7 @@ fn reaggregate_ticket(
     }
     let alias_text = alias_parts.join(" ");
 
-    let tx = store.conn().unchecked_transaction()?;
-    tx.execute(
+    conn.execute(
         "INSERT INTO tickets
          (ticket_id, is_synthetic, title, summary, search_body, parent_ticket_id, release_targets, pr_numbers, first_date, last_date, code_commit_count, other_commit_count, total_effective_loc)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
@@ -1849,25 +2054,27 @@ fn reaggregate_ticket(
         ],
     )?;
 
-    tx.execute(
+    conn.execute(
         "DELETE FROM fts_all WHERE entity_kind = 'ticket' AND entity_id = ?1",
         [ticket_id],
     )?;
-    store.insert_fts_row(&FtsEntry {
-        entity_kind: "ticket",
-        entity_id: ticket_id,
-        title: &title,
-        alias: &alias_text,
-        summary: &summary,
-        symbol: &symbols_text,
-        body: &search_body,
-    })?;
-    tx.commit()?;
+    insert_fts_row_on_conn(
+        conn,
+        &FtsEntry {
+            entity_kind: "ticket",
+            entity_id: ticket_id,
+            title: &title,
+            alias: &alias_text,
+            summary: &summary,
+            symbol: &symbols_text,
+            body: &search_body,
+        },
+    )?;
 
     Ok(())
 }
 
-/// Also used for validating comment/whitespace invariance in AST diffing tests or helpers.
+/// Helper for validating comment/whitespace invariance in AST diffing tests or callers.
 pub fn has_effective_changes(old_slice: &str, new_slice: &str) -> bool {
     effective_normalized_lines(old_slice) != effective_normalized_lines(new_slice)
 }

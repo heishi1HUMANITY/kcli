@@ -543,7 +543,7 @@ fn test_git_ingest_skip_ff_rebase_branch_delete_cherry_pick_revert_overflow_and_
 exclude = ["vendor/**", "secrets/**"]
 
 [history]
-release_branches = ["release/*", "main"]
+release_branches = ["main", "release/*"]
 release_notes_glob = "docs/releases/**"
 doc_only_globs = ["docs/**", "**/*.md"]
 "#,
@@ -921,7 +921,8 @@ doc_only_globs = ["docs/**", "**/*.md"]
         .unwrap();
     assert_eq!(ephem_restored_cnt, 1);
 
-    // Also verify `release_branches` priority (`release/*` beats `main` per config order `["release/*", "main"]`)
+    // Verify `release_branches` later-wins priority: `release/*` (index 1) beats `main` (index 0) under `["main", "release/*"]`,
+    // INCLUDING when `release/v2.0` branches off a `main` commit (both divergent draft and descendant override).
     let base_before_release = git(root, &["rev-parse", "HEAD"]);
     write_file(
         root,
@@ -957,7 +958,7 @@ doc_only_globs = ["docs/**", "**/*.md"]
             "-m",
             "PROJ-30 Production release notes & verify SQL",
         ],
-        "2026-01-11T09:00:00Z", // Older timestamp than main, yet higher branch priority!
+        "2026-01-11T09:00:00Z", // Older timestamp than main, yet higher (later-listed) branch priority!
     );
     let c_rel = git(root, &["rev-parse", "HEAD"]);
 
@@ -1001,4 +1002,443 @@ doc_only_globs = ["docs/**", "**/*.md"]
         .unwrap();
     assert_eq!(rel_targets_after, "main");
     assert!(summary_after.contains("Main branch draft note"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_worktree_traversal_and_symlink_confinement() {
+    use std::os::unix::fs::symlink;
+
+    let dir = init_git_repo("main");
+    let root = dir.path();
+    let outside_dir = tempfile::tempdir().expect("outside tempdir");
+    write_file(outside_dir.path(), "outside.rs", "pub fn leak() {}\n");
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[paths]
+exclude = ["secrets/**"]
+"#,
+    );
+    write_file(root, "src/app.rs", "pub fn ok() {}\n");
+    write_file(root, "secrets/key.rs", "pub fn secret() {}\n");
+
+    symlink("../secrets", root.join("src/link_dir")).expect("symlink to secrets");
+    symlink("../secrets/key.rs", root.join("src/leaf_link.rs")).expect("leaf symlink");
+    symlink(
+        outside_dir.path().join("outside.rs"),
+        root.join("src/ext.rs"),
+    )
+    .expect("symlink outside repo");
+
+    git(root, &["add", "kcli.toml", "src/app.rs"]);
+    git(root, &["commit", "-m", "SAFE-1 confinement baseline"]);
+
+    let cfg = CompiledConfig::load_for_repo_root(root).expect("config");
+    let store = Store::open_rw(&cfg.index_path()).expect("store");
+
+    assert!(resolve_worktree_file(&cfg, &store, "src/app.rs")
+        .unwrap()
+        .is_some());
+    assert!(resolve_worktree_file(&cfg, &store, "src/../secrets/key.rs")
+        .unwrap()
+        .is_none());
+    assert!(
+        resolve_file_at_ref(&cfg, &store, "src/../secrets/key.rs", None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(resolve_worktree_file(&cfg, &store, "../outside.rs")
+        .unwrap()
+        .is_none());
+    assert!(resolve_worktree_file(&cfg, &store, "/etc/hosts")
+        .unwrap()
+        .is_none());
+    assert!(resolve_worktree_file(&cfg, &store, "src/link_dir/key.rs")
+        .unwrap()
+        .is_none());
+    assert!(resolve_worktree_file(&cfg, &store, "src/leaf_link.rs")
+        .unwrap()
+        .is_none());
+    assert!(resolve_worktree_file(&cfg, &store, "src/ext.rs")
+        .unwrap()
+        .is_none());
+
+    assert!(cfg.is_excluded("src/../secrets/key.rs"));
+    assert!(cfg.is_excluded("../outside.rs"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_git_submodule_and_symlink_skipped_safely() {
+    use std::os::unix::fs::symlink;
+
+    let sub_dir = init_git_repo("main");
+    write_file(sub_dir.path(), "mod.rs", "pub fn sub() {}\n");
+    git(sub_dir.path(), &["add", "mod.rs"]);
+    git(sub_dir.path(), &["commit", "-m", "Submodule base"]);
+    let sub_sha = git(sub_dir.path(), &["rev-parse", "HEAD"]);
+
+    let dir = init_git_repo("main");
+    let root = dir.path();
+    write_file(
+        root,
+        "src/real.rs",
+        "pub fn real_fn() {\n    let x = 1;\n}\n",
+    );
+    symlink("real.rs", root.join("src/sym_link.rs")).expect("tracked symlink");
+    git(root, &["add", "src/real.rs", "src/sym_link.rs"]);
+    git(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub_sha},deps/submod"),
+        ],
+    );
+    git(root, &["commit", "-m", "SUB-1 Track submodule and symlink"]);
+
+    let cfg = CompiledConfig::load_for_repo_root(root).expect("config");
+    let store = Store::open_rw(&cfg.index_path()).expect("store");
+
+    let stats = sync_git_history(&cfg, &store).expect("git sync must not crash on 160000/120000");
+    assert_eq!(stats.new_commits, 1);
+
+    let head_files = list_files_at_ref(&cfg, Some("HEAD")).expect("ls-tree regular files");
+    assert_eq!(head_files, vec!["src/real.rs".to_string()]);
+    assert!(
+        resolve_file_at_ref(&cfg, &store, "deps/submod", Some("HEAD"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        resolve_file_at_ref(&cfg, &store, "src/sym_link.rs", Some("HEAD"))
+            .unwrap()
+            .is_none()
+    );
+
+    let cf_count: i64 = store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM commit_files WHERE file_path IN ('deps/submod', 'src/sym_link.rs')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cf_count, 0);
+}
+
+#[test]
+fn test_lexical_modifiers_allman_pointers_typedef_decorator_and_doc_lines() {
+    let kt_src = r#"public class KotlinSvc
+{
+    private override fun runJob()
+    {
+        do_work()
+    }
+}
+"#;
+    let p_kt = parse_source_in_memory("svc/KotlinSvc.kt", kt_src.as_bytes());
+    let cls = p_kt
+        .symbols
+        .iter()
+        .find(|s| s.symbol_qname == "KotlinSvc")
+        .expect("KotlinSvc container");
+    assert_eq!((cls.start_line, cls.end_line), (1, 7));
+    let m = p_kt
+        .symbols
+        .iter()
+        .find(|s| s.symbol_qname == "KotlinSvc.runJob")
+        .expect("KotlinSvc.runJob method");
+    assert_eq!((m.start_line, m.end_line), (3, 6));
+
+    // Pointer dereference `*ptr = 1;` must NOT be treated as a comment line
+    let (add_p, del_p) = compute_effective_diff_counts(
+        "void f(int *ptr) {\n    *ptr = 1;\n}\n",
+        "void f(int *ptr) {\n    *ptr = 2;\n}\n",
+    );
+    assert_eq!((add_p, del_p), (1, 1));
+
+    // C typedef extraction
+    let c_src = "typedef struct { int id; } UserRecord;\n";
+    let p_c = parse_source_in_memory("include/user.h", c_src.as_bytes());
+    assert!(p_c
+        .symbols
+        .iter()
+        .any(|s| s.symbol_qname == "UserRecord" && s.kind == SymbolKind::Value));
+
+    // Python decorated def must mark inner `name` with is_definition = true
+    let py_src =
+        "@route('/pay')\n@auth_required\ndef process_payment(req):\n    return handle_req(req)\n";
+    let p_py = parse_source_in_memory("app/pay.py", py_src.as_bytes());
+    let py_def = p_py
+        .refs
+        .iter()
+        .find(|r| r.target_name == "process_payment" && r.is_definition);
+    assert!(
+        py_def.is_some(),
+        "expected is_definition=true for decorated def: {:?}",
+        p_py.refs
+    );
+
+    // Single-line class + method prefers Callable enclosing scope
+    let ts_one_line = "class SingleLine { act() { trigger_event(); } }\n";
+    let p_ts = parse_source_in_memory("web/one.ts", ts_one_line.as_bytes());
+    let r_call = p_ts
+        .refs
+        .iter()
+        .find(|r| r.target_name == "trigger_event")
+        .expect("trigger_event ref");
+    assert_eq!(r_call.enclosing_qname, "SingleLine.act");
+
+    // Trailing inline block comment after code must NOT inflate doc_start_line
+    let doc_src = "int prev = 1; /* trailing note */\nvoid target_fn() {}\n";
+    let p_doc = parse_source_in_memory("src/doc.c", doc_src.as_bytes());
+    let tfn = p_doc
+        .symbols
+        .iter()
+        .find(|s| s.symbol_qname == "target_fn")
+        .expect("target_fn");
+    assert_eq!(tfn.doc_start_line, 2);
+}
+
+#[test]
+fn test_git_rebase_amend_utc_dates_ticket_scoped_reapply_r100_rename_and_symrefs() {
+    let dir = init_git_repo("main");
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[paths]
+exclude = ["vendor/**"]
+"#,
+    );
+    write_file(
+        root,
+        "src/core.rs",
+        "pub fn alpha() -> i32 {\n    let a = 1;\n    a + 2\n}\n",
+    );
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-40 Base on main"],
+        "2026-02-01T01:00:00Z",
+    );
+    let c_main_base = git(root, &["rev-parse", "HEAD"]);
+
+    // Mixed timezone commits on PROJ-41:
+    // Commit 1 at 15:00+09:00 = 06:00Z; Commit 2 at 00:00-08:00 = 08:00Z
+    write_file(root, "src/tz1.rs", "pub fn tz1() -> i32 {\n    1\n}\n");
+    git(root, &["add", "src/tz1.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-41 TZ Tokyo"],
+        "2026-02-01T15:00:00+09:00",
+    );
+
+    write_file(root, "src/tz2.rs", "pub fn tz2() -> i32 {\n    2\n}\n");
+    git(root, &["add", "src/tz2.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-41 TZ PST"],
+        "2026-02-01T00:00:00-08:00",
+    );
+
+    // Ticket-scoped reapply test + silent reverse revert test
+    write_file(
+        root,
+        "src/shared.rs",
+        "pub fn shared_logic(x: i32) -> i32 {\n    let y = x * 2;\n    y + 1\n}\n",
+    );
+    git(root, &["add", "src/shared.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-50 Original commit"],
+        "2026-02-01T09:00:00Z",
+    );
+    let c_shared = git(root, &["rev-parse", "HEAD"]);
+
+    // Silent reverse commit with custom message (parent is c_shared)
+    write_file(
+        root,
+        "src/silent.rs",
+        "pub fn rev_me() -> i32 {\n    let k = 7;\n    k\n}\n",
+    );
+    git(root, &["add", "src/silent.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-52 Add silent target"],
+        "2026-02-01T10:00:00Z",
+    );
+
+    git(root, &["rm", "src/silent.rs"]);
+    git_with_date(
+        root,
+        &[
+            "commit",
+            "-m",
+            "PROJ-52 Clean rollback without Revert prefix",
+        ],
+        "2026-02-01T11:00:00Z",
+    );
+    let c_silent_rev = git(root, &["rev-parse", "HEAD"]);
+
+    // Pure R100 file rename
+    git(root, &["mv", "src/tz1.rs", "src/tz1_moved.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-53 Pure file rename"],
+        "2026-02-01T12:00:00Z",
+    );
+    let c_r100 = git(root, &["rev-parse", "HEAD"]);
+
+    // Create a symbolic ref `refs/remotes/origin/HEAD` pointing to `refs/remotes/origin/main`
+    git(
+        root,
+        &["update-ref", "refs/remotes/origin/main", &c_main_base],
+    );
+    git(
+        root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+
+    // Feature branch before rebase / amend
+    git(root, &["checkout", "-b", "feat/rebase-me", &c_main_base]);
+    write_file(
+        root,
+        "src/feat.rs",
+        "pub fn feat_step() -> i32 {\n    10\n}\n",
+    );
+    git(root, &["add", "src/feat.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-60 Feature before amend"],
+        "2026-02-02T01:00:00Z",
+    );
+    let c_orig_feat = git(root, &["rev-parse", "HEAD"]);
+
+    // Cherry-pick `c_shared` onto feat/rebase-me with a DIFFERENT ticket ID PROJ-51 (should NOT become reapply)
+    git(root, &["cherry-pick", "--no-commit", &c_shared]);
+    git_with_date(
+        root,
+        &[
+            "commit",
+            "-m",
+            "PROJ-51 Independent ticket with identical patch",
+        ],
+        "2026-02-02T02:00:00Z",
+    );
+    let c_diff_ticket_pick = git(root, &["rev-parse", "HEAD"]);
+
+    let cfg = CompiledConfig::load_for_repo_root(root).expect("config");
+    let store = Store::open_rw(&cfg.index_path()).expect("store");
+    sync_git_history(&cfg, &store).expect("initial sync");
+
+    // Verify symbolic ref excluded from indexed refs and UTC normalization ordered correctly
+    let sym_cnt: i64 = store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM indexed_refs WHERE ref_name LIKE '%/HEAD'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sym_cnt, 0);
+
+    let (first_d, last_d): (String, String) = store
+        .conn()
+        .query_row(
+            "SELECT first_date, last_date FROM tickets WHERE ticket_id = 'PROJ-41'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (first_d.as_str(), last_d.as_str()),
+        ("2026-02-01T06:00:00Z", "2026-02-01T08:00:00Z")
+    );
+
+    // Verify silent reverse patch detected as revert, R100 rename detected as rename, and cross-ticket cherry-pick stays `code`
+    let silent_kind: String = store
+        .conn()
+        .query_row(
+            "SELECT commit_kind FROM commits WHERE commit_sha = ?1",
+            [&c_silent_rev],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(silent_kind, "revert");
+
+    let r100_kind: String = store
+        .conn()
+        .query_row(
+            "SELECT change_kind FROM commit_symbols WHERE commit_sha = ?1 AND symbol_qname = 'tz1'",
+            [&c_r100],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(r100_kind, "rename");
+
+    let (pick_kind, pick_loc): (String, i64) = store
+        .conn()
+        .query_row(
+            "SELECT (SELECT commit_kind FROM commits WHERE commit_sha = ?1),
+                    (SELECT total_effective_loc FROM tickets WHERE ticket_id = 'PROJ-51')",
+            [&c_diff_ticket_pick],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pick_kind, "code");
+    assert_eq!(pick_loc, 3);
+
+    // Real git rebase of feat/rebase-me onto current main (replacing c_orig_feat + c_diff_ticket_pick)
+    git_with_date(root, &["rebase", "main"], "2026-02-02T03:00:00Z");
+    let st_rebase = sync_git_history(&cfg, &store).expect("sync after real rebase");
+    assert!(st_rebase.unreachable_marked >= 2);
+
+    let orig_reach: i64 = store
+        .conn()
+        .query_row(
+            "SELECT is_reachable FROM commits WHERE commit_sha = ?1",
+            [&c_orig_feat],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(orig_reach, 0);
+
+    // Also test real `git commit --amend` on feat/rebase-me
+    let c_before_amend = git(root, &["rev-parse", "HEAD"]);
+    write_file(
+        root,
+        "src/amended.rs",
+        "pub fn amended() -> i32 {\n    9\n}\n",
+    );
+    git(root, &["add", "src/amended.rs"]);
+    git_with_date(
+        root,
+        &["commit", "--amend", "-m", "PROJ-51 Amended rebased commit"],
+        "2026-02-02T04:00:00Z",
+    );
+    let c_after_amend = git(root, &["rev-parse", "HEAD"]);
+    sync_git_history(&cfg, &store).expect("sync after amend");
+
+    let (old_amend_reach, new_amend_reach): (i64, i64) = store
+        .conn()
+        .query_row(
+            "SELECT (SELECT is_reachable FROM commits WHERE commit_sha = ?1),
+                    (SELECT is_reachable FROM commits WHERE commit_sha = ?2)",
+            [&c_before_amend, &c_after_amend],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((old_amend_reach, new_amend_reach), (0, 1));
 }

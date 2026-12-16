@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
@@ -11,7 +11,7 @@ use thiserror::Error;
 use tree_sitter::{Language, Node, Parser};
 use walkdir::WalkDir;
 
-use crate::config::{normalize_rel_path, CompiledConfig};
+use crate::config::{normalize_rel_path, sanitize_repo_rel_path, CompiledConfig};
 use crate::store::{Store, StoreError};
 
 pub const PARSER_VER: i64 = 1;
@@ -304,11 +304,7 @@ pub fn effective_normalized_lines(text: &str) -> Vec<String> {
                 continue;
             }
         }
-        if trimmed.starts_with("//")
-            || trimmed.starts_with('#')
-            || trimmed.starts_with("--")
-            || trimmed.starts_with('*')
-        {
+        if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
             continue;
         }
         if is_bracket_only_line(trimmed) {
@@ -490,18 +486,64 @@ fn persist_parsed_blob(store: &Store, parsed: &ParsedBlob) -> Result<(), CodeInt
     Ok(())
 }
 
+/// Verify and resolve a worktree-relative path without traversing `..` escapes, symlinks, or `[paths].exclude`.
+fn safe_resolve_worktree_path(cfg: &CompiledConfig, rel_path: &str) -> Option<(String, PathBuf)> {
+    if Path::new(rel_path).is_absolute() || rel_path.starts_with('/') || rel_path.starts_with('\\')
+    {
+        return None;
+    }
+    let norm = sanitize_repo_rel_path(rel_path)?;
+    if norm.is_empty() || cfg.is_excluded(&norm) {
+        return None;
+    }
+
+    let canonical_root = fs::canonicalize(&cfg.repo_root).ok()?;
+    let mut cur_full = cfg.repo_root.clone();
+    let mut cur_rel = String::new();
+    let components: Vec<&str> = norm.split('/').collect();
+
+    for (idx, comp) in components.iter().enumerate() {
+        cur_full.push(comp);
+        if !cur_rel.is_empty() {
+            cur_rel.push('/');
+        }
+        cur_rel.push_str(comp);
+        if cfg.is_excluded(&cur_rel) {
+            return None;
+        }
+        let meta = fs::symlink_metadata(&cur_full).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if idx + 1 == components.len() {
+            if !meta.is_file() {
+                return None;
+            }
+        } else if !meta.is_dir() {
+            return None;
+        }
+    }
+
+    let canonical_full = fs::canonicalize(&cur_full).ok()?;
+    let canonical_rel = canonical_full.strip_prefix(&canonical_root).ok()?;
+    let canonical_rel_str = sanitize_repo_rel_path(&canonical_rel.to_string_lossy())?;
+    if canonical_rel_str.is_empty() || cfg.is_excluded(&canonical_rel_str) {
+        return None;
+    }
+
+    Some((norm, cur_full))
+}
+
 /// Resolve a worktree file via `worktree_stat_cache` (zero re-parse when mtime & size match)
-/// or parse in-memory when dirty/unmodified-miss, strictly honoring `[paths].exclude`.
+/// or parse in-memory when dirty/unmodified-miss, strictly honoring `[paths].exclude` and confinement.
 pub fn resolve_worktree_file(
     cfg: &CompiledConfig,
     store: &Store,
     rel_path: &str,
 ) -> Result<Option<ParsedBlob>, CodeIntelError> {
-    let norm = normalize_rel_path(rel_path);
-    if norm.is_empty() || cfg.is_excluded(&norm) {
+    let Some((norm, full_path)) = safe_resolve_worktree_path(cfg, rel_path) else {
         return Ok(None);
-    }
-    let full_path = cfg.repo_root.join(&norm);
+    };
     let meta = match fs::symlink_metadata(&full_path) {
         Ok(m) if m.is_file() && !m.file_type().is_symlink() => m,
         _ => return Ok(None),
@@ -559,28 +601,19 @@ pub fn resolve_worktree_file(
     Ok(Some(parsed))
 }
 
-/// Resolve a file's parsed symbols/refs and optional source text at HEAD/worktree or a specific `--ref`.
+/// Resolve a file's parsed symbols/refs and optional source text at worktree or a specific `--ref`.
 pub fn resolve_file_at_ref(
     cfg: &CompiledConfig,
     store: &Store,
     rel_path: &str,
     git_ref: Option<&str>,
 ) -> Result<Option<(ParsedBlob, String)>, CodeIntelError> {
-    let norm = normalize_rel_path(rel_path);
-    if norm.is_empty() || cfg.is_excluded(&norm) {
-        return Ok(None);
-    }
-
     match git_ref {
         None => {
-            let full_path = cfg.repo_root.join(&norm);
-            let Ok(meta) = fs::symlink_metadata(&full_path) else {
+            let Some((_, full_path)) = safe_resolve_worktree_path(cfg, rel_path) else {
                 return Ok(None);
             };
-            if !meta.is_file() || meta.file_type().is_symlink() {
-                return Ok(None);
-            }
-            let Some(parsed) = resolve_worktree_file(cfg, store, &norm)? else {
+            let Some(parsed) = resolve_worktree_file(cfg, store, rel_path)? else {
                 return Ok(None);
             };
             let bytes = fs::read(&full_path).map_err(|source| CodeIntelError::Io {
@@ -591,6 +624,12 @@ pub fn resolve_file_at_ref(
             Ok(Some((parsed, text)))
         }
         Some(rev) => {
+            let Some(norm) = sanitize_repo_rel_path(rel_path) else {
+                return Ok(None);
+            };
+            if norm.is_empty() || cfg.is_excluded(&norm) {
+                return Ok(None);
+            }
             let Some(blob_sha) = git_resolve_tree_blob_sha(&cfg.repo_root, rev, &norm)? else {
                 return Ok(None);
             };
@@ -602,14 +641,16 @@ pub fn resolve_file_at_ref(
     }
 }
 
-/// Resolve symbols/refs for a file at an arbitrary Git ref without necessarily loading text when cached.
+/// Resolve symbols/refs for a file at an arbitrary Git ref without loading text when cached.
 pub fn resolve_git_blob_cached(
     cfg: &CompiledConfig,
     store: &Store,
     rel_path: &str,
     git_rev: &str,
 ) -> Result<Option<ParsedBlob>, CodeIntelError> {
-    let norm = normalize_rel_path(rel_path);
+    let Some(norm) = sanitize_repo_rel_path(rel_path) else {
+        return Ok(None);
+    };
     if norm.is_empty() || cfg.is_excluded(&norm) {
         return Ok(None);
     }
@@ -636,6 +677,9 @@ pub fn list_files_at_ref(
                     if entry.depth() == 0 {
                         return true;
                     }
+                    if entry.file_type().is_symlink() {
+                        return false;
+                    }
                     let name = entry.file_name().to_string_lossy();
                     if name == ".git" {
                         return false;
@@ -650,13 +694,14 @@ pub fn list_files_at_ref(
                     true
                 });
             for entry in walker.flatten() {
-                if !entry.file_type().is_file() {
+                if entry.file_type().is_symlink() || !entry.file_type().is_file() {
                     continue;
                 }
                 if let Ok(rel) = entry.path().strip_prefix(&cfg.repo_root) {
-                    let norm = normalize_rel_path(&rel.to_string_lossy());
-                    if !norm.is_empty() && !cfg.is_excluded(&norm) {
-                        files.push(norm);
+                    if let Some(norm) = sanitize_repo_rel_path(&rel.to_string_lossy()) {
+                        if !norm.is_empty() && !cfg.is_excluded(&norm) {
+                            files.push(norm);
+                        }
                     }
                 }
             }
@@ -666,7 +711,7 @@ pub fn list_files_at_ref(
         Some(rev) => {
             let out = Command::new("git")
                 .args(["-C", &cfg.repo_root.to_string_lossy()])
-                .args(["ls-tree", "-r", "-z", "--name-only", rev])
+                .args(["ls-tree", "-r", "-z", rev])
                 .output()
                 .map_err(|e| CodeIntelError::Git(format!("failed to invoke git ls-tree: {e}")))?;
             if !out.status.success() {
@@ -680,9 +725,21 @@ pub fn list_files_at_ref(
                 if chunk.is_empty() {
                     continue;
                 }
-                let norm = normalize_rel_path(&String::from_utf8_lossy(chunk));
-                if !norm.is_empty() && !cfg.is_excluded(&norm) {
-                    files.push(norm);
+                let entry = String::from_utf8_lossy(chunk);
+                let Some((meta, raw_path)) = entry.split_once('\t') else {
+                    continue;
+                };
+                let mut meta_parts = meta.split_whitespace();
+                let mode = meta_parts.next().unwrap_or("");
+                let obj_type = meta_parts.next().unwrap_or("");
+                // Keep only regular tracked files (skip 160000 gitlinks/submodules and 120000 symlinks)
+                if obj_type != "blob" || (mode != "100644" && mode != "100755") {
+                    continue;
+                }
+                if let Some(norm) = sanitize_repo_rel_path(raw_path) {
+                    if !norm.is_empty() && !cfg.is_excluded(&norm) {
+                        files.push(norm);
+                    }
                 }
             }
             files.sort();
@@ -727,21 +784,40 @@ pub fn git_resolve_tree_blob_sha(
     rev: &str,
     rel_path: &str,
 ) -> Result<Option<String>, CodeIntelError> {
-    let spec = format!("{rev}:{rel_path}");
+    let Some(norm) = sanitize_repo_rel_path(rel_path) else {
+        return Ok(None);
+    };
+    if norm.is_empty() {
+        return Ok(None);
+    }
     let out = Command::new("git")
         .args(["-C", &repo_root.to_string_lossy()])
-        .args(["rev-parse", "--verify", "--quiet", &spec])
+        .args(["ls-tree", "-z", rev, "--", &norm])
         .output()
-        .map_err(|e| CodeIntelError::Git(format!("git rev-parse failed: {e}")))?;
+        .map_err(|e| CodeIntelError::Git(format!("git ls-tree failed: {e}")))?;
     if !out.status.success() {
         return Ok(None);
     }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if sha.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(sha))
+    for chunk in out.stdout.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let entry = String::from_utf8_lossy(chunk);
+        let Some((meta, raw_path)) = entry.split_once('\t') else {
+            continue;
+        };
+        if normalize_rel_path(raw_path) != norm {
+            continue;
+        }
+        let mut meta_parts = meta.split_whitespace();
+        let mode = meta_parts.next().unwrap_or("");
+        let obj_type = meta_parts.next().unwrap_or("");
+        let sha = meta_parts.next().unwrap_or("");
+        if obj_type == "blob" && (mode == "100644" || mode == "100755") && !sha.is_empty() {
+            return Ok(Some(sha.to_string()));
+        }
     }
+    Ok(None)
 }
 
 pub fn git_cat_file_blob(repo_root: &Path, blob_sha: &str) -> Result<Vec<u8>, CodeIntelError> {
@@ -1143,7 +1219,7 @@ fn extract_callable_name(lang: &str, node: Node<'_>, source: &[u8]) -> Option<(S
 
 fn extract_c_declarator_name(node: Node<'_>, source: &[u8]) -> Option<String> {
     match node.kind() {
-        "identifier" | "field_identifier" => {
+        "identifier" | "field_identifier" | "type_identifier" => {
             node.utf8_text(source).ok().map(|s| s.trim().to_string())
         }
         "qualified_identifier" => node.utf8_text(source).ok().map(|s| {
@@ -1287,26 +1363,37 @@ fn find_doc_start_line(lines: &[&str], start_line: i64) -> i64 {
             break;
         }
         if in_block_comment {
-            doc_start = (idx + 1) as i64;
-            if trimmed.starts_with("/*") {
-                in_block_comment = false;
+            if let Some(open_pos) = trimmed.find("/*") {
+                if open_pos == 0 {
+                    doc_start = (idx + 1) as i64;
+                    in_block_comment = false;
+                    cur -= 1;
+                    continue;
+                }
+                // Opening comment appeared mid-line after code; do not treat as leading doc.
+                break;
             }
             cur -= 1;
             continue;
         }
         if trimmed.ends_with("*/") {
-            doc_start = (idx + 1) as i64;
-            if !trimmed.starts_with("/*") {
-                in_block_comment = true;
+            if let Some(open_pos) = trimmed.find("/*") {
+                if open_pos == 0 {
+                    doc_start = (idx + 1) as i64;
+                    cur -= 1;
+                    continue;
+                }
+                // Inline trailing comment after code (e.g. `int x = 1; /* note */`)
+                break;
             }
+            in_block_comment = true;
             cur -= 1;
             continue;
         }
         if trimmed.starts_with("//")
             || trimmed.starts_with('#')
             || trimmed.starts_with("--")
-            || trimmed.starts_with('*')
-            || trimmed.starts_with("@")
+            || trimmed.starts_with('@')
         {
             doc_start = (idx + 1) as i64;
             cur -= 1;
@@ -1375,12 +1462,21 @@ fn extract_ts_refs(root: Node<'_>, source: &[u8], symbols: &[BlobSymbol]) -> Vec
     let mut seen: BTreeSet<(String, String, i64, bool)> = BTreeSet::new();
     let snake_re = Regex::new(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b").expect("valid regex");
 
-    // Sort symbols by span length ascending so innermost enclosing scope wins
+    // Sort symbols by span length ascending, preferring Callable over Container on equal spans.
     let mut scopes: Vec<&BlobSymbol> = symbols
         .iter()
         .filter(|s| matches!(s.kind, SymbolKind::Callable | SymbolKind::Container))
         .collect();
-    scopes.sort_by_key(|s| s.end_line - s.start_line);
+    scopes.sort_by_key(|s| {
+        (
+            s.end_line - s.start_line,
+            if s.kind == SymbolKind::Callable {
+                0u8
+            } else {
+                1u8
+            },
+        )
+    });
 
     let mut def_lines: HashMap<(i64, &str), bool> = HashMap::new();
     for sym in symbols {
@@ -1429,7 +1525,23 @@ fn collect_ts_refs_walk(
         if let Ok(text) = node.utf8_text(source) {
             let ident = text.trim();
             if is_significant_ident(ident) {
-                let is_def = def_lines.contains_key(&(line_no, ident));
+                let mut is_def = def_lines.contains_key(&(line_no, ident));
+                if !is_def {
+                    if let Some(parent) = node.parent() {
+                        if matches!(
+                            parent.kind(),
+                            "function_definition"
+                                | "class_definition"
+                                | "async_function_definition"
+                        ) {
+                            if let Some(name_node) = parent.child_by_field_name("name") {
+                                if name_node.id() == node.id() {
+                                    is_def = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 let enclosing = enclosing_for_line(scopes, line_no);
                 push_unique_ref(ident, enclosing, line_no, is_def, seen, out);
             }
@@ -1528,11 +1640,11 @@ fn is_significant_ident(ident: &str) -> bool {
 
 fn parse_lexical_fallback(text: &str, lines: &[&str]) -> (Vec<BlobSymbol>, Vec<BlobRef>) {
     let container_re = Regex::new(
-        r"^\s*(?:public|private|protected|internal|open|abstract|final|export|pub(?:\([^)]*\))?\s+)*(?:class|struct|interface|enum|object|trait|module)\s+([A-Za-z_][A-Za-z0-9_]*)",
+        r"^\s*(?:(?:public|private|protected|internal|open|abstract|final|export|pub(?:\([^)]*\))?)\s+)*(?:class|struct|interface|enum|object|trait|module)\s+([A-Za-z_][A-Za-z0-9_]*)",
     )
     .expect("valid container regex");
     let callable_re = Regex::new(
-        r"^\s*(?:public|private|protected|internal|static|async|suspend|override|open|final|export|pub(?:\([^)]*\))?\s+)*(?:fn|func|fun|def|function|sub|procedure)\s+([A-Za-z_][A-Za-z0-9_]*)",
+        r"^\s*(?:(?:public|private|protected|internal|static|async|suspend|override|open|final|export|pub(?:\([^)]*\))?)\s+)*(?:fn|func|fun|def|function|sub|procedure)\s+([A-Za-z_][A-Za-z0-9_]*)",
     )
     .expect("valid callable regex");
     let ident_re = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]{1,})\b").expect("valid ident regex");
@@ -1541,6 +1653,7 @@ fn parse_lexical_fallback(text: &str, lines: &[&str]) -> (Vec<BlobSymbol>, Vec<B
     let mut brace_depth = 0i32;
     let mut container_stack: Vec<(String, i32)> = Vec::new();
     let mut pending_blocks: Vec<(usize, i32)> = Vec::new();
+    let mut awaiting_brace: Option<(usize, Option<String>)> = None;
 
     for (idx, raw_line) in lines.iter().enumerate() {
         let line_no = idx as i64 + 1;
@@ -1548,10 +1661,19 @@ fn parse_lexical_fallback(text: &str, lines: &[&str]) -> (Vec<BlobSymbol>, Vec<B
         let is_comment = trimmed.starts_with("//")
             || trimmed.starts_with('#')
             || trimmed.starts_with("--")
-            || trimmed.starts_with("/*")
-            || trimmed.starts_with('*');
+            || trimmed.starts_with("/*");
 
         if !is_comment {
+            // Attach Allman-style opening brace on the line immediately following a header.
+            if let Some((sym_idx, container_name)) = awaiting_brace.take() {
+                if !trimmed.is_empty() && trimmed.starts_with('{') {
+                    if let Some(cname) = container_name {
+                        container_stack.push((cname, brace_depth + 1));
+                    }
+                    pending_blocks.push((sym_idx, brace_depth + 1));
+                }
+            }
+
             if let Some(cap) = container_re.captures(raw_line) {
                 let name = cap[1].to_string();
                 let doc_start = find_doc_start_line(lines, line_no);
@@ -1569,12 +1691,11 @@ fn parse_lexical_fallback(text: &str, lines: &[&str]) -> (Vec<BlobSymbol>, Vec<B
                     signature: trimmed.chars().take(200).collect(),
                     norm_ast_hash: String::new(),
                 });
-                let open_depth = brace_depth + raw_line.matches('{').count() as i32;
                 if raw_line.contains('{') {
                     container_stack.push((name, brace_depth + 1));
                     pending_blocks.push((sym_idx, brace_depth + 1));
-                } else {
-                    let _ = open_depth;
+                } else if !trimmed.ends_with(';') {
+                    awaiting_brace = Some((sym_idx, Some(name)));
                 }
             } else if let Some(cap) = callable_re.captures(raw_line) {
                 let name = cap[1].to_string();
@@ -1595,6 +1716,8 @@ fn parse_lexical_fallback(text: &str, lines: &[&str]) -> (Vec<BlobSymbol>, Vec<B
                 });
                 if raw_line.contains('{') {
                     pending_blocks.push((sym_idx, brace_depth + 1));
+                } else if !trimmed.ends_with(';') {
+                    awaiting_brace = Some((sym_idx, None));
                 }
             }
         }
@@ -1637,7 +1760,16 @@ fn parse_lexical_fallback(text: &str, lines: &[&str]) -> (Vec<BlobSymbol>, Vec<B
         .iter()
         .filter(|s| matches!(s.kind, SymbolKind::Callable | SymbolKind::Container))
         .collect();
-    scopes.sort_by_key(|s| s.end_line - s.start_line);
+    scopes.sort_by_key(|s| {
+        (
+            s.end_line - s.start_line,
+            if s.kind == SymbolKind::Callable {
+                0u8
+            } else {
+                1u8
+            },
+        )
+    });
 
     let mut def_lines: HashMap<(i64, &str), bool> = HashMap::new();
     for sym in &symbols {
