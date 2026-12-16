@@ -142,7 +142,7 @@ pub fn ensure_index_fresh(cfg: &CompiledConfig) -> Result<bool, EngineError> {
 
     if idx_path.is_file() {
         if let Ok(ro) = Store::open_ro(&idx_path) {
-            if signatures_match(&ro, &sigs)? {
+            if matches!(signatures_match(&ro, &sigs), Ok(true)) {
                 return Ok(false);
             }
         }
@@ -173,7 +173,7 @@ pub fn ensure_index_fresh(cfg: &CompiledConfig) -> Result<bool, EngineError> {
             if code_dirty {
                 code_intel::sync_worktree_code(cfg, &store)?;
             }
-            if git_dirty || schema_dirty {
+            if git_dirty || code_dirty || schema_dirty {
                 let allow_live = schema_dirty || store.get_meta("db_status")?.is_none();
                 schema_ingest::sync_schemas(cfg, &store, allow_live)?;
             }

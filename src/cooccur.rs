@@ -82,7 +82,7 @@ pub fn rebuild_pmi(cfg: &CompiledConfig, store: &Store) -> Result<CooccurStats, 
 }
 
 pub fn rebuild_pmi_with_min_co(
-    _cfg: &CompiledConfig,
+    cfg: &CompiledConfig,
     store: &Store,
     min_co_count: usize,
 ) -> Result<CooccurStats, CooccurError> {
@@ -158,6 +158,9 @@ pub fn rebuild_pmi_with_min_co(
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         for (tid, fpath) in rows {
+            if cfg.is_doc_only(&fpath) {
+                continue;
+            }
             if let Some(stem) = Path::new(&fpath).file_stem().and_then(|s| s.to_str()) {
                 let entry = ticket_idents.entry(tid).or_default();
                 collect_ident_tokens(stem, entry);

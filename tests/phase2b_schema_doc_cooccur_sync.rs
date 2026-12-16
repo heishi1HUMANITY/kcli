@@ -1179,3 +1179,261 @@ glob = "docs/**/*.md"
         "--full must discard old index SQLite DB and rebuild"
     );
 }
+
+#[test]
+fn test_audit_live_sqlite_preserved_across_commits_and_multi_schema_fallback() {
+    // Blocker #1 regression: live DB tables + db_status stay intact across git/code edits in ensure_index_fresh
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    let live_db_dir = tempfile::tempdir().expect("db tempdir");
+    let live_db_path = live_db_dir.path().join("live_preserve.sqlite");
+    {
+        let live_conn = Connection::open(&live_db_path).expect("create live sqlite");
+        live_conn
+            .execute_batch(
+                "
+                CREATE TABLE live_only_events (
+                    id INTEGER PRIMARY KEY,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE users (
+                    id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL
+                );
+                ",
+            )
+            .expect("seed live sqlite");
+    }
+
+    let env_var = "KCLI_TEST_SQLITE_PRESERVE_REG";
+    std::env::set_var(env_var, &live_db_path);
+
+    write_file(
+        root,
+        "kcli.toml",
+        &format!(
+            r#"
+[project]
+name = "live-preserve-regression"
+
+[history]
+ticket_patterns = ['REG-\d+']
+
+[[schemas]]
+driver = "sqlite"
+dsn_env = "{env_var}"
+migrations_dir = "db/live_mig"
+"#
+        ),
+    );
+    write_file(
+        root,
+        "db/live_mig/001.sql",
+        "CREATE TABLE users (id BIGINT PRIMARY KEY, username VARCHAR(64) NOT NULL);\n",
+    );
+    write_file(root, "src/app.rs", "pub fn boot() {}\n");
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "REG-1: initial live sync"]);
+
+    let cfg = CompiledConfig::load_from_dir(root).expect("load cfg");
+    let sync_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .env(env_var, &live_db_path)
+        .args(["sync", "--json"])
+        .output()
+        .expect("kcli sync");
+    assert_eq!(sync_out.status.code(), Some(0));
+
+    // Edit code file (adding a reference to live_only_events) and make a new Git commit WITHOUT touching migrations
+    write_file(
+        root,
+        "src/app.rs",
+        "pub fn boot() { let _ = \"SELECT * FROM live_only_events\"; }\n",
+    );
+    git(root, &["add", "src/app.rs"]);
+    git(root, &["commit", "-m", "REG-2: reference live_only_events"]);
+
+    assert!(
+        !ensure_index_fresh(&cfg).expect("ensure_index_fresh after commit"),
+        "expected synchronous refresh completion"
+    );
+    {
+        let ro = Store::open_ro(&cfg.index_path()).expect("open ro");
+        let db_status = ro
+            .get_meta("db_status")
+            .expect("db_status")
+            .unwrap_or_default();
+        assert_eq!(
+            db_status, "live",
+            "db_status must stay live across non-schema git commits"
+        );
+        let (state, ref_cnt): (String, i64) = ro
+            .conn()
+            .query_row(
+                "SELECT source_state, ref_file_count FROM db_tables WHERE table_name = 'live_only_events'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("live_only_events must remain indexed");
+        assert_eq!(state, "live");
+        assert_eq!(
+            ref_cnt, 1,
+            "ref_file_count must update cleanly after code edit"
+        );
+    }
+
+    // Major #4 regression: second offline / ddl_only schema entry must NOT have its tables marked migration_only
+    let offline_env = "KCLI_TEST_PG_MIXED_OFFLINE_REG";
+    std::env::set_var(offline_env, "postgres://postgres:pw@127.0.0.1:1/testdb");
+    write_file(
+        root,
+        "kcli.toml",
+        &format!(
+            r#"
+[project]
+name = "multi-schema-regression"
+
+[history]
+ticket_patterns = ['REG-\d+']
+
+[[schemas]]
+driver = "sqlite"
+dsn_env = "{env_var}"
+migrations_dir = "db/live_mig"
+
+[[schemas]]
+driver = "postgres"
+dsn_env = "{offline_env}"
+migrations_dir = "db/offline_mig"
+
+[[schemas]]
+driver = "ddl_only"
+migrations_dir = "db/ddl_only_mig"
+"#
+        ),
+    );
+    write_file(
+        root,
+        "db/live_mig/002_pending.sql",
+        "CREATE TABLE live_pending_tbl (id INT PRIMARY KEY);\n",
+    );
+    write_file(
+        root,
+        "db/offline_mig/001.sql",
+        "CREATE TABLE offline_pg_tbl (id INT PRIMARY KEY);\n",
+    );
+    write_file(
+        root,
+        "db/ddl_only_mig/001.sql",
+        "CREATE TABLE ddl_only_tbl (id INT PRIMARY KEY);\n",
+    );
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "REG-3: multi-schema mix"]);
+
+    let cfg2 = CompiledConfig::load_from_dir(root).expect("load cfg2");
+    let store2 = Store::open_rw(&cfg2.index_path()).expect("open rw");
+    sync_git_history(&cfg2, &store2).expect("git sync");
+    sync_worktree_code(&cfg2, &store2).expect("code sync");
+    let stats2 = sync_schemas(&cfg2, &store2, true).expect("multi schema sync");
+    assert!(stats2.db_status.starts_with("partial_live"));
+
+    let states: BTreeMap<String, String> = store2
+        .conn()
+        .prepare("SELECT table_name, source_state FROM db_tables")
+        .expect("prep")
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .expect("query")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect")
+        .into_iter()
+        .collect();
+
+    assert_eq!(states["live_only_events"], "live");
+    assert_eq!(states["live_pending_tbl"], "migration_only");
+    assert_eq!(states["offline_pg_tbl"], "ddl_fallback");
+    assert_eq!(states["ddl_only_tbl"], "ddl_fallback");
+
+    std::env::remove_var(env_var);
+    std::env::remove_var(offline_env);
+}
+
+#[test]
+fn test_audit_ddl_edge_cases_unique_if_exists_char_varying_and_doc_fences() {
+    // Majors #1, #2, #3 + Minors #4, #6 regressions
+    let ddl = r#"
+        CREATE TABLE edge_tbl (
+            unique_id VARCHAR(32) NOT NULL DEFAULT 'abc\\',
+            label CHARACTER VARYING(255) NOT NULL,
+            code CHARACTER(8),
+            charset_col VARCHAR(16) CHARACTER SET utf8mb4 NOT NULL,
+            UNIQUE (unique_id)
+        );
+        ALTER TABLE IF EXISTS edge_tbl ADD COLUMN bio CHARACTER VARYING(100);
+        ALTER TABLE ONLY edge_tbl ADD COLUMN nick VARCHAR(32);
+        ALTER TABLE edge_tbl RENAME TO edge_tbl_v2, ADD COLUMN extra INT;
+    "#;
+    let (tables, ops) = parse_and_apply_sql_ddl_for_test(ddl);
+    let by_name: BTreeMap<String, TableSpec> = tables
+        .into_iter()
+        .map(|t| (t.table_name.to_ascii_lowercase(), t))
+        .collect();
+
+    assert!(!by_name.contains_key("edge_tbl"));
+    assert!(by_name.contains_key("edge_tbl_v2"));
+    let tbl = &by_name["edge_tbl_v2"];
+    let cols: BTreeMap<String, &ColumnSpec> = tbl
+        .columns
+        .iter()
+        .map(|c| (c.column_name.to_ascii_lowercase(), c))
+        .collect();
+
+    assert!(
+        cols.contains_key("unique_id"),
+        "unique_id column must not be skipped"
+    );
+    assert_eq!(cols["unique_id"].key_kind, "UNI");
+    assert_eq!(cols["unique_id"].default_val.as_deref(), Some(r"'abc\\'"));
+    assert_eq!(cols["label"].column_type, "CHARACTER VARYING(255)");
+    assert_eq!(cols["code"].column_type, "CHARACTER(8)");
+    assert_eq!(cols["charset_col"].column_type, "VARCHAR(16)");
+    assert_eq!(cols["bio"].column_type, "CHARACTER VARYING(100)");
+    assert!(cols.contains_key("nick"));
+    assert!(cols.contains_key("extra"));
+
+    assert!(!ops
+        .iter()
+        .any(|(t, _)| t.eq_ignore_ascii_case("IF") || t.eq_ignore_ascii_case("ONLY")));
+
+    // Doc minor #6: ## C# preserves '#' and 4-backtick fence ignores nested 3-backtick lines
+    let doc_cfg = CompiledDocConfig {
+        name: "lang".to_string(),
+        glob: globset::GlobSet::empty(),
+        split_headings: vec!["h2".to_string(), "h3".to_string()],
+    };
+    let md = "\
+## C#
+Notes about C#.
+
+````markdown
+```bash
+# Fake inner heading
+```
+## Still Inside Outer Fence
+````
+
+## Closing ATX Style ##
+Done.
+";
+    let sections = section_markdown(&doc_cfg, "docs/lang.md", md);
+    let heading_paths: Vec<&str> = sections.iter().map(|s| s.heading_path.as_str()).collect();
+    assert!(heading_paths.contains(&"C#"), "got {:?}", heading_paths);
+    assert!(
+        !heading_paths
+            .iter()
+            .any(|h| h.contains("Still Inside Outer Fence")),
+        "inner 3-backtick must not close 4-backtick fence: {:?}",
+        heading_paths
+    );
+    assert!(heading_paths.contains(&"Closing ATX Style"));
+}

@@ -9,6 +9,7 @@ use std::time::Duration;
 use mysql::prelude::Queryable;
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use walkdir::WalkDir;
 
@@ -54,7 +55,7 @@ pub struct SchemaSyncStats {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnSpec {
     pub ordinal_pos: i64,
     pub column_name: String,
@@ -65,7 +66,7 @@ pub struct ColumnSpec {
     pub column_comment: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableSpec {
     pub table_name: String,
     pub table_comment: String,
@@ -125,37 +126,72 @@ pub fn sync_schemas(
     allow_live_db: bool,
 ) -> Result<SchemaSyncStats, SchemaIngestError> {
     let mut warnings = Vec::new();
+    let prev_db_status = store.get_meta("db_status")?;
 
-    // 1. Parse all SQL migrations (in config order) + SQL release notes to derive `DdlState` & `ddl_events`.
+    // 1. Parse all SQL migrations (in config order) + SQL release notes to derive `DdlState`, `ddl_events`, and per-schema ownership.
     let commit_lookup = load_sql_commit_metadata(store)?;
-    let (ddl_state, ddl_events) =
+    let (ddl_state, ddl_events, ddl_owners) =
         collect_ddl_state_and_events(cfg, store, &commit_lookup, &mut warnings)?;
 
-    // 2. Collect live schemas across configured adapters (read-only SELECT / PRAGMA).
+    // 2. Collect live schemas across configured adapters (or hydrate cached live snapshot when `allow_live_db == false`).
+    let mut live_by_schema: BTreeMap<usize, Vec<TableSpec>> = BTreeMap::new();
+    let mut entry_live_ok: HashMap<usize, bool> = HashMap::new();
     let mut live_tables: BTreeMap<String, TableSpec> = BTreeMap::new();
     let mut live_attempted = false;
     let mut live_succeeded = false;
     let mut saw_ddl_only = false;
 
-    for schema_cfg in &cfg.raw.schemas {
-        let drv = schema_cfg.driver.trim().to_ascii_lowercase();
-        if drv == "ddl_only" {
-            saw_ddl_only = true;
-            continue;
-        }
-        if !allow_live_db {
-            continue;
-        }
-        live_attempted = true;
-        match fetch_live_schema(cfg, schema_cfg) {
-            Ok(tables) => {
-                live_succeeded = true;
-                for tbl in tables {
-                    live_tables.insert(tbl.table_name.to_ascii_lowercase(), tbl);
+    if allow_live_db {
+        for (idx, schema_cfg) in cfg.raw.schemas.iter().enumerate() {
+            let drv = schema_cfg.driver.trim().to_ascii_lowercase();
+            if drv == "ddl_only" {
+                saw_ddl_only = true;
+                entry_live_ok.insert(idx, false);
+                continue;
+            }
+            live_attempted = true;
+            match fetch_live_schema(cfg, schema_cfg) {
+                Ok(tables) => {
+                    live_succeeded = true;
+                    entry_live_ok.insert(idx, true);
+                    for tbl in &tables {
+                        live_tables.insert(tbl.table_name.to_ascii_lowercase(), tbl.clone());
+                    }
+                    live_by_schema.insert(idx, tables);
+                }
+                Err(warn_msg) => {
+                    entry_live_ok.insert(idx, false);
+                    warnings.push(warn_msg);
                 }
             }
-            Err(warn_msg) => {
-                warnings.push(warn_msg);
+        }
+    } else {
+        for (idx, schema_cfg) in cfg.raw.schemas.iter().enumerate() {
+            if schema_cfg.driver.trim().eq_ignore_ascii_case("ddl_only") {
+                saw_ddl_only = true;
+            }
+            entry_live_ok.insert(idx, false);
+        }
+        if let Some(raw_snapshot) = store.get_meta("live_schema_snapshot")? {
+            if let Ok(cached) =
+                serde_json::from_str::<BTreeMap<usize, Vec<TableSpec>>>(&raw_snapshot)
+            {
+                for (idx, tables) in cached {
+                    let is_live_driver = cfg
+                        .raw
+                        .schemas
+                        .get(idx)
+                        .is_some_and(|s| !s.driver.trim().eq_ignore_ascii_case("ddl_only"));
+                    if !is_live_driver {
+                        continue;
+                    }
+                    live_succeeded = true;
+                    entry_live_ok.insert(idx, true);
+                    for tbl in &tables {
+                        live_tables.insert(tbl.table_name.to_ascii_lowercase(), tbl.clone());
+                    }
+                    live_by_schema.insert(idx, tables);
+                }
             }
         }
     }
@@ -216,17 +252,30 @@ pub fn sync_schemas(
                 final_tables.insert(key, (live_tbl, "live"));
             }
         }
+    }
 
-        // Tables created/defined only in migrations and not yet present in live DB -> `migration_only`.
-        for (key, ddl_tbl) in ddl_state.tables {
-            final_tables
-                .entry(key)
-                .or_insert((ddl_tbl, "migration_only"));
+    let prev_partial_or_fallback = prev_db_status
+        .as_deref()
+        .is_some_and(|s| s.starts_with("partial_live") || s.starts_with("ddl_fallback"));
+    let all_live_healthy = live_succeeded
+        && warnings.is_empty()
+        && !saw_ddl_only
+        && (allow_live_db || !prev_partial_or_fallback);
+
+    for (key, ddl_tbl) in ddl_state.tables {
+        if final_tables.contains_key(&key) {
+            continue;
         }
-    } else {
-        for (key, ddl_tbl) in ddl_state.tables {
-            final_tables.insert(key, (ddl_tbl, "ddl_fallback"));
-        }
+        let owner_live = match ddl_owners.get(&key) {
+            Some(owner_idx) => entry_live_ok.get(owner_idx).copied().unwrap_or(false),
+            None => all_live_healthy,
+        };
+        let source_state = if owner_live {
+            "migration_only"
+        } else {
+            "ddl_fallback"
+        };
+        final_tables.insert(key, (ddl_tbl, source_state));
     }
 
     // 4. Compute reference file counts across non-excluded worktree code files.
@@ -244,13 +293,23 @@ pub fn sync_schemas(
             "ddl_fallback".to_string()
         }
     } else if !allow_live_db {
-        store
-            .get_meta("db_status")?
-            .unwrap_or_else(|| "ddl_fallback".to_string())
-    } else if live_succeeded && warnings.is_empty() {
+        prev_db_status.unwrap_or_else(|| {
+            if live_succeeded {
+                "live".to_string()
+            } else if saw_ddl_only {
+                "ddl_only".to_string()
+            } else {
+                "ddl_fallback".to_string()
+            }
+        })
+    } else if live_succeeded && warnings.is_empty() && !saw_ddl_only {
         "live".to_string()
     } else if live_succeeded {
-        format!("partial_live (warn: {})", warnings.join("; "))
+        if warnings.is_empty() {
+            "partial_live (mixed ddl_only)".to_string()
+        } else {
+            format!("partial_live (warn: {})", warnings.join("; "))
+        }
     } else if live_attempted {
         format!("ddl_fallback (warn: {})", warnings.join("; "))
     } else if saw_ddl_only {
@@ -411,6 +470,16 @@ pub fn sync_schemas(
         )?;
     }
 
+    if allow_live_db {
+        let snapshot_json =
+            serde_json::to_string(&live_by_schema).unwrap_or_else(|_| "{}".to_string());
+        tx.execute(
+            "INSERT INTO index_meta (key, value) VALUES ('live_schema_snapshot', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [&snapshot_json],
+        )?;
+    }
+
     tx.execute(
         "INSERT INTO index_meta (key, value) VALUES ('db_status', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -460,17 +529,20 @@ fn load_sql_commit_metadata(
     Ok(map)
 }
 
+type CollectedDdlTuple = (DdlState, Vec<DdlEventRecord>, HashMap<String, usize>);
+
 fn collect_ddl_state_and_events(
     cfg: &CompiledConfig,
     store: &Store,
     commit_lookup: &HashMap<String, FileCommitMeta>,
     warnings: &mut Vec<String>,
-) -> Result<(DdlState, Vec<DdlEventRecord>), SchemaIngestError> {
+) -> Result<CollectedDdlTuple, SchemaIngestError> {
     let mut state = DdlState::default();
     let mut events = Vec::new();
+    let mut ddl_owners: HashMap<String, usize> = HashMap::new();
     let mut seen_migration_files: BTreeSet<String> = BTreeSet::new();
 
-    for schema_cfg in &cfg.raw.schemas {
+    for (schema_idx, schema_cfg) in cfg.raw.schemas.iter().enumerate() {
         let Some(ref raw_dir) = schema_cfg.migrations_dir else {
             continue;
         };
@@ -506,6 +578,7 @@ fn collect_ddl_state_and_events(
             let meta = commit_lookup.get(&rel_path);
             let ops = apply_sql_ddl(&sql_text, &mut state);
             for (table_name, op_kind) in ops {
+                ddl_owners.insert(table_name.to_ascii_lowercase(), schema_idx);
                 events.push(DdlEventRecord {
                     table_name,
                     op_kind,
@@ -537,6 +610,7 @@ fn collect_ddl_state_and_events(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let no_migrations_dir = cfg.raw.schemas.iter().all(|s| s.migrations_dir.is_none());
     for (rel_path, ticket_id, commit_sha, event_date) in doc_sqls {
         let Some(norm) = sanitize_repo_rel_path(&rel_path) else {
             continue;
@@ -544,19 +618,23 @@ fn collect_ddl_state_and_events(
         if cfg.is_excluded(&norm) || seen_migration_files.contains(&norm) {
             continue;
         }
-        let sql_text = if let Some((_, full_path)) = safe_resolve_worktree_path(cfg, &norm) {
-            match fs::read(&full_path) {
-                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-                Err(_) => continue,
-            }
-        } else if let Ok(bytes) = git_cat_file_blob(&cfg.repo_root, &format!("{commit_sha}:{norm}"))
-        {
-            String::from_utf8_lossy(&bytes).into_owned()
+        let sql_text =
+            if let Ok(bytes) = git_cat_file_blob(&cfg.repo_root, &format!("{commit_sha}:{norm}")) {
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else if let Some((_, full_path)) = safe_resolve_worktree_path(cfg, &norm) {
+                match fs::read(&full_path) {
+                    Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                    Err(_) => continue,
+                }
+            } else {
+                continue;
+            };
+        let ops = if no_migrations_dir {
+            apply_sql_ddl(&sql_text, &mut state)
         } else {
-            continue;
+            let mut scratch_state = state.clone();
+            apply_sql_ddl(&sql_text, &mut scratch_state)
         };
-        let mut scratch_state = state.clone();
-        let ops = apply_sql_ddl(&sql_text, &mut scratch_state);
         for (table_name, op_kind) in ops {
             events.push(DdlEventRecord {
                 table_name,
@@ -569,42 +647,33 @@ fn collect_ddl_state_and_events(
         }
     }
 
-    // If no migrations_dir was configured at all, check if release SQL files defined CREATE TABLE for fallback.
-    if cfg.raw.schemas.iter().all(|s| s.migrations_dir.is_none()) {
-        for ev in &events {
-            if ev.op_kind == "CREATE"
-                && !state
-                    .tables
-                    .contains_key(&ev.table_name.to_ascii_lowercase())
-            {
-                let mut tmp = DdlState::default();
-                if let Some((_, full_path)) = safe_resolve_worktree_path(cfg, &ev.source_path) {
-                    if let Ok(b) = fs::read(full_path) {
-                        let _ = apply_sql_ddl(&String::from_utf8_lossy(&b), &mut tmp);
-                        for (k, v) in tmp.tables {
-                            state.tables.entry(k).or_insert(v);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok((state, events))
+    Ok((state, events, ddl_owners))
 }
 
 fn collect_safe_sql_files(
     cfg: &CompiledConfig,
     rel_dir: &str,
 ) -> Result<Vec<String>, SchemaIngestError> {
-    let start_abs = cfg.repo_root.join(rel_dir);
-    if let Ok(meta) = fs::symlink_metadata(&start_abs) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Ok(Vec::new());
-        }
-    } else {
+    if rel_dir.is_empty() || rel_dir.split('/').any(|c| c == ".git" || c.is_empty()) {
         return Ok(Vec::new());
     }
+    let mut cur = cfg.repo_root.clone();
+    for comp in rel_dir.split('/') {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(Vec::new()),
+            Ok(_) => {}
+            Err(_) => return Ok(Vec::new()),
+        }
+    }
+    let (Ok(canon_root), Ok(canon_start)) = (cfg.repo_root.canonicalize(), cur.canonicalize())
+    else {
+        return Ok(Vec::new());
+    };
+    if !canon_start.starts_with(&canon_root) || !canon_start.is_dir() {
+        return Ok(Vec::new());
+    }
+    let start_abs = cur;
 
     let mut out = Vec::new();
     let walker = WalkDir::new(&start_abs)
@@ -857,11 +926,15 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
     let mut in_single = false;
     let mut in_double = false;
     let mut in_backtick = false;
-    let mut prev = '\0';
+    let mut escaped = false;
 
     for (idx, ch) in s.char_indices() {
         if in_single {
-            if ch == '\'' && prev != '\\' {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
                 in_single = false;
             }
         } else if in_double {
@@ -874,7 +947,10 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
             }
         } else {
             match ch {
-                '\'' => in_single = true,
+                '\'' => {
+                    in_single = true;
+                    escaped = false;
+                }
                 '"' => in_double = true,
                 '`' => in_backtick = true,
                 '(' => depth += 1,
@@ -889,7 +965,6 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
                 _ => {}
             }
         }
-        prev = ch;
     }
     let tail = s[start..].trim();
     if !tail.is_empty() {
@@ -903,12 +978,16 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
     let mut in_single = false;
     let mut in_double = false;
     let mut in_backtick = false;
-    let mut prev = '\0';
+    let mut escaped = false;
 
     for (rel_idx, ch) in s[open_idx..].char_indices() {
         let idx = open_idx + rel_idx;
         if in_single {
-            if ch == '\'' && prev != '\\' {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
                 in_single = false;
             }
         } else if in_double {
@@ -921,7 +1000,10 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
             }
         } else {
             match ch {
-                '\'' => in_single = true,
+                '\'' => {
+                    in_single = true;
+                    escaped = false;
+                }
                 '"' => in_double = true,
                 '`' => in_backtick = true,
                 '(' => depth += 1,
@@ -934,7 +1016,6 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
                 _ => {}
             }
         }
-        prev = ch;
     }
     None
 }
@@ -962,7 +1043,10 @@ fn apply_sql_ddl(sql: &str, state: &mut DdlState) -> Vec<(String, String)> {
         .expect("regex")
     });
     static ALTER_TABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?is)^\s*ALTER\s+(?:IGNORE\s+)?TABLE\s+([^\s]+)\s+(.+)$"#).expect("regex")
+        Regex::new(
+            r#"(?is)^\s*ALTER\s+(?:IGNORE\s+)?TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?([^\s]+)\s+(.+)$"#,
+        )
+        .expect("regex")
     });
     static DROP_TABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -1088,7 +1172,10 @@ fn parse_create_table_columns(body: &str) -> Vec<ColumnSpec> {
         let upper = trimmed.to_ascii_uppercase();
 
         if upper.starts_with("PRIMARY KEY")
-            || upper.starts_with("UNIQUE")
+            || upper == "UNIQUE"
+            || upper.starts_with("UNIQUE ")
+            || upper.starts_with("UNIQUE\t")
+            || upper.starts_with("UNIQUE(")
             || upper.starts_with("KEY ")
             || upper.starts_with("KEY(")
             || upper.starts_with("INDEX ")
@@ -1217,6 +1304,21 @@ fn split_first_sql_token(s: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn next_token_is_ascii_word(chars: &[char], mut idx: usize, expected_upper: &str) -> bool {
+    while idx < chars.len() && chars[idx].is_whitespace() {
+        idx += 1;
+    }
+    let start = idx;
+    while idx < chars.len() && (chars[idx].is_ascii_alphanumeric() || chars[idx] == '_') {
+        idx += 1;
+    }
+    if idx == start {
+        return false;
+    }
+    let tok: String = chars[start..idx].iter().collect();
+    tok.eq_ignore_ascii_case(expected_upper)
+}
+
 fn extract_column_type(rest: &str) -> String {
     // Capture tokens up to column constraint/attribute keywords outside parentheses.
     const CONSTRAINT_KWS: &[&str] = &[
@@ -1232,7 +1334,6 @@ fn extract_column_type(rest: &str) -> String {
         "CHECK",
         "REFERENCES",
         "COLLATE",
-        "CHARACTER",
         "CHARSET",
         "GENERATED",
         "AS",
@@ -1271,8 +1372,11 @@ fn extract_column_type(rest: &str) -> String {
                 c if c.is_whitespace() && depth == 0 => {
                     if !cur.is_empty() {
                         let up = cur.to_ascii_uppercase();
-                        if CONSTRAINT_KWS.contains(&up.as_str()) {
-                            return type_parts.join(" ");
+                        if CONSTRAINT_KWS.contains(&up.as_str())
+                            || (up == "CHARACTER" && next_token_is_ascii_word(&chars, i, "SET"))
+                        {
+                            cur.clear();
+                            break;
                         }
                         type_parts.push(cur.clone());
                         cur.clear();
@@ -1285,7 +1389,9 @@ fn extract_column_type(rest: &str) -> String {
     }
     if !cur.is_empty() {
         let up = cur.to_ascii_uppercase();
-        if !CONSTRAINT_KWS.contains(&up.as_str()) {
+        if !CONSTRAINT_KWS.contains(&up.as_str())
+            && !(up == "CHARACTER" && next_token_is_ascii_word(&chars, i, "SET"))
+        {
             type_parts.push(cur);
         }
     }
@@ -1314,6 +1420,7 @@ fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Op
     static RENAME_TBL_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?is)^RENAME\s+(?:TO|AS)\s+([^\s]+)").expect("regex"));
 
+    let mut current_table = table_name.to_string();
     let mut renamed_to = None;
 
     for clause in split_top_level_commas(rest) {
@@ -1326,7 +1433,8 @@ fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Op
         if let Some(rc) = RENAME_TBL_RE.captures(ctrim) {
             let new_t = unquote_ident(&rc[1]);
             if !new_t.is_empty() {
-                state.rename_table(table_name, &new_t);
+                state.rename_table(&current_table, &new_t);
+                current_table = new_t.clone();
                 renamed_to = Some(new_t);
             }
             continue;
@@ -1335,7 +1443,7 @@ fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Op
         if let Some(rc) = RENAME_COL_RE.captures(ctrim) {
             let old_c = unquote_ident(&rc[1]);
             let new_c = unquote_ident(&rc[2]);
-            let tbl = state.get_or_insert_empty(table_name);
+            let tbl = state.get_or_insert_empty(&current_table);
             for col in &mut tbl.columns {
                 if col.column_name.eq_ignore_ascii_case(&old_c) {
                     col.column_name = new_c.clone();
@@ -1347,7 +1455,7 @@ fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Op
         if cup.starts_with("ADD PRIMARY KEY") {
             if let Some(open) = ctrim.find('(') {
                 if let Some(close) = find_matching_paren(ctrim, open) {
-                    let tbl = state.get_or_insert_empty(table_name);
+                    let tbl = state.get_or_insert_empty(&current_table);
                     for cn in split_top_level_commas(&ctrim[open + 1..close]) {
                         let ident = unquote_ident(cn.split('(').next().unwrap_or(""));
                         for col in &mut tbl.columns {
@@ -1372,7 +1480,7 @@ fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Op
 
         if let Some(ac) = ADD_COL_RE.captures(ctrim) {
             let def_body = ac[1].trim();
-            let tbl = state.get_or_insert_empty(table_name);
+            let tbl = state.get_or_insert_empty(&current_table);
             if let Some(mut new_col) =
                 parse_column_definition(def_body, (tbl.columns.len() + 1) as i64)
             {
@@ -1399,7 +1507,7 @@ fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Op
 
         if let Some(dc) = DROP_COL_RE.captures(ctrim) {
             let col_name = unquote_ident(&dc[1]);
-            let tbl = state.get_or_insert_empty(table_name);
+            let tbl = state.get_or_insert_empty(&current_table);
             tbl.columns
                 .retain(|c| !c.column_name.eq_ignore_ascii_case(&col_name));
             for (idx, c) in tbl.columns.iter_mut().enumerate() {
@@ -1409,7 +1517,7 @@ fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Op
         }
 
         if let Some(mc) = MODIFY_COL_RE.captures(ctrim) {
-            let tbl = state.get_or_insert_empty(table_name);
+            let tbl = state.get_or_insert_empty(&current_table);
             if let Some(upd) = parse_column_definition(&mc[1], 1) {
                 for c in &mut tbl.columns {
                     if c.column_name.eq_ignore_ascii_case(&upd.column_name) {
@@ -1429,7 +1537,7 @@ fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Op
 
         if let Some(cc) = CHANGE_COL_RE.captures(ctrim) {
             let old_c = unquote_ident(&cc[1]);
-            let tbl = state.get_or_insert_empty(table_name);
+            let tbl = state.get_or_insert_empty(&current_table);
             if let Some(upd) = parse_column_definition(&cc[2], 1) {
                 for c in &mut tbl.columns {
                     if c.column_name.eq_ignore_ascii_case(&old_c) {
@@ -1449,7 +1557,7 @@ fn apply_alter_clauses(table_name: &str, rest: &str, state: &mut DdlState) -> Op
         if cup.starts_with("COMMENT") {
             let comment = extract_quoted_comment(ctrim);
             if !comment.is_empty() {
-                let tbl = state.get_or_insert_empty(table_name);
+                let tbl = state.get_or_insert_empty(&current_table);
                 tbl.table_comment = comment;
             }
         }
@@ -1604,6 +1712,7 @@ fn fetch_live_postgres(dsn: &str) -> Result<Vec<TableSpec>, String> {
     let mut client = pg_cfg
         .connect(postgres::NoTls)
         .map_err(|e| format!("PostgreSQL offline ({e}); using DDL fallback"))?;
+    let _ = client.batch_execute("SET statement_timeout = 2000");
 
     let table_rows = client
         .query(
@@ -1621,8 +1730,10 @@ fn fetch_live_postgres(dsn: &str) -> Result<Vec<TableSpec>, String> {
 
     let mut tables_map: BTreeMap<String, TableSpec> = BTreeMap::new();
     for row in table_rows {
-        let name: String = row.get(0);
-        let comment: String = row.get(1);
+        let Ok(name) = row.try_get::<_, String>(0) else {
+            continue;
+        };
+        let comment: String = row.try_get(1).unwrap_or_default();
         tables_map.insert(
             name.to_ascii_lowercase(),
             TableSpec {
@@ -1634,6 +1745,28 @@ fn fetch_live_postgres(dsn: &str) -> Result<Vec<TableSpec>, String> {
     }
 
     // Collect key constraints (`PRIMARY KEY` -> PRI, `UNIQUE` -> UNI) and non-unique indexes (`MUL`).
+    let mut key_map: HashMap<(String, String), String> = HashMap::new();
+    if let Ok(mul_rows) = client.query(
+        "SELECT t.relname::text, a.attname::text
+         FROM pg_catalog.pg_index ix
+         JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+         JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
+         WHERE n.nspname = COALESCE(current_schema(), 'public')
+           AND NOT ix.indisprimary
+           AND NOT ix.indisunique
+           AND a.attnum > 0",
+        &[],
+    ) {
+        for row in mul_rows {
+            if let (Ok(tbl), Ok(col)) = (row.try_get::<_, String>(0), row.try_get::<_, String>(1)) {
+                key_map
+                    .entry((tbl.to_ascii_lowercase(), col.to_ascii_lowercase()))
+                    .or_insert_with(|| "MUL".to_string());
+            }
+        }
+    }
+
     let key_rows = client
         .query(
             "SELECT tc.table_name::text, kcu.column_name::text, tc.constraint_type::text
@@ -1648,18 +1781,21 @@ fn fetch_live_postgres(dsn: &str) -> Result<Vec<TableSpec>, String> {
         )
         .unwrap_or_default();
 
-    let mut key_map: HashMap<(String, String), String> = HashMap::new();
     for row in key_rows {
-        let tbl: String = row.get(0);
-        let col: String = row.get(1);
-        let ktype: String = row.get(2);
+        let (Ok(tbl), Ok(col), Ok(ktype)) = (
+            row.try_get::<_, String>(0),
+            row.try_get::<_, String>(1),
+            row.try_get::<_, String>(2),
+        ) else {
+            continue;
+        };
         let mapped = if ktype == "PRIMARY KEY" { "PRI" } else { "UNI" };
         let k = (tbl.to_ascii_lowercase(), col.to_ascii_lowercase());
         key_map
             .entry(k)
             .and_modify(|e| {
-                if mapped == "PRI" {
-                    *e = "PRI".to_string();
+                if mapped == "PRI" || (*e == "MUL" && mapped == "UNI") {
+                    *e = mapped.to_string();
                 }
             })
             .or_insert_with(|| mapped.to_string());
@@ -1684,13 +1820,17 @@ fn fetch_live_postgres(dsn: &str) -> Result<Vec<TableSpec>, String> {
         .map_err(|e| format!("PostgreSQL columns query failed: {e}"))?;
 
     for row in col_rows {
-        let tbl_name: String = row.get(0);
-        let ord: i64 = row.get(1);
-        let col_name: String = row.get(2);
-        let col_type: String = row.get(3);
-        let is_nullable_str: String = row.get(4);
-        let default_val: Option<String> = row.get(5);
-        let comment: String = row.get(6);
+        let (Ok(tbl_name), Ok(ord), Ok(col_name), Ok(col_type), Ok(is_nullable_str)) = (
+            row.try_get::<_, String>(0),
+            row.try_get::<_, i64>(1),
+            row.try_get::<_, String>(2),
+            row.try_get::<_, String>(3),
+            row.try_get::<_, String>(4),
+        ) else {
+            continue;
+        };
+        let default_val: Option<String> = row.try_get(5).unwrap_or(None);
+        let comment: String = row.try_get(6).unwrap_or_default();
 
         let key_kind = key_map
             .get(&(tbl_name.to_ascii_lowercase(), col_name.to_ascii_lowercase()))
@@ -1739,6 +1879,7 @@ fn fetch_live_sqlite(cfg: &CompiledConfig, dsn: &str) -> Result<Vec<TableSpec>, 
 
     let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("SQLite open failed ({e}); using DDL fallback"))?;
+    let _ = conn.busy_timeout(Duration::from_millis(2000));
 
     let mut stmt = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")

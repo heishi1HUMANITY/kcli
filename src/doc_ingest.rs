@@ -10,8 +10,9 @@ use crate::code_intel::{list_files_at_ref, safe_resolve_worktree_path, sha256_16
 use crate::config::{CompiledConfig, CompiledDocConfig, ConfigError};
 use crate::store::{insert_fts_row_on_conn, FtsEntry, Store, StoreError};
 
-static MD_HEADING_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(#{1,6})\s+(.+?)\s*#*\s*$").expect("valid heading regex"));
+static MD_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(#{1,6})\s+(.+?)(?:\s+#+\s*|\s*)$").expect("valid heading regex")
+});
 
 #[derive(Debug, Error)]
 pub enum DocIngestError {
@@ -271,30 +272,33 @@ pub fn section_markdown(
 
     let mut cur: Option<Pending> = None;
     let mut top_h1: Option<String> = None;
-    let mut fence_marker: Option<&'static str> = None;
+    let mut fence_state: Option<(char, usize)> = None;
 
     for (idx, raw_line) in lines.iter().enumerate() {
         let line_no = idx as i64 + 1;
         let trimmed = raw_line.trim_start();
 
-        if let Some(fence) = fence_marker {
-            if trimmed.starts_with(fence) {
-                fence_marker = None;
+        if let Some((fc, flen)) = fence_state {
+            let run = trimmed.chars().take_while(|&c| c == fc).count();
+            if run >= flen && trimmed.trim_start_matches(fc).trim().is_empty() {
+                fence_state = None;
             }
             if let Some(p) = cur.as_mut() {
                 p.body_lines.push((*raw_line).to_string());
             }
             continue;
         }
-        if trimmed.starts_with("```") {
-            fence_marker = Some("```");
+        let backticks = trimmed.chars().take_while(|&c| c == '`').count();
+        if backticks >= 3 {
+            fence_state = Some(('`', backticks));
             if let Some(p) = cur.as_mut() {
                 p.body_lines.push((*raw_line).to_string());
             }
             continue;
         }
-        if trimmed.starts_with("~~~") {
-            fence_marker = Some("~~~");
+        let tildes = trimmed.chars().take_while(|&c| c == '~').count();
+        if tildes >= 3 {
+            fence_state = Some(('~', tildes));
             if let Some(p) = cur.as_mut() {
                 p.body_lines.push((*raw_line).to_string());
             }
