@@ -13,8 +13,9 @@ use crate::okf;
 use crate::store::Store;
 
 use super::query::{
-    build_fts_match, build_pmi_fts_match, collect_all_query_terms, expand_query, parse_multi_query,
-    passes_word_and_not_filters, ExpandedQuery, FTS_BM25_SCORE_EXPR,
+    build_fts_match, build_fts_match_with_pmi, collect_pmi_lookup_keys_for_clause, expand_query,
+    parse_multi_query, passes_word_and_not_filters, qualifier_matches_symbol, ExpandedQuery,
+    FTS_BM25_SCORE_EXPR,
 };
 use super::{open_ro_for_query, EngineError};
 
@@ -104,7 +105,7 @@ pub fn run_brief(start_dir: &Path, req: BriefRequest) -> Result<BriefReportDto, 
         .unwrap_or_else(|| "not_configured".to_string());
     let db_offline_warning =
         db_status.starts_with("ddl_fallback") || db_status.starts_with("partial_live");
-    let schema_hits = collect_schema_hits(&store, &expanded, &matched_tickets, schema_cap)?;
+    let schema_hits = collect_schema_hits(&cfg, &store, &expanded, &matched_tickets, schema_cap)?;
 
     // 5. Next affordance
     let mut inspect_args: Vec<String> = Vec::new();
@@ -165,43 +166,11 @@ pub(crate) fn fts_query_entity_scores(
     kind_filter_sql: &str,
     expanded: &ExpandedQuery,
     cols: Option<&[&str]>,
-    limit: usize,
+    limit: Option<usize>,
 ) -> Result<HashMap<String, f64>, EngineError> {
     let mut scores: HashMap<String, f64> = HashMap::new();
-    if let Some(match_expr) = build_fts_match(&expanded.clauses, cols) {
-        let sql = format!(
-            "SELECT entity_id, {FTS_BM25_SCORE_EXPR} AS score
-             FROM fts_all
-             WHERE {kind_filter_sql} AND fts_all MATCH ?1
-             ORDER BY score DESC
-             LIMIT ?2"
-        );
-        let mut stmt = store.conn().prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params![match_expr, limit as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (eid, s) in rows {
-            let pos = s.max(0.01);
-            let e = scores.entry(eid).or_insert(0.0);
-            if pos > *e {
-                *e = pos;
-            }
-        }
-    }
-
-    if !expanded.pmi_identifiers.is_empty() {
-        if let Some(pmi_expr) = build_pmi_fts_match(&expanded.pmi_identifiers) {
-            let scoped = if let Some(c) = cols {
-                if !c.is_empty() {
-                    format!("{{{}}} : ({pmi_expr})", c.join(" "))
-                } else {
-                    pmi_expr
-                }
-            } else {
-                pmi_expr
-            };
+    let run_query = |match_expr: &str| -> Result<Vec<(String, f64)>, EngineError> {
+        if let Some(lim) = limit {
             let sql = format!(
                 "SELECT entity_id, {FTS_BM25_SCORE_EXPR} AS score
                  FROM fts_all
@@ -211,14 +180,51 @@ pub(crate) fn fts_query_entity_scores(
             );
             let mut stmt = store.conn().prepare(&sql)?;
             let rows = stmt
-                .query_map(rusqlite::params![scoped, limit as i64], |r| {
+                .query_map(rusqlite::params![match_expr, lim as i64], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            for (eid, s) in rows {
-                let boost = 0.4 * s.max(0.01);
-                *scores.entry(eid).or_insert(0.0) += boost;
+            Ok(rows)
+        } else {
+            let sql = format!(
+                "SELECT entity_id, {FTS_BM25_SCORE_EXPR} AS score
+                 FROM fts_all
+                 WHERE {kind_filter_sql} AND fts_all MATCH ?1
+                 ORDER BY score DESC"
+            );
+            let mut stmt = store.conn().prepare(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params![match_expr], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+    };
+
+    if let Some(match_expr) = build_fts_match(&expanded.clauses, cols) {
+        for (eid, s) in run_query(&match_expr)? {
+            let pos = s.max(0.01);
+            let e = scores.entry(eid).or_insert(0.0);
+            if pos > *e {
+                *e = pos;
             }
+        }
+    }
+
+    if let Some(pmi_and_expr) =
+        build_fts_match_with_pmi(&expanded.clauses, &expanded.clause_pmi, cols)
+    {
+        for (eid, s) in run_query(&pmi_and_expr)? {
+            let weighted = 0.4 * s.max(0.01);
+            scores
+                .entry(eid)
+                .and_modify(|e| {
+                    if weighted > *e {
+                        *e = weighted;
+                    }
+                })
+                .or_insert(weighted);
         }
     }
 
@@ -232,7 +238,7 @@ fn collect_okf_hits(
     git_ref: Option<&str>,
     cap: usize,
 ) -> Result<(usize, Vec<BriefOkfHitDto>), EngineError> {
-    let scores = fts_query_entity_scores(store, "entity_kind = 'okf'", expanded, None, 50)?;
+    let scores = fts_query_entity_scores(store, "entity_kind = 'okf'", expanded, None, Some(50))?;
     if scores.is_empty() {
         return Ok((0, Vec::new()));
     }
@@ -373,7 +379,7 @@ fn collect_matched_tickets(
     store: &Store,
     expanded: &ExpandedQuery,
 ) -> Result<Vec<MatchedTicket>, EngineError> {
-    let scores = fts_query_entity_scores(store, "entity_kind = 'ticket'", expanded, None, 400)?;
+    let scores = fts_query_entity_scores(store, "entity_kind = 'ticket'", expanded, None, None)?;
     if scores.is_empty() {
         return Ok(Vec::new());
     }
@@ -609,7 +615,7 @@ fn collect_code_hits(
 ) -> Result<(usize, Vec<BriefCodeHitDto>), EngineError> {
     // Load symbols + valid source file set either from worktree DB cache or specified --ref.
     let mut all_syms: Vec<(String, BlobSymbol)> = Vec::new();
-    let mut callers_by_name_lower: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut caller_refs_by_name: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
     let mut n_files_set: HashSet<String> = HashSet::new();
     let mut ref_raw_refs: Vec<(String, Vec<BlobRef>)> = Vec::new();
     let mut valid_source_files: HashSet<String> = HashSet::new();
@@ -691,19 +697,23 @@ fn collect_code_hits(
         .take(60)
         .map(|t| t.ticket_id.clone())
         .collect();
-    let top_ticket_set: HashSet<String> = top_ticket_ids.iter().cloned().collect();
 
     let mut sym_tickets: HashMap<(String, String), HashSet<String>> = HashMap::new();
     let mut qname_tickets: HashMap<String, HashSet<String>> = HashMap::new();
-    if !top_ticket_set.is_empty() {
-        let mut stmt = store.conn().prepare(
+    for chunk in top_ticket_ids.chunks(500) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
             "SELECT c.ticket_id, cs.file_path, cs.symbol_qname
              FROM commit_symbols cs
              JOIN commits c ON c.commit_sha = cs.commit_sha
-             WHERE c.is_reachable = 1",
-        )?;
+             WHERE c.is_reachable = 1 AND c.ticket_id IN ({placeholders})"
+        );
+        let mut stmt = store.conn().prepare(&sql)?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -712,7 +722,7 @@ fn collect_code_hits(
             })?
             .collect::<Result<Vec<_>, _>>()?;
         for (tid, fp, qname) in rows {
-            if top_ticket_set.contains(&tid) && !cfg.is_excluded(&fp) {
+            if !cfg.is_excluded(&fp) {
                 sym_tickets
                     .entry((fp, qname.clone()))
                     .or_default()
@@ -722,57 +732,53 @@ fn collect_code_hits(
         }
     }
 
-    let direct_terms = collect_all_query_terms(expanded);
-    let pmi_set: HashSet<String> = expanded
-        .pmi_identifiers
+    let clause_lookup_subs: Vec<Vec<String>> = expanded
+        .clauses
         .iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|cl| {
+            if cl.alts.iter().any(|a| a.word_boundary) {
+                Vec::new()
+            } else {
+                collect_pmi_lookup_keys_for_clause(cl)
+                    .into_iter()
+                    .filter(|k| k.len() >= 3)
+                    .collect()
+            }
+        })
         .collect();
 
     let mut pre_candidates: Vec<(&String, &BlobSymbol, f64, usize)> = Vec::new();
     let mut needed_names: HashSet<String> = HashSet::new();
+    let total_clauses = expanded.clauses.len().max(1);
     for (fp, sym) in &all_syms {
         let name_hay = format!("{fp} {} {}", sym.symbol_qname, sym.symbol_name);
         let name_hay_low = name_hay.to_ascii_lowercase();
-        let full_all_match = passes_word_and_not_filters(&name_hay, expanded, &[])
-            && super::query::matches_all_clauses(&name_hay, &expanded.clauses, false, false);
+        let q_low = sym.symbol_qname.to_ascii_lowercase();
+        let s_low = sym.symbol_name.to_ascii_lowercase();
+        let passes_word = passes_word_and_not_filters(&name_hay, expanded, &[]);
 
-        let mut name_match = if full_all_match { 3.0 } else { 0.0 };
-        if name_match == 0.0 {
-            let mut matched_clauses = 0usize;
-            for cl in &expanded.clauses {
-                if cl.alts.iter().any(|alt| {
-                    super::query::alt_matches_text(&name_hay, alt, false, alt.word_boundary)
-                }) {
-                    matched_clauses += 1;
-                }
+        let mut exact_clauses = 0usize;
+        let mut expanded_clauses = 0usize;
+        for (idx, cl) in expanded.clauses.iter().enumerate() {
+            let exact_hit = cl.alts.iter().any(|alt| {
+                super::query::alt_matches_text(&name_hay, alt, false, alt.word_boundary)
+            });
+            if exact_hit {
+                exact_clauses += 1;
+                expanded_clauses += 1;
+                continue;
             }
-            if matched_clauses > 0 {
-                name_match =
-                    1.5 * (matched_clauses as f64) / (expanded.clauses.len().max(1) as f64);
-            }
-        }
-        if name_match == 0.0 {
-            let mut hit_pmi = false;
-            for pmi in &pmi_set {
-                if sym.symbol_qname.to_ascii_lowercase().contains(pmi)
-                    || sym.symbol_name.to_ascii_lowercase().contains(pmi)
-                {
-                    hit_pmi = true;
-                    break;
-                }
-            }
-            if !hit_pmi {
-                for term in &direct_terms {
-                    let tl = term.to_ascii_lowercase();
-                    if tl.len() >= 3 && name_hay_low.contains(&tl) {
-                        hit_pmi = true;
-                        break;
-                    }
-                }
-            }
-            if hit_pmi {
-                name_match = 0.8;
+            let sub_hit = clause_lookup_subs
+                .get(idx)
+                .is_some_and(|subs| subs.iter().any(|sub| name_hay_low.contains(sub)));
+            let pmi_hit = expanded.clause_pmi.get(idx).is_some_and(|pmis| {
+                pmis.iter().any(|pmi| {
+                    let pl = pmi.to_ascii_lowercase();
+                    q_low.contains(&pl) || s_low.contains(&pl)
+                })
+            });
+            if sub_hit || pmi_hit {
+                expanded_clauses += 1;
             }
         }
 
@@ -782,11 +788,27 @@ fn collect_code_hits(
             .or_else(|| qname_tickets.get(&sym.symbol_qname).map(|s| s.len()))
             .unwrap_or(0);
 
+        let name_match = if exact_clauses == total_clauses && passes_word {
+            3.0
+        } else if expanded_clauses == total_clauses && passes_word {
+            if exact_clauses > 0 {
+                1.5 * (exact_clauses as f64) / (total_clauses as f64)
+            } else {
+                0.8
+            }
+        } else if t_cnt > 0 && exact_clauses > 0 && passes_word {
+            1.5 * (exact_clauses as f64) / (total_clauses as f64)
+        } else if t_cnt > 0 && expanded_clauses > 0 && passes_word {
+            0.4 * (expanded_clauses as f64) / (total_clauses as f64)
+        } else {
+            0.0
+        };
+
         if name_match == 0.0 && t_cnt == 0 {
             continue;
         }
 
-        needed_names.insert(sym.symbol_name.to_ascii_lowercase());
+        needed_names.insert(sym.symbol_name.clone());
         pre_candidates.push((fp, sym, name_match, t_cnt));
     }
 
@@ -794,31 +816,37 @@ fn collect_code_hits(
         if git_ref.is_some() {
             for (fp, refs) in &ref_raw_refs {
                 for r in refs {
-                    if !r.is_definition && needed_names.contains(&r.target_lower) {
-                        callers_by_name_lower
-                            .entry(r.target_lower.clone())
+                    if !r.is_definition && needed_names.contains(&r.target_name) {
+                        caller_refs_by_name
+                            .entry(r.target_name.clone())
                             .or_default()
-                            .insert(fp.clone());
+                            .push((fp.clone(), r.ref_kind.clone(), r.qualifier.clone()));
                     }
                 }
             }
         } else {
             let mut r_stmt = store.conn().prepare(
-                "SELECT DISTINCT w.file_path
+                "SELECT w.file_path, r.ref_kind, r.qualifier
                  FROM blob_refs r
                  JOIN worktree_stat_cache w ON w.blob_sha = r.blob_sha
-                 WHERE r.target_lower = ?1 AND r.is_definition = 0",
+                 WHERE r.target_name = ?1 AND r.is_definition = 0",
             )?;
             for tgt in &needed_names {
                 let rows = r_stmt
-                    .query_map([tgt], |r| r.get::<_, String>(0))?
+                    .query_map([tgt], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?
                     .collect::<Result<Vec<_>, _>>()?;
-                for fp in rows {
-                    if valid_source_files.contains(&fp) {
-                        callers_by_name_lower
+                for (fp, rk, qual) in rows {
+                    if valid_source_files.contains(&fp) && !cfg.is_excluded(&fp) {
+                        caller_refs_by_name
                             .entry(tgt.clone())
                             .or_default()
-                            .insert(fp);
+                            .push((fp, rk, qual));
                     }
                 }
             }
@@ -827,11 +855,24 @@ fn collect_code_hits(
 
     let mut scored: Vec<CandidateSym> = Vec::with_capacity(pre_candidates.len());
     for (fp, sym, name_match, t_cnt) in pre_candidates {
-        let sym_lower = sym.symbol_name.to_ascii_lowercase();
-        let caller_files = callers_by_name_lower
-            .get(&sym_lower)
-            .map(|files| files.iter().filter(|f| *f != fp).count())
-            .unwrap_or(0);
+        let mut caller_file_set: HashSet<&str> = HashSet::new();
+        if let Some(refs) = caller_refs_by_name.get(&sym.symbol_name) {
+            for (cfp, ref_kind, qual) in refs {
+                if cfp == fp {
+                    continue;
+                }
+                if sym.kind == SymbolKind::Callable {
+                    if ref_kind == "call"
+                        && qualifier_matches_symbol(qual, fp, &sym.symbol_qname, cfp, "")
+                    {
+                        caller_file_set.insert(cfp.as_str());
+                    }
+                } else if matches!(ref_kind.as_str(), "call" | "ident") {
+                    caller_file_set.insert(cfp.as_str());
+                }
+            }
+        }
+        let caller_files = caller_file_set.len();
         let idf_caller = ((n_files as f64) / (1.0 + caller_files as f64))
             .ln()
             .max(0.01);
@@ -1103,6 +1144,7 @@ fn lookup_worktree_symbol_fallback(
 }
 
 fn collect_schema_hits(
+    cfg: &CompiledConfig,
     store: &Store,
     expanded: &ExpandedQuery,
     matched_tickets: &[MatchedTicket],
@@ -1111,11 +1153,14 @@ fn collect_schema_hits(
     let mut tbl_scores: HashMap<String, f64> = HashMap::new();
     let mut matched_cols_by_tbl: HashMap<String, BTreeSet<String>> = HashMap::new();
 
-    for (eid, s) in fts_query_entity_scores(store, "entity_kind = 'db_table'", expanded, None, 100)?
+    for (eid, s) in
+        fts_query_entity_scores(store, "entity_kind = 'db_table'", expanded, None, Some(100))?
     {
         *tbl_scores.entry(eid).or_insert(0.0) += s * 1.5;
     }
-    for (eid, s) in fts_query_entity_scores(store, "entity_kind = 'db_col'", expanded, None, 150)? {
+    for (eid, s) in
+        fts_query_entity_scores(store, "entity_kind = 'db_col'", expanded, None, Some(150))?
+    {
         if let Some((tname, cname)) = eid.split_once('.') {
             *tbl_scores.entry(tname.to_string()).or_insert(0.0) += s;
             matched_cols_by_tbl
@@ -1125,22 +1170,35 @@ fn collect_schema_hits(
         }
     }
 
-    // Add DDL events referenced by matched tickets
+    // Add DDL events referenced by top matched tickets (pushed down via SQL WHERE IN)
     if !matched_tickets.is_empty() {
-        let top_tids: HashSet<&str> = matched_tickets
-            .iter()
+        let mut ranked_t: Vec<&MatchedTicket> = matched_tickets.iter().collect();
+        ranked_t.sort_by(|a, b| {
+            b.core_score
+                .partial_cmp(&a.core_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.ticket_id.cmp(&b.ticket_id))
+        });
+        let top_tids: Vec<&str> = ranked_t
+            .into_iter()
             .take(50)
             .map(|t| t.ticket_id.as_str())
             .collect();
-        let mut stmt = store
-            .conn()
-            .prepare("SELECT table_name, ticket_id FROM ddl_events WHERE ticket_id IS NOT NULL")?;
-        for (tbl, tid) in stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .flatten()
-        {
-            if top_tids.contains(tid.as_str()) {
-                *tbl_scores.entry(tbl).or_insert(0.0) += 0.5;
+        for chunk in top_tids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT table_name, source_path FROM ddl_events WHERE ticket_id IN ({placeholders})"
+            );
+            let mut stmt = store.conn().prepare(&sql)?;
+            for (tbl, sp) in stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .flatten()
+            {
+                if !cfg.is_excluded(&sp) {
+                    *tbl_scores.entry(tbl).or_insert(0.0) += 0.5;
+                }
             }
         }
     }

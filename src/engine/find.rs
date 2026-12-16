@@ -18,9 +18,9 @@ use crate::store::Store;
 
 use super::brief::fts_query_entity_scores;
 use super::query::{
-    collect_all_query_terms, expand_query, matches_all_clauses, matches_any_not,
-    matches_clauses_fts_like, parse_multi_query, parse_not_queries, parse_ymd_strict,
-    passes_word_and_not_filters, ExpandedQuery,
+    alt_matches_text, build_fts_match, collect_all_query_terms, expand_query, matches_all_clauses,
+    matches_any_not, matches_clauses_fts_like, parse_multi_query, parse_not_queries,
+    parse_ymd_strict, passes_word_and_not_filters, AndClause, ExpandedQuery, FTS_BM25_SCORE_EXPR,
 };
 use super::{open_ro_for_query, EngineError};
 
@@ -58,6 +58,38 @@ pub struct FindRequest {
     pub git_ref: Option<String>,
     pub exact: bool,
     pub full: bool,
+}
+
+fn compute_zero_hit_next(req: &FindRequest, raw_q: &str, extra_funcs: usize) -> Option<String> {
+    if extra_funcs > 0 {
+        return Some(format!("kcli find --in tickets --funcs \"{raw_q}\""));
+    }
+    if req.exact {
+        return Some(format!(
+            "kcli find \"{raw_q}\" (retry without --exact for OKF alias expansion)"
+        ));
+    }
+    match req.axis {
+        Some(FindAxisKind::Refs) if !req.part || !req.ignore_case => {
+            Some(format!("kcli find --in refs --part -i \"{raw_q}\""))
+        }
+        Some(FindAxisKind::Symbols) if !req.part || !req.ignore_case => {
+            Some(format!("kcli find --in symbols --part -i \"{raw_q}\""))
+        }
+        Some(FindAxisKind::Db) if !req.part => {
+            Some(format!("kcli find --in db --part \"{raw_q}\""))
+        }
+        Some(FindAxisKind::Tickets) if req.no_files => Some(format!(
+            "kcli find --in tickets --funcs \"{raw_q}\" (or omit --no-files)"
+        )),
+        Some(FindAxisKind::Tickets) if !req.funcs => Some(format!(
+            "kcli find --in refs --part -i \"{raw_q}\" (or `kcli brief \"{raw_q}\"`)"
+        )),
+        _ if !req.part => Some(format!(
+            "kcli find --in refs --part -i \"{raw_q}\" (or `kcli brief \"{raw_q}\"`)"
+        )),
+        _ => Some(format!("kcli brief \"{raw_q}\"")),
+    }
 }
 
 pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, EngineError> {
@@ -112,34 +144,52 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
     for pq in &queries {
         let exp = expand_query(&store, pq, req.exact, false);
         let mut already_shown = Vec::new();
-        let (axis_label, result) = match effective_axis {
-            None => (
-                "all".to_string(),
-                run_cross_axis(
+        let (axis_label, result, next_hint) = match effective_axis {
+            None => {
+                let ca = run_cross_axis(
                     &cfg,
                     &store,
+                    sync_in_progress,
                     &exp,
                     &expanded_nots,
                     &req,
                     since_ymd.as_deref(),
                     &mut seen_by_axis,
                     &mut already_shown,
-                )?,
-            ),
-            Some(FindAxisKind::Tickets) if req.agg => (
-                "tickets --agg".to_string(),
-                FindAxisResultDto::TicketsAgg(run_tickets_agg(
+                )?;
+                let all_zero = match &ca {
+                    FindAxisResultDto::CrossAxis(c) => c.sections.iter().all(|s| s.total_hits == 0),
+                    _ => false,
+                };
+                let nh = if all_zero {
+                    compute_zero_hit_next(&req, &pq.raw_display, 0)
+                } else {
+                    None
+                };
+                ("all".to_string(), ca, nh)
+            }
+            Some(FindAxisKind::Tickets) if req.agg => {
+                let agg = run_tickets_agg(
                     &cfg,
                     &store,
                     &exp,
                     &expanded_nots,
                     &req,
                     since_ymd.as_deref(),
-                )?),
-            ),
-            Some(FindAxisKind::Tickets) => (
-                "tickets".to_string(),
-                FindAxisResultDto::Tickets(run_tickets_axis(
+                )?;
+                let nh = if agg.total_tickets == 0 {
+                    compute_zero_hit_next(&req, &pq.raw_display, 0)
+                } else {
+                    None
+                };
+                (
+                    "tickets --agg".to_string(),
+                    FindAxisResultDto::TicketsAgg(agg),
+                    nh,
+                )
+            }
+            Some(FindAxisKind::Tickets) => {
+                let res = run_tickets_axis(
                     &cfg,
                     &store,
                     &exp,
@@ -148,23 +198,34 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
                     since_ymd.as_deref(),
                     seen_by_axis.entry("tickets").or_default(),
                     &mut already_shown,
-                )?),
-            ),
-            Some(FindAxisKind::Refs) => (
-                "refs".to_string(),
-                FindAxisResultDto::Refs(run_refs_axis(
+                )?;
+                let nh = if res.total_hits == 0 {
+                    compute_zero_hit_next(&req, &pq.raw_display, res.extra_hits_with_funcs)
+                } else {
+                    None
+                };
+                ("tickets".to_string(), FindAxisResultDto::Tickets(res), nh)
+            }
+            Some(FindAxisKind::Refs) => {
+                let res = run_refs_axis(
                     &cfg,
                     &store,
+                    sync_in_progress,
                     &exp,
                     &expanded_nots,
                     &req,
                     seen_by_axis.entry("refs").or_default(),
                     &mut already_shown,
-                )?),
-            ),
-            Some(FindAxisKind::Symbols) => (
-                "symbols".to_string(),
-                FindAxisResultDto::Symbols(run_symbols_axis(
+                )?;
+                let nh = if res.total_hits == 0 {
+                    compute_zero_hit_next(&req, &pq.raw_display, 0)
+                } else {
+                    None
+                };
+                ("refs".to_string(), FindAxisResultDto::Refs(res), nh)
+            }
+            Some(FindAxisKind::Symbols) => {
+                let res = run_symbols_axis(
                     &cfg,
                     &store,
                     &exp,
@@ -172,11 +233,16 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
                     &req,
                     seen_by_axis.entry("symbols").or_default(),
                     &mut already_shown,
-                )?),
-            ),
-            Some(FindAxisKind::Db) => (
-                "db".to_string(),
-                FindAxisResultDto::Db(run_db_axis(
+                )?;
+                let nh = if res.total_hits == 0 {
+                    compute_zero_hit_next(&req, &pq.raw_display, 0)
+                } else {
+                    None
+                };
+                ("symbols".to_string(), FindAxisResultDto::Symbols(res), nh)
+            }
+            Some(FindAxisKind::Db) => {
+                let res = run_db_axis(
                     &cfg,
                     &store,
                     &exp,
@@ -184,11 +250,16 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
                     &req,
                     seen_by_axis.entry("db").or_default(),
                     &mut already_shown,
-                )?),
-            ),
-            Some(FindAxisKind::Docs) => (
-                "docs".to_string(),
-                FindAxisResultDto::Docs(run_docs_axis(
+                )?;
+                let nh = if res.total_hits == 0 {
+                    compute_zero_hit_next(&req, &pq.raw_display, 0)
+                } else {
+                    None
+                };
+                ("db".to_string(), FindAxisResultDto::Db(res), nh)
+            }
+            Some(FindAxisKind::Docs) => {
+                let res = run_docs_axis(
                     &cfg,
                     &store,
                     &exp,
@@ -196,11 +267,16 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
                     &req,
                     seen_by_axis.entry("docs").or_default(),
                     &mut already_shown,
-                )?),
-            ),
-            Some(FindAxisKind::Okf) => (
-                "okf".to_string(),
-                FindAxisResultDto::Okf(run_okf_axis(
+                )?;
+                let nh = if res.total_hits == 0 {
+                    compute_zero_hit_next(&req, &pq.raw_display, 0)
+                } else {
+                    None
+                };
+                ("docs".to_string(), FindAxisResultDto::Docs(res), nh)
+            }
+            Some(FindAxisKind::Okf) => {
+                let res = run_okf_axis(
                     &cfg,
                     &store,
                     &exp,
@@ -208,14 +284,21 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
                     &req,
                     seen_by_axis.entry("okf").or_default(),
                     &mut already_shown,
-                )?),
-            ),
+                )?;
+                let nh = if res.total_hits == 0 {
+                    compute_zero_hit_next(&req, &pq.raw_display, 0)
+                } else {
+                    None
+                };
+                ("okf".to_string(), FindAxisResultDto::Okf(res), nh)
+            }
         };
         sub_queries.push(FindSubQueryDto {
             query: pq.raw_display.clone(),
             axis: axis_label,
             already_shown_ids: already_shown,
             result,
+            next_hint,
         });
     }
 
@@ -230,6 +313,7 @@ pub fn run_find(start_dir: &Path, req: FindRequest) -> Result<FindReportDto, Eng
 fn run_cross_axis(
     cfg: &CompiledConfig,
     store: &Store,
+    sync_in_progress: bool,
     exp: &ExpandedQuery,
     nots: &[ExpandedQuery],
     req: &FindRequest,
@@ -267,6 +351,7 @@ fn run_cross_axis(
     let r = run_refs_axis(
         cfg,
         store,
+        sync_in_progress,
         exp,
         nots,
         &preview_req,
@@ -417,8 +502,35 @@ fn query_matching_tickets(
     } else {
         Some(cols_default.as_slice())
     };
-    let mut fts_scores =
-        fts_query_entity_scores(store, "entity_kind = 'ticket'", exp, cols_opt, 1000)?;
+    let mut fts_scores: HashMap<String, f64> = HashMap::new();
+    if let Some(s_date) = since_ymd {
+        if let Some(match_expr) = build_fts_match(&exp.clauses, cols_opt) {
+            let sql = format!(
+                "SELECT fts_all.entity_id, {FTS_BM25_SCORE_EXPR} AS score
+                 FROM fts_all
+                 JOIN tickets t ON t.ticket_id = fts_all.entity_id
+                 WHERE fts_all.entity_kind = 'ticket'
+                   AND fts_all MATCH ?1
+                   AND substr(t.last_date, 1, 10) >= ?2
+                 ORDER BY score DESC"
+            );
+            let mut stmt = store.conn().prepare(&sql)?;
+            for (eid, s) in stmt
+                .query_map(rusqlite::params![match_expr, s_date], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+                })?
+                .flatten()
+            {
+                let pos = s.max(0.01);
+                let e = fts_scores.entry(eid).or_insert(0.0);
+                if pos > *e {
+                    *e = pos;
+                }
+            }
+        }
+    } else {
+        fts_scores = fts_query_entity_scores(store, "entity_kind = 'ticket'", exp, cols_opt, None)?;
+    }
     let mut sha_injected: HashSet<String> = HashSet::new();
 
     // With --funcs, also match commit SHA prefix in commits table
@@ -812,8 +924,7 @@ fn run_tickets_agg(
         req.sort,
     )?;
     let total_tickets = matched.len();
-    let tid_set: HashSet<String> = matched.iter().map(|t| t.ticket_id.clone()).collect();
-    if tid_set.is_empty() {
+    if matched.is_empty() {
         return Ok(FindTicketsAggDto {
             total_tickets: 0,
             top_files: Vec::new(),
@@ -823,20 +934,29 @@ fn run_tickets_agg(
         });
     }
 
+    let tids: Vec<&str> = matched.iter().map(|t| t.ticket_id.as_str()).collect();
     let mut file_tickets: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut ticket_files: HashMap<String, BTreeSet<String>> = HashMap::new();
-    {
-        let mut stmt = store.conn().prepare(
+    let mut func_tickets: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut table_tickets: HashMap<String, BTreeSet<String>> = HashMap::new();
+
+    for chunk in tids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+
+        let f_sql = format!(
             "SELECT c.ticket_id, cf.file_path
              FROM commit_files cf
              JOIN commits c ON c.commit_sha = cf.commit_sha
-             WHERE c.is_reachable = 1",
-        )?;
-        for (tid, fp) in stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+             WHERE c.is_reachable = 1 AND c.ticket_id IN ({placeholders})"
+        );
+        let mut f_stmt = store.conn().prepare(&f_sql)?;
+        for (tid, fp) in f_stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
             .flatten()
         {
-            if tid_set.contains(&tid) && !cfg.is_excluded(&fp) {
+            if !cfg.is_excluded(&fp) {
                 let disp = cfg.strip_display_prefix(&fp);
                 file_tickets
                     .entry(disp.clone())
@@ -845,18 +965,16 @@ fn run_tickets_agg(
                 ticket_files.entry(tid).or_default().insert(disp);
             }
         }
-    }
 
-    let mut func_tickets: HashMap<String, BTreeSet<String>> = HashMap::new();
-    {
-        let mut stmt = store.conn().prepare(
+        let s_sql = format!(
             "SELECT c.ticket_id, cs.file_path, cs.symbol_qname
              FROM commit_symbols cs
              JOIN commits c ON c.commit_sha = cs.commit_sha
-             WHERE c.is_reachable = 1",
-        )?;
-        for (tid, fp, qname) in stmt
-            .query_map([], |r| {
+             WHERE c.is_reachable = 1 AND c.ticket_id IN ({placeholders})"
+        );
+        let mut s_stmt = store.conn().prepare(&s_sql)?;
+        for (tid, fp, qname) in s_stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -865,22 +983,28 @@ fn run_tickets_agg(
             })?
             .flatten()
         {
-            if tid_set.contains(&tid) && !cfg.is_excluded(&fp) {
+            if !cfg.is_excluded(&fp) {
                 func_tickets.entry(qname).or_default().insert(tid);
             }
         }
-    }
 
-    let mut table_tickets: HashMap<String, BTreeSet<String>> = HashMap::new();
-    {
-        let mut stmt = store
-            .conn()
-            .prepare("SELECT ticket_id, table_name FROM ddl_events WHERE ticket_id IS NOT NULL")?;
-        for (tid, tname) in stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        let d_sql = format!(
+            "SELECT ticket_id, table_name, source_path
+             FROM ddl_events
+             WHERE ticket_id IN ({placeholders})"
+        );
+        let mut d_stmt = store.conn().prepare(&d_sql)?;
+        for (tid, tname, sp) in d_stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
             .flatten()
         {
-            if tid_set.contains(&tid) {
+            if !cfg.is_excluded(&sp) {
                 table_tickets.entry(tname).or_default().insert(tid);
             }
         }
@@ -975,9 +1099,195 @@ fn enclosing_symbol_for_line(syms: &[BlobSymbol], line_no: i64) -> String {
         .unwrap_or_else(|| "top-level".to_string())
 }
 
+fn build_remaining(
+    rem_all: Vec<String>,
+    req: &FindRequest,
+    cfg: &CompiledConfig,
+) -> (usize, Vec<String>, bool) {
+    let remaining_count = rem_all.len();
+    let tail_cap = if req.all {
+        usize::MAX
+    } else {
+        cfg.raw.limits.tail_ids_limit
+    };
+    let remaining_truncated = remaining_count > tail_cap;
+    let remaining_ids = rem_all.into_iter().take(tail_cap).collect();
+    (remaining_count, remaining_ids, remaining_truncated)
+}
+
+fn is_indexable_ident(term: &str) -> bool {
+    let mut chars = term.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && code_intel::is_significant_ident(term)
+}
+
+fn clause_is_indexable(cl: &AndClause) -> bool {
+    !cl.alts.is_empty() && cl.alts.iter().all(|a| is_indexable_ident(&a.term))
+}
+
+fn line_matches_refs_query(
+    line: &str,
+    path_ctx: &str,
+    enclosing_sym: &str,
+    clauses: &[AndClause],
+    nots: &[ExpandedQuery],
+    case_sensitive: bool,
+    force_wb: bool,
+) -> bool {
+    if clauses.is_empty() {
+        return false;
+    }
+    let enclosing_ctx = if enclosing_sym == "top-level" {
+        ""
+    } else {
+        enclosing_sym
+    };
+    let multi_clause = clauses.len() > 1;
+    let mut any_on_line = false;
+    for cl in clauses {
+        let on_line = cl
+            .alts
+            .iter()
+            .any(|alt| alt_matches_text(line, alt, case_sensitive, force_wb));
+        if on_line {
+            any_on_line = true;
+            continue;
+        }
+        if !multi_clause {
+            return false;
+        }
+        let on_path = cl
+            .alts
+            .iter()
+            .any(|alt| alt_matches_text(path_ctx, alt, case_sensitive, force_wb));
+        let on_enc = !enclosing_ctx.is_empty()
+            && cl
+                .alts
+                .iter()
+                .any(|alt| alt_matches_text(enclosing_ctx, alt, case_sensitive, force_wb));
+        if !on_path && !on_enc {
+            return false;
+        }
+    }
+    if !any_on_line {
+        return false;
+    }
+    if !nots.is_empty() {
+        let combined = format!("{path_ctx} {enclosing_ctx} {line}");
+        if matches_any_not(&combined, nots, case_sensitive) {
+            return false;
+        }
+    }
+    true
+}
+
+fn candidate_files_for_indexable_clause(
+    cfg: &CompiledConfig,
+    store: &Store,
+    cl: &AndClause,
+    multi_clause: bool,
+    case_sensitive: bool,
+    force_wb: bool,
+    worktree_cache: Option<&Vec<(String, String)>>,
+) -> Result<HashMap<String, String>, EngineError> {
+    let mut files: HashMap<String, String> = HashMap::new();
+    let mut stmt_exact = store.conn().prepare_cached(
+        "SELECT DISTINCT w.file_path, w.blob_sha
+         FROM blob_refs r
+         JOIN worktree_stat_cache w ON w.blob_sha = r.blob_sha
+         WHERE r.target_name = ?1",
+    )?;
+    let mut stmt_lower = store.conn().prepare_cached(
+        "SELECT DISTINCT w.file_path, w.blob_sha
+         FROM blob_refs r
+         JOIN worktree_stat_cache w ON w.blob_sha = r.blob_sha
+         WHERE r.target_lower = ?1",
+    )?;
+
+    for alt in &cl.alts {
+        let eff_cs = case_sensitive && !alt.is_alias;
+        let rows = if eff_cs {
+            stmt_exact
+                .query_map([&alt.term], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .flatten()
+                .collect::<Vec<_>>()
+        } else {
+            let low = alt.term.to_ascii_lowercase();
+            stmt_lower
+                .query_map([&low], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        for (fp, sha) in rows {
+            if !cfg.is_excluded(&fp) {
+                files.entry(fp).or_insert(sha);
+            }
+        }
+    }
+
+    if multi_clause {
+        if let Some(wc) = worktree_cache {
+            for (fp, sha) in wc {
+                if cfg.is_excluded(fp) || files.contains_key(fp) {
+                    continue;
+                }
+                let disp = cfg.strip_display_prefix(fp);
+                let matched = cl.alts.iter().any(|alt| {
+                    alt_matches_text(fp, alt, case_sensitive, force_wb)
+                        || alt_matches_text(&disp, alt, case_sensitive, force_wb)
+                });
+                if matched {
+                    files.insert(fp.clone(), sha.clone());
+                }
+            }
+        }
+        let mut stmt_sym = store.conn().prepare_cached(
+            "SELECT w.file_path, w.blob_sha, bs.symbol_qname, bs.symbol_name
+             FROM blob_symbols bs
+             JOIN worktree_stat_cache w ON w.blob_sha = bs.blob_sha
+             WHERE LOWER(bs.symbol_qname) LIKE ?1 OR LOWER(bs.symbol_name) LIKE ?1",
+        )?;
+        for alt in &cl.alts {
+            let pat = format!("%{}%", alt.term.to_ascii_lowercase());
+            for (fp, sha, sqn, sn) in stmt_sym
+                .query_map([&pat], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .flatten()
+            {
+                if cfg.is_excluded(&fp) || files.contains_key(&fp) {
+                    continue;
+                }
+                if alt_matches_text(&sqn, alt, case_sensitive, force_wb)
+                    || alt_matches_text(&sn, alt, case_sensitive, force_wb)
+                {
+                    files.insert(fp, sha);
+                }
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_refs_axis(
     cfg: &CompiledConfig,
     store: &Store,
+    sync_in_progress: bool,
     exp: &ExpandedQuery,
     nots: &[ExpandedQuery],
     req: &FindRequest,
@@ -996,6 +1306,20 @@ fn run_refs_axis(
     }
 
     let mut raw_hits: Vec<RawRefHit> = Vec::new();
+    let has_indexable_clause = exp.clauses.iter().any(clause_is_indexable);
+    let can_use_fast_a = req.git_ref.is_none()
+        && !req.part
+        && !sync_in_progress
+        && exp.clauses.len() == 1
+        && clause_is_indexable(&exp.clauses[0])
+        && nots.is_empty()
+        && !req.lines;
+    let can_use_fast_b = req.git_ref.is_none()
+        && !req.part
+        && !sync_in_progress
+        && !can_use_fast_a
+        && has_indexable_clause;
+
     if let Some(ref rev) = req.git_ref {
         for (rel, blob_sha) in list_git_tree_blobs(cfg, rev)? {
             if cfg.is_excluded(&rel) {
@@ -1008,29 +1332,273 @@ fn run_refs_axis(
                 continue;
             }
             let text = String::from_utf8_lossy(&bytes);
-            let mut matched_lines: Vec<(i64, String)> = Vec::new();
+            let mut cand_lines: Vec<(i64, String)> = Vec::new();
             for (idx, line) in text.lines().enumerate() {
-                if matches_all_clauses(line, &exp.clauses, case_sensitive, force_wb)
-                    && !matches_any_not(line, nots, case_sensitive)
-                {
-                    matched_lines.push((idx as i64 + 1, line.trim().to_string()));
+                let any_line = exp.clauses.iter().any(|cl| {
+                    cl.alts
+                        .iter()
+                        .any(|alt| alt_matches_text(line, alt, case_sensitive, force_wb))
+                });
+                if any_line {
+                    cand_lines.push((idx as i64 + 1, line.to_string()));
                 }
             }
-            if matched_lines.is_empty() {
+            if cand_lines.is_empty() {
                 continue;
             }
             let symbols = resolve_git_blob_by_sha_ro(cfg, store, &rel, &blob_sha)
                 .map(|p| p.symbols)
                 .unwrap_or_default();
             let disp = cfg.strip_display_prefix(&rel);
-            for (line_no, line_text) in matched_lines {
+            let path_ctx = format!("{rel} {disp}");
+            for (line_no, raw_line) in cand_lines {
                 let enc = enclosing_symbol_for_line(&symbols, line_no);
-                raw_hits.push(RawRefHit {
-                    display_path: disp.clone(),
+                if line_matches_refs_query(
+                    &raw_line,
+                    &path_ctx,
+                    &enc,
+                    &exp.clauses,
+                    nots,
+                    case_sensitive,
+                    force_wb,
+                ) {
+                    raw_hits.push(RawRefHit {
+                        display_path: disp.clone(),
+                        line_no,
+                        enclosing: enc,
+                        line_text: raw_line.trim().to_string(),
+                    });
+                }
+            }
+        }
+    } else if can_use_fast_a {
+        #[derive(Clone)]
+        struct FastAHit {
+            rel_path: String,
+            display_path: String,
+            line_no: i64,
+            enclosing: String,
+        }
+
+        let mut stmt_exact = store.conn().prepare_cached(
+            "SELECT w.file_path, r.line_no, r.enclosing_qname
+             FROM blob_refs r
+             JOIN worktree_stat_cache w ON w.blob_sha = r.blob_sha
+             WHERE r.target_name = ?1",
+        )?;
+        let mut stmt_lower = store.conn().prepare_cached(
+            "SELECT w.file_path, r.line_no, r.enclosing_qname
+             FROM blob_refs r
+             JOIN worktree_stat_cache w ON w.blob_sha = r.blob_sha
+             WHERE r.target_lower = ?1",
+        )?;
+
+        let mut fast_hits: Vec<FastAHit> = Vec::new();
+        for alt in &exp.clauses[0].alts {
+            let eff_cs = case_sensitive && !alt.is_alias;
+            let rows = if eff_cs {
+                stmt_exact
+                    .query_map([&alt.term], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .flatten()
+                    .collect::<Vec<_>>()
+            } else {
+                let low = alt.term.to_ascii_lowercase();
+                stmt_lower
+                    .query_map([&low], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .flatten()
+                    .collect::<Vec<_>>()
+            };
+            for (rel_path, line_no, enc) in rows {
+                if cfg.is_excluded(&rel_path) {
+                    continue;
+                }
+                let display_path = cfg.strip_display_prefix(&rel_path);
+                let enclosing = if enc.is_empty() {
+                    "top-level".to_string()
+                } else {
+                    enc
+                };
+                fast_hits.push(FastAHit {
+                    rel_path,
+                    display_path,
                     line_no,
-                    enclosing: enc,
+                    enclosing,
+                });
+            }
+        }
+        fast_hits.sort_by(|a, b| {
+            a.display_path
+                .cmp(&b.display_path)
+                .then_with(|| a.line_no.cmp(&b.line_no))
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+        fast_hits.dedup_by(|a, b| a.display_path == b.display_path && a.line_no == b.line_no);
+
+        if fast_hits.len() <= 15 {
+            let mut file_lines_cache: HashMap<String, Vec<String>> = HashMap::new();
+            for fh in &fast_hits {
+                if !file_lines_cache.contains_key(&fh.rel_path) {
+                    let abs = cfg.repo_root.join(&fh.rel_path);
+                    let lines_vec = match std::fs::read(&abs) {
+                        Ok(bytes) if !code_intel::is_probably_binary(&bytes) => {
+                            String::from_utf8_lossy(&bytes)
+                                .lines()
+                                .map(|l| l.trim().to_string())
+                                .collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    file_lines_cache.insert(fh.rel_path.clone(), lines_vec);
+                }
+            }
+            for fh in fast_hits {
+                let line_text = file_lines_cache
+                    .get(&fh.rel_path)
+                    .and_then(|ls| {
+                        let idx = usize::try_from(fh.line_no.saturating_sub(1)).ok()?;
+                        ls.get(idx).cloned()
+                    })
+                    .unwrap_or_default();
+                raw_hits.push(RawRefHit {
+                    display_path: fh.display_path,
+                    line_no: fh.line_no,
+                    enclosing: fh.enclosing,
                     line_text,
                 });
+            }
+        } else {
+            for fh in fast_hits {
+                raw_hits.push(RawRefHit {
+                    display_path: fh.display_path,
+                    line_no: fh.line_no,
+                    enclosing: fh.enclosing,
+                    line_text: String::new(),
+                });
+            }
+        }
+    } else if can_use_fast_b {
+        let multi_clause = exp.clauses.len() > 1;
+        let worktree_cache: Option<Vec<(String, String)>> = if multi_clause {
+            let mut stmt = store
+                .conn()
+                .prepare("SELECT file_path, blob_sha FROM worktree_stat_cache")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .flatten()
+                .collect::<Vec<_>>();
+            Some(rows)
+        } else {
+            None
+        };
+
+        let mut intersected: Option<HashMap<String, String>> = None;
+        for cl in &exp.clauses {
+            if !clause_is_indexable(cl) {
+                continue;
+            }
+            let cand = candidate_files_for_indexable_clause(
+                cfg,
+                store,
+                cl,
+                multi_clause,
+                case_sensitive,
+                force_wb,
+                worktree_cache.as_ref(),
+            )?;
+            intersected = Some(match intersected {
+                None => cand,
+                Some(mut prev) => {
+                    prev.retain(|fp, _| cand.contains_key(fp));
+                    prev
+                }
+            });
+        }
+
+        let mut cand_list: Vec<(String, String)> =
+            intersected.unwrap_or_default().into_iter().collect();
+        cand_list.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut stmt_syms = store.conn().prepare_cached(
+            "SELECT symbol_qname, symbol_name, kind, start_line, doc_start_line, end_line,
+                    signature, norm_ast_hash
+             FROM blob_symbols
+             WHERE blob_sha = ?1
+             ORDER BY start_line ASC",
+        )?;
+
+        for (rel_path, blob_sha) in cand_list {
+            if cfg.is_excluded(&rel_path) {
+                continue;
+            }
+            let abs = cfg.repo_root.join(&rel_path);
+            let Ok(bytes) = std::fs::read(&abs) else {
+                continue;
+            };
+            if code_intel::is_probably_binary(&bytes) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let mut cand_lines: Vec<(i64, String)> = Vec::new();
+            for (idx, line) in text.lines().enumerate() {
+                let any_line = exp.clauses.iter().any(|cl| {
+                    cl.alts
+                        .iter()
+                        .any(|alt| alt_matches_text(line, alt, case_sensitive, force_wb))
+                });
+                if any_line {
+                    cand_lines.push((idx as i64 + 1, line.to_string()));
+                }
+            }
+            if cand_lines.is_empty() {
+                continue;
+            }
+            let symbols: Vec<BlobSymbol> = stmt_syms
+                .query_map([&blob_sha], |r| {
+                    Ok(BlobSymbol {
+                        symbol_qname: r.get(0)?,
+                        symbol_name: r.get(1)?,
+                        kind: SymbolKind::from_db(&r.get::<_, String>(2)?),
+                        start_line: r.get(3)?,
+                        doc_start_line: r.get(4)?,
+                        end_line: r.get(5)?,
+                        signature: r.get(6)?,
+                        norm_ast_hash: r.get(7)?,
+                    })
+                })?
+                .flatten()
+                .collect();
+            let disp = cfg.strip_display_prefix(&rel_path);
+            let path_ctx = format!("{rel_path} {disp}");
+            for (line_no, raw_line) in cand_lines {
+                let enc = enclosing_symbol_for_line(&symbols, line_no);
+                if line_matches_refs_query(
+                    &raw_line,
+                    &path_ctx,
+                    &enc,
+                    &exp.clauses,
+                    nots,
+                    case_sensitive,
+                    force_wb,
+                ) {
+                    raw_hits.push(RawRefHit {
+                        display_path: disp.clone(),
+                        line_no,
+                        enclosing: enc,
+                        line_text: raw_line.trim().to_string(),
+                    });
+                }
             }
         }
     } else {
@@ -1045,15 +1613,18 @@ fn run_refs_axis(
                 continue;
             }
             let text = String::from_utf8_lossy(&bytes);
-            let mut matched_lines: Vec<(i64, String)> = Vec::new();
+            let mut cand_lines: Vec<(i64, String)> = Vec::new();
             for (idx, line) in text.lines().enumerate() {
-                if matches_all_clauses(line, &exp.clauses, case_sensitive, force_wb)
-                    && !matches_any_not(line, nots, case_sensitive)
-                {
-                    matched_lines.push((idx as i64 + 1, line.trim().to_string()));
+                let any_line = exp.clauses.iter().any(|cl| {
+                    cl.alts
+                        .iter()
+                        .any(|alt| alt_matches_text(line, alt, case_sensitive, force_wb))
+                });
+                if any_line {
+                    cand_lines.push((idx as i64 + 1, line.to_string()));
                 }
             }
-            if matched_lines.is_empty() {
+            if cand_lines.is_empty() {
                 continue;
             }
             let symbols = resolve_parsed_at_ref_ro(cfg, store, &entry.rel_path, None)
@@ -1062,17 +1633,35 @@ fn run_refs_axis(
                 .map(|p| p.symbols)
                 .unwrap_or_default();
             let disp = cfg.strip_display_prefix(&entry.rel_path);
-            for (line_no, line_text) in matched_lines {
+            let path_ctx = format!("{} {disp}", entry.rel_path);
+            for (line_no, raw_line) in cand_lines {
                 let enc = enclosing_symbol_for_line(&symbols, line_no);
-                raw_hits.push(RawRefHit {
-                    display_path: disp.clone(),
-                    line_no,
-                    enclosing: enc,
-                    line_text,
-                });
+                if line_matches_refs_query(
+                    &raw_line,
+                    &path_ctx,
+                    &enc,
+                    &exp.clauses,
+                    nots,
+                    case_sensitive,
+                    force_wb,
+                ) {
+                    raw_hits.push(RawRefHit {
+                        display_path: disp.clone(),
+                        line_no,
+                        enclosing: enc,
+                        line_text: raw_line.trim().to_string(),
+                    });
+                }
             }
         }
     }
+
+    raw_hits.sort_by(|a, b| {
+        a.display_path
+            .cmp(&b.display_path)
+            .then_with(|| a.line_no.cmp(&b.line_no))
+    });
+    raw_hits.dedup_by(|a, b| a.display_path == b.display_path && a.line_no == b.line_no);
 
     let total_hits = raw_hits.len();
     let stage = if total_hits <= 15 || req.lines {
@@ -1084,16 +1673,13 @@ fn run_refs_axis(
     };
 
     if stage == "lines" {
-        let cap = if req.all {
+        let cap = req.limit.unwrap_or(if req.all || total_hits <= 15 {
             usize::MAX
         } else {
-            req.limit.unwrap_or(if total_hits <= 15 {
-                usize::MAX
-            } else {
-                cfg.raw.limits.default_list_limit
-            })
-        };
+            cfg.raw.limits.default_list_limit
+        });
         let mut line_hits = Vec::new();
+        let mut rem_all = Vec::new();
         for h in raw_hits {
             let id_key = format!("{}:{}", h.display_path, h.line_no);
             if seen_ids.contains(&id_key) {
@@ -1108,18 +1694,31 @@ fn run_refs_axis(
                     enclosing_symbol: h.enclosing,
                     line_text: h.line_text,
                 });
+            } else {
+                rem_all.push(id_key);
             }
         }
+        let (remaining_count, remaining_ids, remaining_truncated) =
+            build_remaining(rem_all, req, cfg);
         return Ok(FindRefsDto {
             total_hits,
             stage: stage.to_string(),
             line_hits,
             file_groups: Vec::new(),
+            remaining_count,
+            remaining_ids,
+            remaining_truncated,
         });
     }
 
+    let mut dup_by_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_file: BTreeMap<String, BTreeMap<String, Vec<i64>>> = BTreeMap::new();
     for h in raw_hits {
+        let id_key = format!("{}:{}", h.display_path, h.line_no);
+        if seen_ids.contains(&id_key) {
+            *dup_by_file.entry(h.display_path).or_default() += 1;
+            continue;
+        }
         by_file
             .entry(h.display_path)
             .or_default()
@@ -1127,8 +1726,11 @@ fn run_refs_axis(
             .or_default()
             .push(h.line_no);
     }
+    for (dp, cnt) in dup_by_file {
+        already_shown.push(format!("{dp}({cnt})"));
+    }
 
-    let mut file_groups: Vec<FindRefFileGroupDto> = by_file
+    let all_groups: Vec<FindRefFileGroupDto> = by_file
         .into_iter()
         .map(|(display_path, funcs)| {
             let mut entries: Vec<FindRefFuncLocsDto> = funcs
@@ -1137,11 +1739,7 @@ fn run_refs_axis(
                     lines.sort();
                     lines.dedup();
                     let count = lines.len();
-                    FindRefFuncLocsDto {
-                        func,
-                        lines: if stage == "locs" { lines } else { Vec::new() },
-                        count,
-                    }
+                    FindRefFuncLocsDto { func, lines, count }
                 })
                 .collect();
             if stage == "counts" {
@@ -1154,16 +1752,34 @@ fn run_refs_axis(
         })
         .collect();
 
-    if !req.all {
-        let file_cap = req.limit.unwrap_or(100);
-        file_groups.truncate(file_cap);
+    let file_cap = req.limit.unwrap_or(if req.all { usize::MAX } else { 100 });
+    let mut file_groups = Vec::new();
+    let mut rem_all = Vec::new();
+    for (idx, mut fg) in all_groups.into_iter().enumerate() {
+        if idx < file_cap {
+            for fe in &mut fg.func_entries {
+                for ln in &fe.lines {
+                    seen_ids.insert(format!("{}:{ln}", fg.display_path));
+                }
+                if stage == "counts" {
+                    fe.lines.clear();
+                }
+            }
+            file_groups.push(fg);
+        } else {
+            rem_all.push(fg.display_path);
+        }
     }
+    let (remaining_count, remaining_ids, remaining_truncated) = build_remaining(rem_all, req, cfg);
 
     Ok(FindRefsDto {
         total_hits,
         stage: stage.to_string(),
         line_hits: Vec::new(),
         file_groups,
+        remaining_count,
+        remaining_ids,
+        remaining_truncated,
     })
 }
 
@@ -1243,32 +1859,34 @@ fn run_symbols_axis(
     }
 
     let total_hits = matched.len();
-    let cap = if req.all {
+    let cap = req.limit.unwrap_or(if req.all {
         usize::MAX
     } else {
-        req.limit.unwrap_or(cfg.raw.limits.default_list_limit)
-    };
-    let mut eligible = Vec::new();
+        cfg.raw.limits.default_list_limit
+    });
+    let mut shown = Vec::new();
+    let mut rem_all = Vec::new();
     for row in matched {
         let id_key = format!("{}::{}", row.display_path, row.symbol_qname);
         if seen_ids.contains(&id_key) {
             already_shown.push(id_key);
+            continue;
+        }
+        if shown.len() < cap {
+            seen_ids.insert(id_key);
+            shown.push(row);
         } else {
-            eligible.push((id_key, row));
+            rem_all.push(id_key);
         }
     }
-    let eligible_len = eligible.len();
-    let mut shown = Vec::new();
-    for (id_key, row) in eligible.into_iter().take(cap) {
-        seen_ids.insert(id_key);
-        shown.push(row);
-    }
-    let remaining_count = eligible_len.saturating_sub(shown.len());
+    let (remaining_count, remaining_ids, remaining_truncated) = build_remaining(rem_all, req, cfg);
 
     Ok(FindSymbolsDto {
         total_hits,
         shown,
         remaining_count,
+        remaining_ids,
+        remaining_truncated,
     })
 }
 
@@ -1290,10 +1908,10 @@ fn run_db_axis(
     let mut tbl_scores: HashMap<String, f64> = HashMap::new();
     let mut matched_cols_by_tbl: HashMap<String, BTreeSet<String>> = HashMap::new();
 
-    for (eid, s) in fts_query_entity_scores(store, "entity_kind = 'db_table'", exp, None, 200)? {
+    for (eid, s) in fts_query_entity_scores(store, "entity_kind = 'db_table'", exp, None, None)? {
         *tbl_scores.entry(eid).or_insert(0.0) += s;
     }
-    for (eid, s) in fts_query_entity_scores(store, "entity_kind = 'db_col'", exp, None, 300)? {
+    for (eid, s) in fts_query_entity_scores(store, "entity_kind = 'db_col'", exp, None, None)? {
         if let Some((t, c)) = eid.split_once('.') {
             *tbl_scores.entry(t.to_string()).or_insert(0.0) += s;
             matched_cols_by_tbl
@@ -1387,28 +2005,33 @@ fn run_db_axis(
     }
 
     let total_hits = rows.len();
-    let cap = if req.all {
+    let cap = req.limit.unwrap_or(if req.all {
         usize::MAX
     } else {
-        req.limit.unwrap_or(cfg.raw.limits.default_list_limit)
-    };
-    let mut eligible = Vec::new();
+        cfg.raw.limits.default_list_limit
+    });
+    let mut shown = Vec::new();
+    let mut rem_all = Vec::new();
     for row in rows {
         if seen_ids.contains(&row.table_name) {
             already_shown.push(row.table_name);
+            continue;
+        }
+        if shown.len() < cap {
+            seen_ids.insert(row.table_name.clone());
+            shown.push(row);
         } else {
-            eligible.push(row);
+            rem_all.push(row.table_name);
         }
     }
-    let mut shown = Vec::new();
-    for row in eligible.into_iter().take(cap) {
-        seen_ids.insert(row.table_name.clone());
-        shown.push(row);
-    }
+    let (remaining_count, remaining_ids, remaining_truncated) = build_remaining(rem_all, req, cfg);
     Ok(FindDbDto {
         total_hits,
         db_offline_warning,
         shown,
+        remaining_count,
+        remaining_ids,
+        remaining_truncated,
     })
 }
 
@@ -1442,7 +2065,7 @@ fn run_docs_axis(
             ));
         }
     } else {
-        let scores = fts_query_entity_scores(store, "entity_kind = 'doc'", exp, None, 200)?;
+        let scores = fts_query_entity_scores(store, "entity_kind = 'doc'", exp, None, None)?;
         let mut ranked: Vec<(String, f64)> = scores.into_iter().collect();
         ranked.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
@@ -1514,25 +2137,33 @@ fn run_docs_axis(
     }
 
     let total_hits = rows.len();
-    let cap = if req.all {
+    let cap = req.limit.unwrap_or(if req.all {
         usize::MAX
     } else {
-        req.limit.unwrap_or(cfg.raw.limits.default_list_limit)
-    };
-    let mut eligible = Vec::new();
+        cfg.raw.limits.default_list_limit
+    });
+    let mut shown = Vec::new();
+    let mut rem_all = Vec::new();
     for row in rows {
         if seen_ids.contains(&row.section_id) {
             already_shown.push(row.section_id);
+            continue;
+        }
+        if shown.len() < cap {
+            seen_ids.insert(row.section_id.clone());
+            shown.push(row);
         } else {
-            eligible.push(row);
+            rem_all.push(row.section_id);
         }
     }
-    let mut shown = Vec::new();
-    for row in eligible.into_iter().take(cap) {
-        seen_ids.insert(row.section_id.clone());
-        shown.push(row);
-    }
-    Ok(FindDocsDto { total_hits, shown })
+    let (remaining_count, remaining_ids, remaining_truncated) = build_remaining(rem_all, req, cfg);
+    Ok(FindDocsDto {
+        total_hits,
+        shown,
+        remaining_count,
+        remaining_ids,
+        remaining_truncated,
+    })
 }
 
 fn run_okf_axis(
@@ -1544,7 +2175,7 @@ fn run_okf_axis(
     seen_ids: &mut HashSet<String>,
     already_shown: &mut Vec<String>,
 ) -> Result<FindOkfDto, EngineError> {
-    let scores = fts_query_entity_scores(store, "entity_kind = 'okf'", exp, None, 200)?;
+    let scores = fts_query_entity_scores(store, "entity_kind = 'okf'", exp, None, None)?;
     let mut ranked: Vec<(String, f64)> = scores.into_iter().collect();
     ranked.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
@@ -1595,23 +2226,31 @@ fn run_okf_axis(
     }
 
     let total_hits = rows.len();
-    let cap = if req.all {
+    let cap = req.limit.unwrap_or(if req.all {
         usize::MAX
     } else {
-        req.limit.unwrap_or(cfg.raw.limits.default_list_limit)
-    };
-    let mut eligible = Vec::new();
+        cfg.raw.limits.default_list_limit
+    });
+    let mut shown = Vec::new();
+    let mut rem_all = Vec::new();
     for row in rows {
         if seen_ids.contains(&row.concept_id) {
             already_shown.push(row.concept_id);
+            continue;
+        }
+        if shown.len() < cap {
+            seen_ids.insert(row.concept_id.clone());
+            shown.push(row);
         } else {
-            eligible.push(row);
+            rem_all.push(row.concept_id);
         }
     }
-    let mut shown = Vec::new();
-    for row in eligible.into_iter().take(cap) {
-        seen_ids.insert(row.concept_id.clone());
-        shown.push(row);
-    }
-    Ok(FindOkfDto { total_hits, shown })
+    let (remaining_count, remaining_ids, remaining_truncated) = build_remaining(rem_all, req, cfg);
+    Ok(FindOkfDto {
+        total_hits,
+        shown,
+        remaining_count,
+        remaining_ids,
+        remaining_truncated,
+    })
 }

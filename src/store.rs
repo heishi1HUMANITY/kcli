@@ -335,6 +335,22 @@ fn apply_ro_pragmas(conn: &Connection) -> Result<(), StoreError> {
 fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(SCHEMA_DDL)?;
+    {
+        let mut stmt = tx.prepare("PRAGMA table_info(blob_refs)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !cols.iter().any(|c| c == "ref_kind") {
+            tx.execute_batch(
+                "ALTER TABLE blob_refs ADD COLUMN ref_kind TEXT NOT NULL DEFAULT 'ident';",
+            )?;
+        }
+        if !cols.iter().any(|c| c == "qualifier") {
+            tx.execute_batch(
+                "ALTER TABLE blob_refs ADD COLUMN qualifier TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+    }
     tx.execute(
         "INSERT INTO index_meta (key, value) VALUES ('schema_version', '1')
          ON CONFLICT(key) DO NOTHING",
@@ -445,11 +461,14 @@ CREATE TABLE IF NOT EXISTS blob_refs (
     target_lower    TEXT NOT NULL,
     enclosing_qname TEXT NOT NULL DEFAULT '',
     line_no         INTEGER NOT NULL,
-    is_definition   INTEGER NOT NULL DEFAULT 0
+    is_definition   INTEGER NOT NULL DEFAULT 0,
+    ref_kind        TEXT NOT NULL DEFAULT 'ident',
+    qualifier       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_blob_refs_target ON blob_refs(blob_sha, target_name);
 CREATE INDEX IF NOT EXISTS idx_blob_refs_lower  ON blob_refs(blob_sha, target_lower);
 CREATE INDEX IF NOT EXISTS idx_blob_refs_lower_lookup ON blob_refs(target_lower, blob_sha);
+CREATE INDEX IF NOT EXISTS idx_blob_refs_target_lookup ON blob_refs(target_name, blob_sha);
 
 CREATE TABLE IF NOT EXISTS db_tables (
     table_name       TEXT PRIMARY KEY,
@@ -482,6 +501,7 @@ CREATE TABLE IF NOT EXISTS ddl_events (
     event_date  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ddl_events_table ON ddl_events(table_name);
+CREATE INDEX IF NOT EXISTS idx_ddl_events_ticket ON ddl_events(ticket_id);
 
 CREATE TABLE IF NOT EXISTS doc_sections (
     section_id    TEXT PRIMARY KEY,
