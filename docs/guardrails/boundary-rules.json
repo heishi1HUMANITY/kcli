@@ -1,0 +1,324 @@
+{
+  "version": 1,
+  "source_roots": [
+    "src"
+  ],
+  "rules": [
+    {
+      "id": "engine-no-cli",
+      "from": "engine",
+      "forbid": "cli",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "format-no-cli",
+      "from": "format",
+      "forbid": "cli",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "format-no-store",
+      "from": "format",
+      "forbid": "store",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "format-no-code-intel",
+      "from": "format",
+      "forbid": "code_intel",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "format-no-git-ingest",
+      "from": "format",
+      "forbid": "git_ingest",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "format-no-schema-ingest",
+      "from": "format",
+      "forbid": "schema_ingest",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "format-no-doc-ingest",
+      "from": "format",
+      "forbid": "doc_ingest",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "format-no-cooccur",
+      "from": "format",
+      "forbid": "cooccur",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "okf-no-cli",
+      "from": "okf",
+      "forbid": "cli",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "okf-no-engine",
+      "from": "okf",
+      "forbid": "engine",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "okf-no-format",
+      "from": "okf",
+      "forbid": "format",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "code-intel-no-cli",
+      "from": "code_intel",
+      "forbid": "cli",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "code-intel-no-engine",
+      "from": "code_intel",
+      "forbid": "engine",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "code-intel-no-format",
+      "from": "code_intel",
+      "forbid": "format",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "git-ingest-no-cli",
+      "from": "git_ingest",
+      "forbid": "cli",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "git-ingest-no-engine",
+      "from": "git_ingest",
+      "forbid": "engine",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "git-ingest-no-format",
+      "from": "git_ingest",
+      "forbid": "format",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "schema-ingest-no-cli",
+      "from": "schema_ingest",
+      "forbid": "cli",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "schema-ingest-no-engine",
+      "from": "schema_ingest",
+      "forbid": "engine",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "schema-ingest-no-format",
+      "from": "schema_ingest",
+      "forbid": "format",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "doc-ingest-no-cli",
+      "from": "doc_ingest",
+      "forbid": "cli",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "doc-ingest-no-engine",
+      "from": "doc_ingest",
+      "forbid": "engine",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "doc-ingest-no-format",
+      "from": "doc_ingest",
+      "forbid": "format",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "cooccur-no-cli",
+      "from": "cooccur",
+      "forbid": "cli",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "cooccur-no-engine",
+      "from": "cooccur",
+      "forbid": "engine",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "cooccur-no-format",
+      "from": "cooccur",
+      "forbid": "format",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "store-no-cli",
+      "from": "store",
+      "forbid": "cli",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "store-no-engine",
+      "from": "store",
+      "forbid": "engine",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "store-no-format",
+      "from": "store",
+      "forbid": "format",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "store-no-okf",
+      "from": "store",
+      "forbid": "okf",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "store-no-code-intel",
+      "from": "store",
+      "forbid": "code_intel",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "store-no-git-ingest",
+      "from": "store",
+      "forbid": "git_ingest",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "store-no-schema-ingest",
+      "from": "store",
+      "forbid": "schema_ingest",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "store-no-doc-ingest",
+      "from": "store",
+      "forbid": "doc_ingest",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "store-no-cooccur",
+      "from": "store",
+      "forbid": "cooccur",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "config-no-cli",
+      "from": "config",
+      "forbid": "cli",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "config-no-engine",
+      "from": "config",
+      "forbid": "engine",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "config-no-format",
+      "from": "config",
+      "forbid": "format",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "config-no-okf",
+      "from": "config",
+      "forbid": "okf",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "config-no-store",
+      "from": "config",
+      "forbid": "store",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "config-no-code-intel",
+      "from": "config",
+      "forbid": "code_intel",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "config-no-git-ingest",
+      "from": "config",
+      "forbid": "git_ingest",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "config-no-schema-ingest",
+      "from": "config",
+      "forbid": "schema_ingest",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "config-no-doc-ingest",
+      "from": "config",
+      "forbid": "doc_ingest",
+      "mode": "transitive",
+      "require_modules_present": true
+    },
+    {
+      "id": "config-no-cooccur",
+      "from": "config",
+      "forbid": "cooccur",
+      "mode": "transitive",
+      "require_modules_present": true
+    }
+  ],
+  "baseline_debt": []
+}

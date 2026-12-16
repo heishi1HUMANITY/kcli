@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "scope": "kcli-pre-code-guardrails",
+  "owner": "heishi1HUMANITY",
+  "review_required": true,
+  "mandatory_checks": [
+    {"id": "spec-invariants", "min_evidence": "command", "skip_policy": "forbid"},
+    {"id": "guardrail-tests", "min_evidence": "command", "skip_policy": "forbid"}
+  ],
+  "exceptions": []
+}

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "github": {
+    "hosts": ["github.com"],
+    "host": "github.com"
+  },
+  "milestones": {
+    "required": true
+  },
+  "phase_order": [
+    "Phase 1: Core Foundation & SQLite Store",
+    "Phase 2: Stack-Agnostic Ingestion Adapters",
+    "Phase 3: OKF v0.3 Knowledge & Pinpoint Verifier",
+    "Phase 4: Query Engine & Agent-Optimized CLI",
+    "Phase 5: Migration, Harness Integration & E2E"
+  ],
+  "branches": {
+    "prefix": "feat/issue-",
+    "protected_patterns": ["main", "master", "release/*"]
+  },
+  "verification": {
+    "command": ["{python}", ".agent-harness/verify.py"],
+    "require_executed_tests": true,
+    "skip_policy": "forbid"
+  }
+}

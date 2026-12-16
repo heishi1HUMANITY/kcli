@@ -11,3 +11,7 @@
 # Environment & OS files
 .env
 .DS_Store
+
+# Python guardrail caches
+__pycache__/
+*.py[cod]

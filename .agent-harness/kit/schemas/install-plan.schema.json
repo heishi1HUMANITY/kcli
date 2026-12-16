@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentHarnessKit exact reviewed install plan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "kit_version",
+    "target_root_sha256",
+    "template_digests",
+    "input_snapshot",
+    "checks",
+    "scaffold_only",
+    "outputs",
+    "preserved_paths",
+    "plan_digest"
+  ],
+  "properties": {
+    "version": {"const": 1},
+    "kit_version": {"type": "string", "minLength": 1},
+    "target_root_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+    "template_digests": {
+      "type": "object",
+      "additionalProperties": {"type": "string"}
+    },
+    "input_snapshot": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["string", "null"]
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "argv"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "argv": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1}
+          },
+          "kind": {"type": "string", "enum": ["command", "junit"]},
+          "report_path": {"type": "string", "minLength": 1},
+          "skip_policy": {"type": "string", "enum": ["forbid", "allow_partial"]},
+          "require_executed_tests": {"type": "boolean"}
+        }
+      }
+    },
+    "scaffold_only": {"type": "boolean"},
+    "outputs": {
+      "type": "object",
+      "additionalProperties": {"type": "string"}
+    },
+    "preserved_paths": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "scope": {"type": ["string", "null"]},
+    "policy_digest": {"type": ["string", "null"]},
+    "runner_settings": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": {
+          "type": ["string", "integer", "boolean", "null"]
+        }
+      }
+    },
+    "setup_requirements": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "plan_digest": {"type": "string", "minLength": 64, "maxLength": 64}
+  }
+}
