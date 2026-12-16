@@ -1625,3 +1625,350 @@ Real prose mentions `compute_x` here.
         .join("knowledge/knowledge/features/prefixed.md")
         .exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn test_audit_re_review_symlinks_empty_ref_and_post_sync_exclusions() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlinked OKF bundle root: sync/overview must not index external concepts;
+    //    kb check / pack / anchor must fail closed with exit 2.
+    {
+        let dir = init_git_repo();
+        let root = dir.path();
+        let ext_dir = tempfile::tempdir().expect("ext dir");
+        write_file(
+            ext_dir.path(),
+            "features/leaked.md",
+            "---\ntype: Feature\ntitle: Leaked\nstatus: stable\n---\nExternal body\n",
+        );
+        write_file(
+            root,
+            "kcli.toml",
+            "[project]\nname = \"sym-root\"\nokf_bundle = \"knowledge\"\n",
+        );
+        write_file(root, "src/lib.rs", "pub fn ok() {}\n");
+        git(root, &["add", "."]);
+        git_with_date(root, &["commit", "-m", "init"], "2026-03-01T10:00:00Z");
+
+        symlink(ext_dir.path(), root.join("knowledge")).expect("symlink knowledge");
+
+        let sync = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["sync"])
+            .output()
+            .expect("sync");
+        assert_eq!(sync.status.code(), Some(0));
+
+        let ov = Command::new(kcli_bin())
+            .current_dir(root)
+            .output()
+            .expect("overview");
+        assert_eq!(ov.status.code(), Some(0));
+        assert!(
+            String::from_utf8_lossy(&ov.stdout).contains("OKF concepts: 0"),
+            "symlinked bundle must not be scanned/counted by sync or overview:\n{}",
+            String::from_utf8_lossy(&ov.stdout)
+        );
+
+        let chk = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "check"])
+            .output()
+            .expect("kb check");
+        assert_eq!(chk.status.code(), Some(2));
+
+        let pack_tgz = ext_dir.path().join("out.tar.gz");
+        let pack = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "pack", pack_tgz.to_str().unwrap()])
+            .output()
+            .expect("kb pack");
+        assert_eq!(pack.status.code(), Some(2));
+
+        let anchor = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "anchor"])
+            .output()
+            .expect("kb anchor");
+        assert_eq!(anchor.status.code(), Some(2));
+        assert!(!ext_dir.path().join("index.md").exists());
+    }
+
+    // 2. Nested `okf_bundle = "docs/knowledge"` where ancestor `docs` is a symlink.
+    {
+        let dir = init_git_repo();
+        let root = dir.path();
+        let ext_dir = tempfile::tempdir().expect("ext nested dir");
+        write_file(
+            ext_dir.path(),
+            "knowledge/features/secret.md",
+            "---\ntype: Feature\ntitle: Secret\nstatus: stable\n---\nExternal\n",
+        );
+        write_file(
+            root,
+            "kcli.toml",
+            "[project]\nname = \"sym-ancestor\"\nokf_bundle = \"docs/knowledge\"\n",
+        );
+        write_file(root, "src/lib.rs", "pub fn ok() {}\n");
+        git(root, &["add", "."]);
+        git_with_date(root, &["commit", "-m", "init"], "2026-03-01T10:00:00Z");
+
+        symlink(ext_dir.path(), root.join("docs")).expect("symlink docs ancestor");
+
+        let ov = Command::new(kcli_bin())
+            .current_dir(root)
+            .output()
+            .expect("overview nested");
+        assert_eq!(ov.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&ov.stdout).contains("OKF concepts: 0"));
+
+        let chk = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "check"])
+            .output()
+            .expect("kb check nested");
+        assert_eq!(chk.status.code(), Some(2));
+
+        let wr = Command::new(kcli_bin())
+            .current_dir(root)
+            .args([
+                "kb",
+                "write",
+                "features/x",
+                "--type",
+                "Feature",
+                "--body",
+                "hi",
+            ])
+            .output()
+            .expect("kb write nested");
+        assert_eq!(wr.status.code(), Some(2));
+    }
+
+    // 3. Symlinked `knowledge/index.md` and `knowledge/log.md` rejected on `kb check`,
+    //    plus empty-bundle `kb check --ref=--all` rejected with exit 2.
+    {
+        let dir = init_git_repo();
+        let root = dir.path();
+        let ext_dir = tempfile::tempdir().expect("ext files");
+        write_file(
+            root,
+            "kcli.toml",
+            "[project]\nname = \"sym-reserved\"\nokf_bundle = \"knowledge\"\n",
+        );
+        write_file(root, "src/lib.rs", "pub fn ok() {}\n");
+        git(root, &["add", "."]);
+        git_with_date(root, &["commit", "-m", "init"], "2026-03-01T10:00:00Z");
+
+        let sync = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["sync"])
+            .output()
+            .expect("sync");
+        assert_eq!(sync.status.code(), Some(0));
+
+        let bad_ref_empty = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "check", "--ref=--all"])
+            .output()
+            .expect("empty bundle --ref=--all");
+        assert_eq!(bad_ref_empty.status.code(), Some(2));
+
+        fs::create_dir_all(root.join("knowledge")).unwrap();
+        write_file(
+            ext_dir.path(),
+            "ext_idx.md",
+            "---\nokf_version: \"0.3\"\n---\n# Ext\n",
+        );
+        symlink(
+            ext_dir.path().join("ext_idx.md"),
+            root.join("knowledge/index.md"),
+        )
+        .expect("symlink index.md");
+        let chk_idx = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "check"])
+            .output()
+            .expect("chk sym index");
+        assert_eq!(chk_idx.status.code(), Some(2));
+        fs::remove_file(root.join("knowledge/index.md")).unwrap();
+
+        write_file(ext_dir.path(), "ext_log.md", "## 2026-03-01\n- ext\n");
+        symlink(
+            ext_dir.path().join("ext_log.md"),
+            root.join("knowledge/log.md"),
+        )
+        .expect("symlink log.md");
+        let chk_log = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "check"])
+            .output()
+            .expect("chk sym log");
+        assert_eq!(chk_log.status.code(), Some(2));
+    }
+
+    // 4. Tightened `[paths].exclude` after earlier sync + `strip_prefixes` exact-path discover priority.
+    {
+        let dir = init_git_repo();
+        let root = dir.path();
+        write_file(
+            root,
+            "kcli.toml",
+            r#"
+[project]
+name = "post-sync-excl"
+okf_bundle = "knowledge"
+
+[paths]
+strip_prefixes = ["app/"]
+
+[history]
+ticket_patterns = ['PSE-\d+']
+
+[[docs]]
+name = "spec"
+glob = "docs/**/*.md"
+"#,
+        );
+        write_file(root, "foo.rs", "pub fn root_foo() -> i32 { 1 }\n");
+        write_file(root, "app/foo.rs", "pub fn app_foo() -> i32 { 2 }\n");
+        write_file(
+            root,
+            "src/secret_vault.rs",
+            "pub fn vault_secret_fn() -> i32 { 42 }\n",
+        );
+        write_file(
+            root,
+            "docs/secret_doc.md",
+            "## Secret Heading\nVault text\n",
+        );
+        git(root, &["add", "."]);
+        git_with_date(
+            root,
+            &["commit", "-m", "PSE-1 initial"],
+            "2026-03-01T10:00:00Z",
+        );
+
+        // Second commit modifies secret_vault.rs AFTER our concept `generated_at`.
+        write_file(
+            root,
+            "src/secret_vault.rs",
+            "pub fn vault_secret_fn() -> i32 { 43 }\n",
+        );
+        git(root, &["add", "src/secret_vault.rs"]);
+        git_with_date(
+            root,
+            &["commit", "-m", "PSE-2 update secret_vault"],
+            "2026-03-05T10:00:00Z",
+        );
+
+        // Initial sync indexes everything before tightening `[paths].exclude`.
+        let sync1 = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["sync"])
+            .output()
+            .expect("sync1");
+        assert_eq!(sync1.status.code(), Some(0));
+
+        // Now tighten `[paths].exclude` in `kcli.toml` WITHOUT re-syncing.
+        write_file(
+            root,
+            "kcli.toml",
+            r#"
+[project]
+name = "post-sync-excl"
+okf_bundle = "knowledge"
+
+[paths]
+exclude = ["src/secret_vault.rs", "docs/secret_doc.md"]
+strip_prefixes = ["app/"]
+
+[history]
+ticket_patterns = ['PSE-\d+']
+
+[[docs]]
+name = "spec"
+glob = "docs/**/*.md"
+"#,
+        );
+
+        // Concept mentions `vault_secret_fn` in body and has `foo.rs` for priority discover.
+        write_file(
+            root,
+            "knowledge/features/prior.md",
+            r#"---
+type: Feature
+title: Priority And Exclusions
+status: stable
+generated:
+  by: kcli/1.0
+  at: 2026-03-02T00:00:00Z
+---
+Calls `vault_secret_fn` and uses `foo.rs`.
+"#,
+        );
+        let disc = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "anchor", "features/prior", "--discover"])
+            .output()
+            .expect("discover priority");
+        assert_eq!(disc.status.code(), Some(0));
+        let prior_txt = fs::read_to_string(root.join("knowledge/features/prior.md")).unwrap();
+        assert!(
+            prior_txt.contains("code://foo.rs"),
+            "exact path foo.rs must take priority over app/foo.rs:\n{prior_txt}"
+        );
+        assert!(
+            !prior_txt.contains("secret_vault"),
+            "newly excluded secret_vault.rs symbol must not be discovered:\n{prior_txt}"
+        );
+
+        // Layer 3 check must NOT leak newly excluded `vault_secret_fn`.
+        let chk_prior = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "check", "features/prior"])
+            .output()
+            .expect("check prior");
+        assert_eq!(chk_prior.status.code(), Some(0));
+
+        // `did you mean:` must NOT leak `secret_vault.rs` or `vault_secret_fn`,
+        // and `doc://docs/secret_doc.md#secret-heading` must emit `MISSING-DOC`.
+        write_file(
+            root,
+            "knowledge/features/miss.md",
+            r#"---
+type: Feature
+title: Missing Suggestion
+status: stable
+sources:
+  - id: badfile
+    resource: code://src/secret_vault_typo.rs
+    x-kcli-hash: "0000000000000000"
+  - id: badsym
+    resource: code://foo.rs#vault_secret_fx
+    x-kcli-hash: "0000000000000000"
+  - id: baddoc
+    resource: doc://docs/secret_doc.md#secret-heading
+    x-kcli-hash: "0000000000000000"
+---
+Missing checks [^badfile] [^badsym] [^baddoc].
+"#,
+        );
+        let chk_miss = Command::new(kcli_bin())
+            .current_dir(root)
+            .args(["kb", "check", "features/miss"])
+            .output()
+            .expect("check miss");
+        assert_eq!(chk_miss.status.code(), Some(1));
+        let miss_out = String::from_utf8_lossy(&chk_miss.stdout);
+        assert!(
+            !miss_out.contains("src/secret_vault.rs") && !miss_out.contains("vault_secret_fn"),
+            "did-you-mean must not leak excluded path/symbol:\n{miss_out}"
+        );
+        assert!(
+            miss_out.contains("MISSING-DOC"),
+            "excluded doc:// must not resolve as present:\n{miss_out}"
+        );
+    }
+}

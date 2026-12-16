@@ -417,12 +417,15 @@ fn inject_footnote_outside_fences(body: &mut String, tok: &str, footnote_marker:
 
 /// Count concept Markdown files under the OKF bundle (excluding reserved index.md and log.md).
 pub fn count_bundle_concepts(cfg: &CompiledConfig) -> usize {
-    let bundle_dir = cfg.okf_bundle_dir();
-    if !bundle_dir.is_dir() || ensure_no_symlink_components(&bundle_dir, &[]).is_err() {
+    let Ok(bundle_dir) = ensure_bundle_dir_safe(cfg) else {
+        return 0;
+    };
+    if !bundle_dir.is_dir() {
         return 0;
     }
     let mut count = 0usize;
     for entry in WalkDir::new(&bundle_dir)
+        .follow_root_links(false)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| allow_bundle_entry(cfg, e))
@@ -453,12 +456,15 @@ pub fn count_bundle_concepts(cfg: &CompiledConfig) -> usize {
 }
 
 pub fn compute_bundle_signature(cfg: &CompiledConfig) -> String {
-    let bundle_dir = cfg.okf_bundle_dir();
-    if !bundle_dir.is_dir() || ensure_no_symlink_components(&bundle_dir, &[]).is_err() {
+    let Ok(bundle_dir) = ensure_bundle_dir_safe(cfg) else {
+        return "none".to_string();
+    };
+    if !bundle_dir.is_dir() {
         return "none".to_string();
     }
     let mut entries = Vec::new();
     for entry in WalkDir::new(&bundle_dir)
+        .follow_root_links(false)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| allow_bundle_entry(cfg, e))
@@ -640,8 +646,37 @@ fn ensure_no_symlink_components(base: &Path, rel_parts: &[&str]) -> Result<(), O
     Ok(())
 }
 
-fn concept_abs_path(cfg: &CompiledConfig, concept_id: &str) -> Result<PathBuf, OkfError> {
+fn ensure_bundle_dir_safe(cfg: &CompiledConfig) -> Result<PathBuf, OkfError> {
     let bundle_dir = cfg.okf_bundle_dir();
+    let raw_bundle = cfg.raw.project.okf_bundle.trim();
+    if Path::new(raw_bundle).is_relative() {
+        let mut cur = cfg.repo_root.clone();
+        for comp in Path::new(raw_bundle).components() {
+            match comp {
+                Component::Normal(s) => {
+                    cur.push(s);
+                    if let Ok(meta) = fs::symlink_metadata(&cur) {
+                        if meta.file_type().is_symlink() {
+                            return Err(OkfError::InvalidPath {
+                                path: cur.display().to_string(),
+                                reason: "symlink inside OKF bundle path is forbidden".to_string(),
+                            });
+                        }
+                    }
+                }
+                Component::CurDir => {}
+                _ => {
+                    cur.push(comp);
+                }
+            }
+        }
+    }
+    ensure_no_symlink_components(&bundle_dir, &[])?;
+    Ok(bundle_dir)
+}
+
+fn concept_abs_path(cfg: &CompiledConfig, concept_id: &str) -> Result<PathBuf, OkfError> {
+    let bundle_dir = ensure_bundle_dir_safe(cfg)?;
     let rel_md = format!("{concept_id}.md");
     let parts: Vec<&str> = rel_md.split('/').collect();
     ensure_no_symlink_components(&bundle_dir, &parts)?;
@@ -1146,7 +1181,9 @@ fn yaml_scalar_to_string(v: &YamlValue) -> Option<String> {
 fn scan_bundle_concepts(
     cfg: &CompiledConfig,
 ) -> (Vec<ParsedConcept>, usize, Vec<(String, String)>) {
-    let bundle_dir = cfg.okf_bundle_dir();
+    let Ok(bundle_dir) = ensure_bundle_dir_safe(cfg) else {
+        return (Vec::new(), 0, Vec::new());
+    };
     if !bundle_dir.is_dir() {
         return (Vec::new(), 0, Vec::new());
     }
@@ -1157,6 +1194,7 @@ fn scan_bundle_concepts(
     let mut md_paths: Vec<(String, PathBuf)> = Vec::new();
 
     for entry in WalkDir::new(&bundle_dir)
+        .follow_root_links(false)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| allow_bundle_entry(cfg, e))
@@ -1321,7 +1359,7 @@ pub fn sync_okf(cfg: &CompiledConfig, store: &Store) -> Result<OkfSyncStats, Okf
 
 /// Regenerate `knowledge/index.md` TOC while losslessly preserving all existing frontmatter keys.
 pub fn sync_index_md(cfg: &CompiledConfig) -> Result<PathBuf, OkfError> {
-    let bundle_dir = cfg.okf_bundle_dir();
+    let bundle_dir = ensure_bundle_dir_safe(cfg)?;
     fs::create_dir_all(&bundle_dir)?;
     ensure_no_symlink_components(&bundle_dir, &["index.md"])?;
     let index_path = bundle_dir.join("index.md");
@@ -1408,7 +1446,7 @@ pub fn append_log_md(
     action: &str,
     details: &str,
 ) -> Result<PathBuf, OkfError> {
-    let bundle_dir = cfg.okf_bundle_dir();
+    let bundle_dir = ensure_bundle_dir_safe(cfg)?;
     fs::create_dir_all(&bundle_dir)?;
     ensure_no_symlink_components(&bundle_dir, &["log.md"])?;
     let log_path = bundle_dir.join("log.md");
@@ -1723,6 +1761,9 @@ fn resolve_source_uri(
             };
             let candidates = build_code_candidate_paths(cfg, raw_path);
             for cand in &candidates {
+                if cfg.is_excluded(cand) {
+                    continue;
+                }
                 if let Some(slug) = opt_slug {
                     let target_sid = format!("{cand}#{slug}");
                     if let Ok(h) = store.conn().query_row(
@@ -1981,7 +2022,10 @@ fn top_similar_candidates(query: &str, pool: &[String], limit: usize) -> Vec<Str
     out
 }
 
-fn load_candidate_files_and_symbols(store: &Store) -> (Vec<String>, Vec<String>, Vec<String>) {
+fn load_candidate_files_and_symbols(
+    cfg: &CompiledConfig,
+    store: &Store,
+) -> (Vec<String>, Vec<String>) {
     let files: Vec<String> = store
         .conn()
         .prepare(
@@ -1993,26 +2037,39 @@ fn load_candidate_files_and_symbols(store: &Store) -> (Vec<String>, Vec<String>,
         .and_then(|mut s| {
             s.query_map([], |r| r.get::<_, String>(0))
                 .ok()
-                .map(|it| it.flatten().collect())
+                .map(|it| it.flatten().filter(|f| !cfg.is_excluded(f)).collect())
         })
         .unwrap_or_default();
 
     let symbols: Vec<String> = store
         .conn()
         .prepare(
-            "SELECT DISTINCT symbol_qname FROM blob_symbols
+            "SELECT DISTINCT w.file_path, bs.symbol_qname
+             FROM worktree_stat_cache w
+             JOIN blob_symbols bs ON bs.blob_sha = w.blob_sha
              UNION
-             SELECT DISTINCT symbol_qname FROM commit_symbols",
+             SELECT DISTINCT file_path, symbol_qname FROM commit_symbols",
         )
         .ok()
         .and_then(|mut s| {
-            s.query_map([], |r| r.get::<_, String>(0))
+            s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                 .ok()
-                .map(|it| it.flatten().collect())
+                .map(|it| {
+                    it.flatten()
+                        .filter(|(fp, _)| !cfg.is_excluded(fp))
+                        .map(|(_, sym)| sym)
+                        .collect::<BTreeSet<String>>()
+                        .into_iter()
+                        .collect()
+                })
         })
         .unwrap_or_default();
 
-    let tables: Vec<String> = store
+    (files, symbols)
+}
+
+fn load_candidate_tables(store: &Store) -> Vec<String> {
+    store
         .conn()
         .prepare("SELECT table_name FROM db_tables")
         .ok()
@@ -2021,9 +2078,7 @@ fn load_candidate_files_and_symbols(store: &Store) -> (Vec<String>, Vec<String>,
                 .ok()
                 .map(|it| it.flatten().collect())
         })
-        .unwrap_or_default();
-
-    (files, symbols, tables)
+        .unwrap_or_default()
 }
 
 fn diagnose_missing_code(
@@ -2157,7 +2212,7 @@ fn diagnose_missing_code(
     }
 
     // Way 3: Never existed in any branch or history -> possible typo + top 5 suggestions.
-    let (files, symbols, _) = load_candidate_files_and_symbols(store);
+    let (files, symbols) = load_candidate_files_and_symbols(cfg, store);
     let suggestions = if let Some(sym_t) = opt_sym {
         let mut s = top_similar_candidates(sym_t, &symbols, 5);
         if s.is_empty() && !file_exists_locally {
@@ -2205,7 +2260,7 @@ fn diagnose_missing_db(store: &Store, table_name: &str) -> (String, String) {
         );
     }
 
-    let (_, _, tables) = load_candidate_files_and_symbols(store);
+    let tables = load_candidate_tables(store);
     let suggestions = top_similar_candidates(table_name, &tables, 5);
     let hint = if suggestions.is_empty() {
         "no similar tables indexed".to_string()
@@ -2387,6 +2442,9 @@ fn check_layer3_unanchored(
                     ))
                 }) {
                     for (tid, sha7, adate, fpath) in rows.flatten() {
+                        if cfg.is_excluded(&fpath) {
+                            continue;
+                        }
                         if parse_timestamp_utc(&adate).is_some_and(|dt| dt > gen_dt) {
                             issues.push(CheckIssue {
                                 concept_id: concept.concept_id.clone(),
@@ -2414,12 +2472,11 @@ pub fn check_bundle(
     targets: &[String],
     git_ref: Option<&str>,
 ) -> Result<CheckReport, OkfError> {
-    let bundle_dir = cfg.okf_bundle_dir();
-    let mut report = CheckReport::default();
-
-    if bundle_dir.exists() || fs::symlink_metadata(&bundle_dir).is_ok() {
-        ensure_no_symlink_components(&bundle_dir, &[])?;
+    if let Some(rev) = git_ref {
+        code_intel::validate_git_rev(rev)?;
     }
+    let bundle_dir = ensure_bundle_dir_safe(cfg)?;
+    let mut report = CheckReport::default();
 
     let mut check_reserved_index = targets.is_empty();
     let mut check_reserved_log = targets.is_empty();
@@ -2428,6 +2485,7 @@ pub fn check_bundle(
     if targets.is_empty() {
         if bundle_dir.is_dir() {
             for entry in WalkDir::new(&bundle_dir)
+                .follow_root_links(false)
                 .follow_links(false)
                 .into_iter()
                 .filter_entry(|e| allow_bundle_entry(cfg, e))
@@ -2473,9 +2531,12 @@ pub fn check_bundle(
     // Layer 4 check on reserved index.md & log.md if present.
     if check_reserved_index {
         let idx_p = bundle_dir.join("index.md");
-        if idx_p.is_file() {
+        let file_rel = bundle_file_repo_rel(cfg, &idx_p);
+        if !cfg.is_excluded(&file_rel) && fs::symlink_metadata(&idx_p).is_ok() {
+            ensure_no_symlink_components(&bundle_dir, &["index.md"])?;
+        }
+        if !cfg.is_excluded(&file_rel) && idx_p.is_file() {
             report.checked_files += 1;
-            let file_rel = bundle_file_repo_rel(cfg, &idx_p);
             let before = report.issues.len();
             match fs::read_to_string(&idx_p) {
                 Ok(text) => match split_frontmatter(&text) {
@@ -2523,9 +2584,12 @@ pub fn check_bundle(
 
     if check_reserved_log {
         let log_p = bundle_dir.join("log.md");
-        if log_p.is_file() {
+        let file_rel = bundle_file_repo_rel(cfg, &log_p);
+        if !cfg.is_excluded(&file_rel) && fs::symlink_metadata(&log_p).is_ok() {
+            ensure_no_symlink_components(&bundle_dir, &["log.md"])?;
+        }
+        if !cfg.is_excluded(&file_rel) && log_p.is_file() {
             report.checked_files += 1;
-            let file_rel = bundle_file_repo_rel(cfg, &log_p);
             let before = report.issues.len();
             match fs::read_to_string(&log_p) {
                 Ok(text) => {
@@ -3064,6 +3128,7 @@ pub fn anchor_concepts(
     discover: bool,
     refresh_hashes: bool,
 ) -> Result<MutationOutcome, OkfError> {
+    let _ = ensure_bundle_dir_safe(cfg)?;
     let do_refresh = refresh_hashes || !discover;
     let target_ids: Vec<(String, PathBuf)> = if targets.is_empty() {
         let (list, _, _) = scan_bundle_concepts(cfg);
@@ -3180,11 +3245,8 @@ pub fn anchor_concepts(
                         .iter()
                         .any(|c| anchored.code_paths.contains(&c.to_ascii_lowercase()))
                     {
-                        for f in &worktree_files {
-                            if cands.contains(f) {
-                                discovered_uri = Some(format!("code://{f}"));
-                                break;
-                            }
+                        if let Some(f) = cands.iter().find(|c| worktree_files.contains(*c)) {
+                            discovered_uri = Some(format!("code://{f}"));
                         }
                     }
                 }
@@ -3200,7 +3262,10 @@ pub fn anchor_concepts(
                         if let Ok(rows) = stmt.query_map([&tok], |r| {
                             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                         }) {
-                            let matched: Vec<(String, String)> = rows.flatten().collect();
+                            let matched: Vec<(String, String)> = rows
+                                .flatten()
+                                .filter(|(fp, _)| !cfg.is_excluded(fp))
+                                .collect();
                             if matched.len() == 1 {
                                 discovered_uri =
                                     Some(format!("code://{}#{}", matched[0].0, matched[0].1));
@@ -3470,10 +3535,11 @@ pub fn pack_bundle(cfg: &CompiledConfig, out_archive: &Path) -> Result<MutationO
         }
     }
 
-    ensure_no_symlink_components(&bundle_dir, &[])?;
+    let _ = ensure_bundle_dir_safe(cfg)?;
 
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for entry in WalkDir::new(&bundle_dir)
+        .follow_root_links(false)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| allow_bundle_entry(cfg, e))
@@ -3553,18 +3619,24 @@ fn validate_safe_archive_rel_md(raw_path: &Path) -> Result<Option<String>, OkfEr
 
 /// Safely import an external OKF directory or `.tar.gz` archive into `cfg.okf_bundle_dir()`.
 pub fn import_bundle(cfg: &CompiledConfig, src: &Path) -> Result<MutationOutcome, OkfError> {
+    if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(OkfError::UnsafeArchive(src.display().to_string()));
+    }
     if !src.exists() {
         return Err(OkfError::NotFound(src.display().to_string()));
     }
 
-    let bundle_dir = cfg.okf_bundle_dir();
+    let bundle_dir = ensure_bundle_dir_safe(cfg)?;
     fs::create_dir_all(&bundle_dir)?;
-    ensure_no_symlink_components(&bundle_dir, &[])?;
 
     let mut pending_files: Vec<(String, Vec<u8>)> = Vec::new();
 
     if src.is_dir() {
-        for entry in WalkDir::new(src).follow_links(false).into_iter() {
+        for entry in WalkDir::new(src)
+            .follow_root_links(false)
+            .follow_links(false)
+            .into_iter()
+        {
             let entry = entry.map_err(|e| OkfError::Io(std::io::Error::other(e.to_string())))?;
             if entry.file_type().is_symlink() {
                 return Err(OkfError::UnsafeArchive(entry.path().display().to_string()));
