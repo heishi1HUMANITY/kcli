@@ -23,6 +23,8 @@ pub struct SyncStatusDto {
     pub reachable_commits: usize,
     pub tickets: usize,
     pub cached_blobs: usize,
+    pub db_tables: usize,
+    pub ddl_events: usize,
     pub doc_sections: usize,
     pub okf_concepts: usize,
     pub pmi_pairs: usize,
@@ -30,6 +32,24 @@ pub struct SyncStatusDto {
     pub last_sync_at: Option<String>,
     pub last_sync_ms: Option<u64>,
     pub sync_in_progress: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncReportDto {
+    pub project_name: String,
+    pub mode: String, // "incremental" | "full"
+    pub skipped: bool,
+    pub sync_in_progress: bool,
+    pub elapsed_ms: u64,
+    pub git_new_commits: usize,
+    pub git_unreachable_marked: usize,
+    pub worktree_files_indexed: usize,
+    pub db_status: String,
+    pub db_tables: usize,
+    pub ddl_events: usize,
+    pub doc_sections: usize,
+    pub pmi_pairs: usize,
+    pub warnings: Vec<String>,
 }
 
 /// Render the compact <=25-line no-args command & state summary per docs/SPEC.md §5.3(1).
@@ -77,7 +97,7 @@ pub fn render_sync_status(status: &SyncStatusDto) -> String {
         out.push_str("[info: index sync in progress]\n");
     }
     out.push_str(&format!(
-        "Project: {}\nIndex: {}\nOKF bundle: {}\nCommits: {} (reachable: {}) | Tickets: {}\nBlobs: {} | Doc sections: {} | OKF concepts: {} | PMI pairs: {}\nDB status: {}",
+        "Project: {}\nIndex: {}\nOKF bundle: {}\nCommits: {} (reachable: {}) | Tickets: {}\nBlobs: {} | DB tables: {} (DDL events: {}) | Doc sections: {} | OKF concepts: {} | PMI pairs: {}\nDB status: {}",
         status.project_name,
         status.index_path,
         status.okf_bundle,
@@ -85,6 +105,8 @@ pub fn render_sync_status(status: &SyncStatusDto) -> String {
         status.reachable_commits,
         status.tickets,
         status.cached_blobs,
+        status.db_tables,
+        status.ddl_events,
         status.doc_sections,
         status.okf_concepts,
         status.pmi_pairs,
@@ -96,6 +118,31 @@ pub fn render_sync_status(status: &SyncStatusDto) -> String {
     if let Some(ms) = status.last_sync_ms {
         out.push_str(&format!(" ({ms}ms)"));
     }
+    out
+}
+
+pub fn render_sync_report(report: &SyncReportDto) -> String {
+    let mut out = String::new();
+    if report.sync_in_progress {
+        out.push_str("[info: index sync in progress; using WAL snapshot]\n");
+    }
+    for w in &report.warnings {
+        out.push_str(&format!("[warn] {w}\n"));
+    }
+    out.push_str(&format!(
+        "Sync ({}, skipped: {}): {} new commits, {} unreachable | {} worktree files | {} DB tables ({} DDL events, {}) | {} doc sections | {} PMI pairs ({}ms)",
+        report.mode,
+        report.skipped,
+        report.git_new_commits,
+        report.git_unreachable_marked,
+        report.worktree_files_indexed,
+        report.db_tables,
+        report.ddl_events,
+        report.db_status,
+        report.doc_sections,
+        report.pmi_pairs,
+        report.elapsed_ms,
+    ));
     out
 }
 

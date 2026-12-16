@@ -109,6 +109,8 @@ pub struct StoreStats {
     pub reachable_commits: usize,
     pub tickets: usize,
     pub cached_blobs: usize,
+    pub db_tables: usize,
+    pub ddl_events: usize,
     pub doc_sections: usize,
     pub okf_concepts: usize,
     pub pmi_pairs: usize,
@@ -238,6 +240,13 @@ impl Store {
             self.conn
                 .query_row("SELECT COUNT(*) FROM term_identifier_pmi", [], |r| r.get(0))?;
 
+        let db_tables: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM db_tables", [], |r| r.get(0))?;
+        let ddl_events: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM ddl_events", [], |r| r.get(0))?;
+
         let db_status = self
             .get_meta("db_status")?
             .unwrap_or_else(|| "not_configured".to_string());
@@ -251,6 +260,8 @@ impl Store {
             reachable_commits: reachable_commits.max(0) as usize,
             tickets: tickets.max(0) as usize,
             cached_blobs: cached_blobs.max(0) as usize,
+            db_tables: db_tables.max(0) as usize,
+            ddl_events: ddl_events.max(0) as usize,
             doc_sections: doc_sections.max(0) as usize,
             okf_concepts: okf_concepts.max(0) as usize,
             pmi_pairs: pmi_pairs.max(0) as usize,

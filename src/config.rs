@@ -594,6 +594,9 @@ pub fn sanitize_repo_rel_path(path: &str) -> Option<String> {
         return None;
     }
     let replaced = path.replace('\\', "/");
+    if replaced.starts_with('/') {
+        return None;
+    }
     // Reject Windows drive prefixes (e.g. "C:/...") or UNC-style prefixes
     let bytes = replaced.as_bytes();
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {

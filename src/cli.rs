@@ -304,9 +304,21 @@ fn dispatch(command: Option<Command>, start_dir: &Path) -> Result<String, Engine
             } else if args.migrate_legacy {
                 Err(engine::not_implemented("kcli sync --migrate-legacy"))
             } else if args.full {
-                Err(engine::not_implemented("kcli sync --full"))
+                let report = engine::sync_full(start_dir)?;
+                if args.json {
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| EngineError::Runtime(e.to_string()))
+                } else {
+                    Ok(format::render_sync_report(&report))
+                }
             } else {
-                Err(engine::not_implemented("kcli sync"))
+                let report = engine::sync_incremental(start_dir)?;
+                if args.json {
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| EngineError::Runtime(e.to_string()))
+                } else {
+                    Ok(format::render_sync_report(&report))
+                }
             }
         }
         Some(Command::Brief(_)) => Err(engine::not_implemented("kcli brief")),

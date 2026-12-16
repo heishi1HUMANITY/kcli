@@ -933,7 +933,7 @@ fn compute_commit_patch_id(
     let mut combined_diff = Vec::new();
     for chunk in ordered_paths.chunks(300) {
         let mut cmd = Command::new("git");
-        cmd.args(["-C", &repo_root.to_string_lossy()]);
+        cmd.args(["-C", &repo_root.to_string_lossy(), "--literal-pathspecs"]);
         if let Some(parent_sha) = reverse_to_parent {
             cmd.args(["diff", "-p", commit_sha, parent_sha]);
         } else {
