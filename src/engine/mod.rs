@@ -195,8 +195,9 @@ pub fn ensure_index_fresh(cfg: &CompiledConfig) -> Result<bool, EngineError> {
             let okf_dirty = store.get_meta("sig_okf")?.as_deref() != Some(sigs.okf.as_str());
             let pmi_missing = store.get_meta("pmi_built")?.is_none();
 
+            let mut git_touched_tickets = 0usize;
             if git_dirty {
-                git_ingest::sync_git_history(cfg, &store)?;
+                git_touched_tickets = git_ingest::sync_git_history(cfg, &store)?.touched_tickets;
             }
             if code_dirty {
                 code_intel::sync_worktree_code_entries(cfg, &store, &entries)?;
@@ -211,7 +212,7 @@ pub fn ensure_index_fresh(cfg: &CompiledConfig) -> Result<bool, EngineError> {
             if okf_dirty {
                 okf::sync_okf(cfg, &store)?;
             }
-            if git_dirty || schema_dirty || pmi_missing {
+            if git_touched_tickets > 0 || schema_dirty || pmi_missing {
                 cooccur::rebuild_pmi(cfg, &store)?;
                 store.set_meta("pmi_built", "1")?;
             }
@@ -245,7 +246,7 @@ pub(crate) fn sync_incremental_locked(
 
     let pmi_missing = store.get_meta("pmi_built")?.is_none();
     let schema_dirty = store.get_meta("sig_schema")?.as_deref() != Some(sigs.schema.as_str());
-    if !git_stats.skipped || schema_dirty || pmi_missing {
+    if git_stats.touched_tickets > 0 || schema_dirty || pmi_missing {
         cooccur::rebuild_pmi(cfg, store)?;
         store.set_meta("pmi_built", "1")?;
     }
@@ -289,7 +290,7 @@ pub fn sync_incremental(start_dir: &Path) -> Result<SyncReportDto, EngineError> 
             let pmi_missing = store.get_meta("pmi_built")?.is_none();
             let schema_dirty =
                 store.get_meta("sig_schema")?.as_deref() != Some(sigs.schema.as_str());
-            if !git_stats.skipped || schema_dirty || pmi_missing {
+            if git_stats.touched_tickets > 0 || schema_dirty || pmi_missing {
                 cooccur::rebuild_pmi(&cfg, &store)?;
                 store.set_meta("pmi_built", "1")?;
             }

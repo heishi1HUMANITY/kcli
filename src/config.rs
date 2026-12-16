@@ -137,7 +137,9 @@ impl Default for HistoryConfig {
     fn default() -> Self {
         Self {
             ticket_patterns: vec![r"(?i)\b([A-Z][A-Z0-9_]+-\d+)\b".to_string()],
-            pr_merge_pattern: Some(r"(?i)(?:Merge pull request #|\(#)(\d+)\)?".to_string()),
+            pr_merge_pattern: Some(
+                r#"(?i)(?:Merge pull request #(\d+)|\(#(\d+)\)"?\s*$)"#.to_string(),
+            ),
             parent_ticket_pattern: Some(
                 r"(?i)parent(?:_ticket)?:\s*([A-Z][A-Z0-9_]+-\d+)".to_string(),
             ),

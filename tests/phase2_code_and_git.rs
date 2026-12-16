@@ -1852,3 +1852,364 @@ glob = "docs/**/*.md"
         .iter()
         .any(|h| h.symbol_qname == "calculate_invoice_total"));
 }
+
+#[test]
+fn test_issue24_batch_ingest_pr_extraction_empty_kind_lcs_overloads_rust_impl_and_pmi_skip() {
+    // 1. Order-aware Myers effective line diff: swapped statements must NOT be (0, 0).
+    let before_swap =
+        "pub fn reorder_bug() -> i32 {\n    let a = step1();\n    let b = step2();\n    a + b\n}\n";
+    let after_swap =
+        "pub fn reorder_bug() -> i32 {\n    let b = step2();\n    let a = step1();\n    a + b\n}\n";
+    assert_eq!(
+        compute_effective_diff_counts(before_swap, after_swap),
+        (1, 1)
+    );
+
+    // Bracket-only AST change where normalized lines match `(0, 0)` still changes `norm_ast_hash`.
+    let before_paren = "pub fn paren_ast_change(x: i32) -> i32 {\n    x\n}\n";
+    let after_paren = "pub fn paren_ast_change(x: i32) -> i32 {\n    (\n        x\n    )\n}\n";
+    assert_eq!(
+        compute_effective_diff_counts(before_paren, after_paren),
+        (0, 0)
+    );
+
+    // 2. Rust scoped/generic `impl<T> outer::MyStruct<T>` and `impl Trait for MyStruct` disambiguation.
+    let rust_traits_v1 = r#"
+pub struct MyStruct {
+    pub val: i32,
+}
+impl<T> outer::MyStruct<T> {
+    pub fn generic_method(&self) -> i32 {
+        1
+    }
+}
+impl TraitA for MyStruct {
+    fn run(&self) -> i32 {
+        10
+    }
+}
+impl TraitB for MyStruct {
+    fn run(&self) -> i32 {
+        20
+    }
+}
+impl From<i32> for MyStruct {
+    fn from(val: i32) -> Self {
+        Self { val }
+    }
+}
+impl From<String> for MyStruct {
+    fn from(s: String) -> Self {
+        Self { val: s.len() as i32 }
+    }
+}
+"#;
+    let parsed_traits = parse_source_in_memory("src/traits.rs", rust_traits_v1.as_bytes());
+    let qnames: Vec<&str> = parsed_traits
+        .symbols
+        .iter()
+        .map(|s| s.symbol_qname.as_str())
+        .collect();
+    assert!(
+        qnames.contains(&"MyStruct.generic_method"),
+        "expected MyStruct.generic_method in {qnames:?}"
+    );
+    assert!(
+        qnames.contains(&"MyStruct.TraitA.run") && qnames.contains(&"MyStruct.TraitB.run"),
+        "expected separate TraitA.run and TraitB.run in {qnames:?}"
+    );
+    assert_eq!(
+        qnames
+            .iter()
+            .filter(|&&q| q == "MyStruct.From.from")
+            .count(),
+        2,
+        "expected both From impl methods preserved in {qnames:?}"
+    );
+
+    let dir = init_git_repo("main");
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "issue24-fixture"
+
+[paths]
+exclude = ["vendor/**"]
+"#,
+    );
+    write_file(root, "src/reorder.rs", before_swap);
+    write_file(root, "src/paren.rs", before_paren);
+    write_file(root, "src/traits.rs", rust_traits_v1);
+    write_file(
+        root,
+        "src/Calc.java",
+        r#"
+public class Calc {
+    public int add(int a, int b) {
+        return a + b;
+    }
+    public double add(double a, double b) {
+        return a + b;
+    }
+}
+"#,
+    );
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-100 Initial base"],
+        "2026-03-01T10:00:00Z",
+    );
+    let c_base = git(root, &["rev-parse", "HEAD"]);
+
+    // 3. Squash-merge PR commits sharing inline `(#1, ...)` references must NOT collapse onto `pr:1`.
+    write_file(root, "src/p16.rs", "pub fn feat_16() -> i32 { 16 }\n");
+    git(root, &["add", "src/p16.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "feat(phase1): add foo (#1, #2) (#16)"],
+        "2026-03-01T11:00:00Z",
+    );
+    let c_pr16 = git(root, &["rev-parse", "HEAD"]);
+
+    write_file(root, "src/p17.rs", "pub fn fix_17() -> i32 { 17 }\n");
+    git(root, &["add", "src/p17.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "fix(phase2): another task (#1, #3) (#17)"],
+        "2026-03-01T12:00:00Z",
+    );
+    let c_pr17 = git(root, &["rev-parse", "HEAD"]);
+
+    write_file(root, "src/p42.rs", "pub fn pr_42() -> i32 { 42 }\n");
+    git(root, &["add", "src/p42.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "Merge pull request #42 from user/cleanup"],
+        "2026-03-01T13:00:00Z",
+    );
+    let c_pr42 = git(root, &["rev-parse", "HEAD"]);
+
+    write_file(root, "src/nop.rs", "pub fn ref_only() -> i32 { 0 }\n");
+    git(root, &["add", "src/nop.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "chore: ref issues (#1, #2)"],
+        "2026-03-01T14:00:00Z",
+    );
+    let c_no_pr = git(root, &["rev-parse", "HEAD"]);
+
+    // 4. Empty commit and exclude-only commit must classify as `doc_only`.
+    git_with_date(
+        root,
+        &["commit", "--allow-empty", "-m", "PROJ-240 Empty marker"],
+        "2026-03-01T15:00:00Z",
+    );
+    let c_empty = git(root, &["rev-parse", "HEAD"]);
+
+    write_file(
+        root,
+        "vendor/third_party.rs",
+        "pub fn vendor_fn() -> i32 { 1 }\n",
+    );
+    git(root, &["add", "vendor/third_party.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-241 Excluded only change"],
+        "2026-03-01T16:00:00Z",
+    );
+    let c_excluded = git(root, &["rev-parse", "HEAD"]);
+
+    // 5. Swapped statements commit (`(1, 1)`) and bracket-only AST delta commit (`(0, 0)`).
+    write_file(root, "src/reorder.rs", after_swap);
+    git(root, &["add", "src/reorder.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-242 Fix statement order"],
+        "2026-03-01T17:00:00Z",
+    );
+    let c_swap = git(root, &["rev-parse", "HEAD"]);
+
+    write_file(root, "src/paren.rs", after_paren);
+    git(root, &["add", "src/paren.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "PROJ-243 Parenthesize expression"],
+        "2026-03-01T18:00:00Z",
+    );
+    let c_paren = git(root, &["rev-parse", "HEAD"]);
+
+    // 6. Modify ONLY second TraitB impl, second From<String> impl, and second Java Calc.add overload.
+    let rust_traits_v2 = rust_traits_v1
+        .replace("20\n", "200\n")
+        .replace("s.len() as i32", "(s.len() as i32) + 1");
+    write_file(root, "src/traits.rs", &rust_traits_v2);
+    write_file(
+        root,
+        "src/Calc.java",
+        r#"
+public class Calc {
+    public int add(int a, int b) {
+        return a + b;
+    }
+    public double add(double a, double b) {
+        return a + b + 0.5;
+    }
+}
+"#,
+    );
+    git(root, &["add", "src/traits.rs", "src/Calc.java"]);
+    git_with_date(
+        root,
+        &[
+            "commit",
+            "-m",
+            "PROJ-244 Update second trait impl and double overload",
+        ],
+        "2026-03-01T19:00:00Z",
+    );
+    let c_overload = git(root, &["rev-parse", "HEAD"]);
+
+    let rep = sync_incremental(root).expect("sync_incremental");
+    assert!(!rep.skipped);
+
+    let cfg = CompiledConfig::load_from_dir(root).expect("load cfg");
+    let store = Store::open_rw(&cfg.index_path()).expect("open rw");
+
+    // Verify PR extractions.
+    let get_ticket_pr = |sha: &str| -> (String, Option<String>) {
+        store
+            .conn()
+            .query_row(
+                "SELECT ticket_id, pr_number FROM commits WHERE commit_sha = ?1",
+                [sha],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        get_ticket_pr(&c_pr16),
+        ("pr:16".to_string(), Some("16".to_string()))
+    );
+    assert_eq!(
+        get_ticket_pr(&c_pr17),
+        ("pr:17".to_string(), Some("17".to_string()))
+    );
+    assert_eq!(
+        get_ticket_pr(&c_pr42),
+        ("pr:42".to_string(), Some("42".to_string()))
+    );
+    let (no_pr_tid, no_pr_num) = get_ticket_pr(&c_no_pr);
+    assert!(no_pr_tid.starts_with("commit:"), "got {no_pr_tid}");
+    assert_eq!(no_pr_num, None);
+
+    let pr1_cnt: i64 = store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM tickets WHERE ticket_id = 'pr:1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pr1_cnt, 0, "inline (#1, #2) must not create pr:1");
+
+    // Verify empty & exclude-only commit kinds.
+    for (sha, tid) in [(&c_empty, "PROJ-240"), (&c_excluded, "PROJ-241")] {
+        let (kind, c_cnt, o_cnt): (String, i64, i64) = store
+            .conn()
+            .query_row(
+                "SELECT c.commit_kind, t.code_commit_count, t.other_commit_count
+                 FROM commits c JOIN tickets t ON t.ticket_id = c.ticket_id
+                 WHERE c.commit_sha = ?1 AND t.ticket_id = ?2",
+                [sha, tid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((kind.as_str(), c_cnt, o_cnt), ("doc_only", 0, 1));
+    }
+
+    // Verify swapped statements recorded in `commit_symbols`.
+    let (swap_kind, swap_add, swap_del): (String, i64, i64) = store
+        .conn()
+        .query_row(
+            "SELECT change_kind, added_lines, deleted_lines
+             FROM commit_symbols WHERE commit_sha = ?1 AND symbol_qname = 'reorder_bug'",
+            [&c_swap],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (swap_kind.as_str(), swap_add >= 1, swap_del >= 1),
+        ("mod", true, true)
+    );
+
+    // Verify `(0, 0)` effective diff with changed `norm_ast_hash` is NOT dropped.
+    let (paren_kind, paren_add, paren_del): (String, i64, i64) = store
+        .conn()
+        .query_row(
+            "SELECT change_kind, added_lines, deleted_lines
+             FROM commit_symbols WHERE commit_sha = ?1 AND symbol_qname = 'paren_ast_change'",
+            [&c_paren],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((paren_kind.as_str(), paren_add, paren_del), ("mod", 0, 0));
+
+    // Verify second TraitB.run, second From<String>::from, and second Calc.add overload were all detected.
+    for q in ["MyStruct.TraitB.run", "MyStruct.From.from", "Calc.add"] {
+        let ckind: String = store
+            .conn()
+            .query_row(
+                "SELECT change_kind FROM commit_symbols WHERE commit_sha = ?1 AND symbol_qname = ?2",
+                [&c_overload, q],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("missing {q} in commit_symbols: {e}"));
+        assert_eq!(ckind, "mod", "for symbol {q}");
+    }
+    let trait_a_cnt: i64 = store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM commit_symbols WHERE commit_sha = ?1 AND symbol_qname = 'MyStruct.TraitA.run'",
+            [&c_overload],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        trait_a_cnt, 0,
+        "unchanged TraitA.run must not be marked modified"
+    );
+
+    // 7. Verify PMI rebuild is skipped when a ref changes with zero touched tickets.
+    store
+        .conn()
+        .execute(
+            "INSERT INTO term_identifier_pmi (nl_term, ident_token, co_ticket_count, pmi_score)
+             VALUES ('__pmi_skip_sentinel__', '__tok__', 99, 9.9)",
+            [],
+        )
+        .expect("insert sentinel");
+    drop(store);
+
+    git(root, &["branch", "alias-point", &c_base]);
+    let rep2 = sync_incremental(root).expect("sync after branch alias");
+    assert!(!rep2.skipped, "git refs changed so sync shouldn't skip");
+
+    let ro = Store::open_ro(&cfg.index_path()).expect("open ro");
+    let sentinel_present: i64 = ro
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM term_identifier_pmi WHERE nl_term = '__pmi_skip_sentinel__'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        sentinel_present, 1,
+        "rebuild_pmi must be skipped when git_stats.touched_tickets == 0"
+    );
+}

@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::UNIX_EPOCH;
 
 use ignore::WalkBuilder;
@@ -14,7 +15,7 @@ use tree_sitter::{Language, Node, Parser};
 use crate::config::{normalize_rel_path, sanitize_repo_rel_path, CompiledConfig};
 use crate::store::{Store, StoreError};
 
-pub const PARSER_VER: i64 = 1;
+pub const PARSER_VER: i64 = 2;
 
 #[derive(Debug, Error)]
 pub enum CodeIntelError {
@@ -328,26 +329,317 @@ fn is_bracket_only_line(s: &str) -> bool {
         })
 }
 
-/// Compute effective added/deleted line counts between two normalized symbol source slices.
+fn trim_common_edges<'a, 'b>(a: &'a [&'b str], b: &'a [&'b str]) -> (&'a [&'b str], &'a [&'b str]) {
+    let min_len = a.len().min(b.len());
+    let mut pref = 0usize;
+    while pref < min_len && a[pref] == b[pref] {
+        pref += 1;
+    }
+    let a_rem = a.len() - pref;
+    let b_rem = b.len() - pref;
+    let max_suff = a_rem.min(b_rem);
+    let mut suff = 0usize;
+    while suff < max_suff && a[a.len() - 1 - suff] == b[b.len() - 1 - suff] {
+        suff += 1;
+    }
+    (&a[pref..a.len() - suff], &b[pref..b.len() - suff])
+}
+
+fn myers_edit_distance(a: &[&str], b: &[&str], max_d_limit: usize) -> Option<usize> {
+    let n = a.len();
+    let m = b.len();
+    let max_d = (n + m).min(max_d_limit);
+    let offset = max_d as isize;
+    let v_len = 2 * max_d + 1;
+    let mut v = vec![-1isize; v_len];
+
+    let mut x0 = 0usize;
+    let mut y0 = 0usize;
+    while x0 < n && y0 < m && a[x0] == b[y0] {
+        x0 += 1;
+        y0 += 1;
+    }
+    v[offset as usize] = x0 as isize;
+    if x0 == n && y0 == m {
+        return Some(0);
+    }
+
+    let n_i = n as isize;
+    let m_i = m as isize;
+    for d in 1..=max_d {
+        let d_i = d as isize;
+        let prev_v = v.clone();
+        v.fill(-1);
+        let mut k = -d_i;
+        while k <= d_i {
+            let can_down = k < d_i && {
+                let px = prev_v[(offset + k + 1) as usize];
+                px >= 0 && (px - (k + 1)) < m_i
+            };
+            let can_right = k > -d_i && {
+                let px = prev_v[(offset + k - 1) as usize];
+                px >= 0 && px < n_i
+            };
+            if !can_down && !can_right {
+                k += 2;
+                continue;
+            }
+            let choose_down = can_down
+                && (!can_right
+                    || prev_v[(offset + k - 1) as usize] < prev_v[(offset + k + 1) as usize]);
+
+            let mut x = if choose_down {
+                prev_v[(offset + k + 1) as usize]
+            } else {
+                prev_v[(offset + k - 1) as usize] + 1
+            };
+            let mut y = x - k;
+            if x < 0 || y < 0 || x > n_i || y > m_i {
+                k += 2;
+                continue;
+            }
+            while x < n_i && y < m_i && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[(offset + k) as usize] = x;
+            if x == n_i && y == m_i {
+                return Some(d);
+            }
+            k += 2;
+        }
+    }
+    None
+}
+
+/// Compute order-aware diff hunks `(deleted_lines, added_lines)` using bounded Myers diff.
+/// Falls back to a single hunk over the trimmed interior slice if edit distance exceeds bound.
+pub fn myers_diff_hunks<'a>(
+    old_lines: &[&'a str],
+    new_lines: &[&'a str],
+) -> Vec<(Vec<&'a str>, Vec<&'a str>)> {
+    const MAX_D: usize = 2048;
+
+    let (a, b) = trim_common_edges(old_lines, new_lines);
+    let n = a.len();
+    let m = b.len();
+    if n == 0 && m == 0 {
+        return Vec::new();
+    }
+    if n == 0 {
+        return vec![(Vec::new(), b.to_vec())];
+    }
+    if m == 0 {
+        return vec![(a.to_vec(), Vec::new())];
+    }
+
+    let max_d = (n + m).min(MAX_D);
+    let offset = max_d as isize;
+    let v_len = 2 * max_d + 1;
+    let mut v = vec![-1isize; v_len];
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+
+    let mut x0 = 0usize;
+    let mut y0 = 0usize;
+    while x0 < n && y0 < m && a[x0] == b[y0] {
+        x0 += 1;
+        y0 += 1;
+    }
+    v[offset as usize] = x0 as isize;
+    if x0 == n && y0 == m {
+        return Vec::new();
+    }
+    trace.push(v);
+
+    let n_i = n as isize;
+    let m_i = m as isize;
+    let mut found_d: Option<usize> = None;
+
+    for d in 1..=max_d {
+        let d_i = d as isize;
+        let prev_v = trace.last().unwrap();
+        let mut next_v = vec![-1isize; v_len];
+        let mut k = -d_i;
+        while k <= d_i {
+            let can_down = k < d_i && {
+                let px = prev_v[(offset + k + 1) as usize];
+                px >= 0 && (px - (k + 1)) < m_i
+            };
+            let can_right = k > -d_i && {
+                let px = prev_v[(offset + k - 1) as usize];
+                px >= 0 && px < n_i
+            };
+            if !can_down && !can_right {
+                k += 2;
+                continue;
+            }
+            let choose_down = can_down
+                && (!can_right
+                    || prev_v[(offset + k - 1) as usize] < prev_v[(offset + k + 1) as usize]);
+
+            let mut x = if choose_down {
+                prev_v[(offset + k + 1) as usize]
+            } else {
+                prev_v[(offset + k - 1) as usize] + 1
+            };
+            let mut y = x - k;
+            if x < 0 || y < 0 || x > n_i || y > m_i {
+                k += 2;
+                continue;
+            }
+            while x < n_i && y < m_i && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            next_v[(offset + k) as usize] = x;
+            if x == n_i && y == m_i {
+                found_d = Some(d);
+                break;
+            }
+            k += 2;
+        }
+        trace.push(next_v);
+        if found_d.is_some() {
+            break;
+        }
+    }
+
+    let Some(d_end) = found_d else {
+        return vec![(a.to_vec(), b.to_vec())];
+    };
+
+    #[derive(Clone, Copy)]
+    enum Step<'s> {
+        Equal,
+        Delete(&'s str),
+        Insert(&'s str),
+    }
+
+    let mut rev_steps: Vec<Step<'a>> = Vec::with_capacity(d_end * 2);
+    let mut cx = n_i;
+    let mut cy = m_i;
+
+    for d in (1..=d_end).rev() {
+        let d_i = d as isize;
+        let prev_v = &trace[d - 1];
+        let k = cx - cy;
+
+        let can_down = k < d_i && {
+            let px = prev_v[(offset + k + 1) as usize];
+            px >= 0 && (px - (k + 1)) < m_i
+        };
+        let can_right = k > -d_i && {
+            let px = prev_v[(offset + k - 1) as usize];
+            px >= 0 && px < n_i
+        };
+        let choose_down = can_down
+            && (!can_right
+                || prev_v[(offset + k - 1) as usize] < prev_v[(offset + k + 1) as usize]);
+
+        let prev_k = if choose_down { k + 1 } else { k - 1 };
+        let prev_x = prev_v[(offset + prev_k) as usize];
+        let prev_y = prev_x - prev_k;
+
+        let mid_x = if choose_down { prev_x } else { prev_x + 1 };
+        let mid_y = if choose_down { prev_y + 1 } else { prev_y };
+
+        if cx > mid_x && cy > mid_y {
+            rev_steps.push(Step::Equal);
+        }
+        if choose_down {
+            rev_steps.push(Step::Insert(b[prev_y as usize]));
+        } else {
+            rev_steps.push(Step::Delete(a[prev_x as usize]));
+        }
+        cx = prev_x;
+        cy = prev_y;
+    }
+
+    let mut hunks: Vec<(Vec<&'a str>, Vec<&'a str>)> = Vec::new();
+    let mut cur_del: Vec<&'a str> = Vec::new();
+    let mut cur_add: Vec<&'a str> = Vec::new();
+    for step in rev_steps.into_iter().rev() {
+        match step {
+            Step::Equal => {
+                if !cur_del.is_empty() || !cur_add.is_empty() {
+                    hunks.push((std::mem::take(&mut cur_del), std::mem::take(&mut cur_add)));
+                }
+            }
+            Step::Delete(s) => cur_del.push(s),
+            Step::Insert(s) => cur_add.push(s),
+        }
+    }
+    if !cur_del.is_empty() || !cur_add.is_empty() {
+        hunks.push((cur_del, cur_add));
+    }
+    hunks
+}
+
+/// Compute effective added/deleted line counts between two normalized symbol source slices
+/// using order-aware Myers shortest edit distance.
 pub fn compute_effective_diff_counts(old_slice: &str, new_slice: &str) -> (i64, i64) {
     let old_lines = effective_normalized_lines(old_slice);
     let new_lines = effective_normalized_lines(new_slice);
+    let old_refs: Vec<&str> = old_lines.iter().map(String::as_str).collect();
+    let new_refs: Vec<&str> = new_lines.iter().map(String::as_str).collect();
+    let (a, b) = trim_common_edges(&old_refs, &new_refs);
+    let n = a.len();
+    let m = b.len();
+    if n == 0 && m == 0 {
+        return (0, 0);
+    }
+    if n == 0 {
+        return (m as i64, 0);
+    }
+    if m == 0 {
+        return (0, n as i64);
+    }
+
+    if let Some(d) = myers_edit_distance(a, b, 4096) {
+        let added = ((d + m) - n) / 2;
+        let deleted = ((d + n) - m) / 2;
+        return (added as i64, deleted as i64);
+    }
+
     let mut old_counts: HashMap<&str, usize> = HashMap::new();
-    for line in &old_lines {
-        *old_counts.entry(line.as_str()).or_insert(0) += 1;
+    for line in a {
+        *old_counts.entry(*line).or_insert(0) += 1;
     }
     let mut common = 0usize;
-    for line in &new_lines {
-        if let Some(cnt) = old_counts.get_mut(line.as_str()) {
+    for line in b {
+        if let Some(cnt) = old_counts.get_mut(*line) {
             if *cnt > 0 {
                 *cnt -= 1;
                 common += 1;
             }
         }
     }
-    let added = new_lines.len().saturating_sub(common) as i64;
-    let deleted = old_lines.len().saturating_sub(common) as i64;
-    (added, deleted)
+    let added = m.saturating_sub(common) as i64;
+    let deleted = n.saturating_sub(common) as i64;
+    if added == 0 && deleted == 0 {
+        (1, 1)
+    } else {
+        (added, deleted)
+    }
+}
+
+/// Load a blob from SQLite `blob_meta` cache by SHA if already parsed for `PARSER_VER`.
+pub fn load_cached_blob_if_present(
+    store: &Store,
+    blob_sha: &str,
+) -> Result<Option<ParsedBlob>, CodeIntelError> {
+    let cached_lang: Option<String> = store
+        .conn()
+        .query_row(
+            "SELECT lang FROM blob_meta WHERE blob_sha = ?1 AND parser_ver = ?2",
+            rusqlite::params![blob_sha, PARSER_VER],
+            |r| r.get(0),
+        )
+        .ok();
+    match cached_lang {
+        Some(lang) => Ok(Some(load_cached_blob_contents(store, blob_sha, lang)?)),
+        None => Ok(None),
+    }
 }
 
 /// Load a blob from SQLite `blob_meta` cache by SHA or parse once and cache it.
@@ -471,7 +763,7 @@ fn persist_parsed_blob(store: &Store, parsed: &ParsedBlob) -> Result<(), CodeInt
     Ok(())
 }
 
-fn persist_parsed_blob_on_conn(
+pub fn persist_parsed_blob_on_conn(
     conn: &rusqlite::Connection,
     parsed: &ParsedBlob,
 ) -> Result<(), CodeIntelError> {
@@ -1356,6 +1648,101 @@ pub fn git_cat_file_blob(repo_root: &Path, blob_sha: &str) -> Result<Vec<u8>, Co
     Ok(out.stdout)
 }
 
+/// Persistent `git cat-file --batch` reader reusing a single child process across many object reads.
+pub struct GitBlobBatchReader {
+    stdin: Option<BufWriter<ChildStdin>>,
+    stdout: BufReader<ChildStdout>,
+    child: Child,
+}
+
+impl GitBlobBatchReader {
+    pub fn new(repo_root: &Path) -> Result<Self, CodeIntelError> {
+        let mut child = Command::new("git")
+            .args(["-C", &repo_root.to_string_lossy(), "cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                CodeIntelError::Git(format!("failed to spawn git cat-file --batch: {e}"))
+            })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| CodeIntelError::Git("missing stdin on git cat-file --batch".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| CodeIntelError::Git("missing stdout on git cat-file --batch".into()))?;
+        Ok(Self {
+            stdin: Some(BufWriter::new(stdin)),
+            stdout: BufReader::new(stdout),
+            child,
+        })
+    }
+
+    pub fn read_object(&mut self, spec: &str) -> Result<Option<Vec<u8>>, CodeIntelError> {
+        let clean = spec.trim();
+        if clean.is_empty() || clean.contains('\n') || clean.contains('\r') || clean.contains('\0')
+        {
+            return Err(CodeIntelError::Git(format!(
+                "invalid git object spec for batch reader: `{spec}`"
+            )));
+        }
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| CodeIntelError::Git("batch reader stdin closed".into()))?;
+        writeln!(stdin, "{clean}")
+            .map_err(|e| CodeIntelError::Git(format!("git cat-file --batch write failed: {e}")))?;
+        stdin
+            .flush()
+            .map_err(|e| CodeIntelError::Git(format!("git cat-file --batch flush failed: {e}")))?;
+
+        let mut header = String::new();
+        let n = self.stdout.read_line(&mut header).map_err(|e| {
+            CodeIntelError::Git(format!("git cat-file --batch header read failed: {e}"))
+        })?;
+        if n == 0 {
+            return Err(CodeIntelError::Git(
+                "unexpected EOF from git cat-file --batch".to_string(),
+            ));
+        }
+        let hdr = header.trim_end_matches(['\r', '\n']);
+        if hdr.ends_with(" missing") || hdr.ends_with(" ambiguous") {
+            return Ok(None);
+        }
+
+        let mut parts = hdr.split_whitespace();
+        let _oid = parts.next();
+        let obj_type = parts.next().unwrap_or("");
+        let size_str = parts.next().unwrap_or("");
+        let size: usize = size_str.parse().map_err(|e| {
+            CodeIntelError::Git(format!("invalid git cat-file --batch header `{hdr}`: {e}"))
+        })?;
+
+        let mut buf = vec![0u8; size];
+        self.stdout.read_exact(&mut buf).map_err(|e| {
+            CodeIntelError::Git(format!("git cat-file --batch body read failed: {e}"))
+        })?;
+        let mut lf = [0u8; 1];
+        self.stdout.read_exact(&mut lf).map_err(|e| {
+            CodeIntelError::Git(format!("git cat-file --batch trailer read failed: {e}"))
+        })?;
+        if obj_type != "blob" {
+            return Ok(None);
+        }
+        Ok(Some(buf))
+    }
+}
+
+impl Drop for GitBlobBatchReader {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
 pub fn slice_lines(text: &str, start_line: i64, end_line: i64) -> String {
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() || start_line <= 0 || end_line < start_line {
@@ -1370,6 +1757,34 @@ pub fn slice_lines(text: &str, start_line: i64, end_line: i64) -> String {
     }
 }
 
+fn extract_rust_type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "type_identifier" | "identifier" | "primitive_type" => node
+            .utf8_text(source)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        "scoped_type_identifier" => node
+            .child_by_field_name("name")
+            .and_then(|n| extract_rust_type_name(n, source))
+            .or_else(|| {
+                let mut last = None;
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if let Some(s) = extract_rust_type_name(child, source) {
+                        last = Some(s);
+                    }
+                }
+                last
+            }),
+        "generic_type" | "reference_type" | "pointer_type" | "parenthesized_type" => node
+            .child_by_field_name("type")
+            .and_then(|n| extract_rust_type_name(n, source))
+            .or_else(|| extract_identifier_text(node, source)),
+        _ => extract_identifier_text(node, source),
+    }
+}
+
 fn extract_ts_symbols(
     node: Node<'_>,
     source: &[u8],
@@ -1380,18 +1795,31 @@ fn extract_ts_symbols(
 ) {
     let kind = node.kind();
 
-    // Handle Rust impl blocks by pushing the target type name onto container_stack without emitting an extra Container if unnamed.
+    // Handle Rust impl blocks (inherent and trait impls, including scoped/generic target types).
     if lang == "rust" && kind == "impl_item" {
-        if let Some(ty_node) = node.child_by_field_name("type") {
-            if let Some(name) = extract_identifier_text(ty_node, source) {
-                container_stack.push(name);
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    extract_ts_symbols(child, source, lines, lang, container_stack, out);
-                }
-                container_stack.pop();
-                return;
+        let ty_name = node
+            .child_by_field_name("type")
+            .and_then(|n| extract_rust_type_name(n, source));
+        if let Some(ty) = ty_name {
+            let trait_name = node
+                .child_by_field_name("trait")
+                .and_then(|n| extract_rust_type_name(n, source));
+            container_stack.push(ty);
+            let pushed_trait = if let Some(tr) = trait_name {
+                container_stack.push(tr);
+                true
+            } else {
+                false
+            };
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                extract_ts_symbols(child, source, lines, lang, container_stack, out);
             }
+            if pushed_trait {
+                container_stack.pop();
+            }
+            container_stack.pop();
+            return;
         }
     }
 
@@ -2331,4 +2759,28 @@ pub fn symbols_by_qname(parsed: &ParsedBlob) -> BTreeMap<String, BlobSymbol> {
             .or_insert_with(|| sym.clone());
     }
     map
+}
+
+/// Group all extracted symbols by `symbol_qname` without discarding overloads or repeated trait impls.
+pub fn symbols_grouped_by_qname(parsed: &ParsedBlob) -> BTreeMap<String, Vec<BlobSymbol>> {
+    let mut map: BTreeMap<String, Vec<BlobSymbol>> = BTreeMap::new();
+    for sym in &parsed.symbols {
+        map.entry(sym.symbol_qname.clone())
+            .or_default()
+            .push(sym.clone());
+    }
+    map
+}
+
+/// Compute a deterministic hash for one or more symbols sharing a `symbol_qname`.
+pub fn hash_symbol_group(syms: &[BlobSymbol]) -> String {
+    if syms.len() == 1 {
+        return syms[0].norm_ast_hash.clone();
+    }
+    let mut parts: Vec<String> = syms
+        .iter()
+        .map(|s| format!("{}={}", s.signature, s.norm_ast_hash))
+        .collect();
+    parts.sort();
+    sha256_16hex(parts.join("\n").as_bytes())
 }
