@@ -1,5 +1,6 @@
+use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use thiserror::Error;
 
@@ -7,7 +8,7 @@ use crate::code_intel;
 use crate::config::{discover_repo_root, CompiledConfig, ConfigError};
 use crate::cooccur;
 use crate::doc_ingest;
-use crate::format::{OverviewDto, SyncStatusDto};
+use crate::format::{OverviewDto, SyncReportDto, SyncStatusDto};
 use crate::git_ingest;
 use crate::okf;
 use crate::schema_ingest;
@@ -29,6 +30,328 @@ pub enum EngineError {
 
     #[error("{0}")]
     Runtime(String),
+}
+
+impl From<code_intel::CodeIntelError> for EngineError {
+    fn from(e: code_intel::CodeIntelError) -> Self {
+        Self::Runtime(e.to_string())
+    }
+}
+
+impl From<git_ingest::GitIngestError> for EngineError {
+    fn from(e: git_ingest::GitIngestError) -> Self {
+        Self::Runtime(e.to_string())
+    }
+}
+
+impl From<schema_ingest::SchemaIngestError> for EngineError {
+    fn from(e: schema_ingest::SchemaIngestError) -> Self {
+        Self::Runtime(e.to_string())
+    }
+}
+
+impl From<doc_ingest::DocIngestError> for EngineError {
+    fn from(e: doc_ingest::DocIngestError) -> Self {
+        Self::Runtime(e.to_string())
+    }
+}
+
+impl From<cooccur::CooccurError> for EngineError {
+    fn from(e: cooccur::CooccurError) -> Self {
+        Self::Runtime(e.to_string())
+    }
+}
+
+struct SyncSignatures {
+    git: String,
+    code: String,
+    schema: String,
+    docs: String,
+    okf: String,
+}
+
+fn compute_signatures(cfg: &CompiledConfig) -> Result<SyncSignatures, EngineError> {
+    let refs = git_ingest::current_git_refs(&cfg.repo_root)?;
+    let refs_text = refs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let git = code_intel::sha256_16hex(refs_text.as_bytes());
+
+    let mut code_entries = Vec::new();
+    if let Ok(files) = code_intel::list_files_at_ref(cfg, None) {
+        for rel in files {
+            if !code_intel::is_source_code_for_diff(cfg, &rel) {
+                continue;
+            }
+            if let Some((_, full)) = code_intel::safe_resolve_worktree_path(cfg, &rel) {
+                if let Ok(meta) = fs::symlink_metadata(&full) {
+                    let mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    code_entries.push(format!("{rel}:{mtime_ns}:{}", meta.len()));
+                }
+            }
+        }
+    }
+    let code = code_intel::sha256_16hex(code_entries.join("\n").as_bytes());
+    let schema = schema_ingest::compute_migrations_signature(cfg);
+    let docs = doc_ingest::compute_docs_signature(cfg);
+    let okf = okf::compute_bundle_signature(&cfg.okf_bundle_dir());
+
+    Ok(SyncSignatures {
+        git,
+        code,
+        schema,
+        docs,
+        okf,
+    })
+}
+
+fn signatures_match(store: &Store, sigs: &SyncSignatures) -> Result<bool, StoreError> {
+    if !store.is_initialized()? {
+        return Ok(false);
+    }
+    Ok(
+        store.get_meta("sig_git")?.as_deref() == Some(sigs.git.as_str())
+            && store.get_meta("sig_code")?.as_deref() == Some(sigs.code.as_str())
+            && store.get_meta("sig_schema")?.as_deref() == Some(sigs.schema.as_str())
+            && store.get_meta("sig_docs")?.as_deref() == Some(sigs.docs.as_str())
+            && store.get_meta("sig_okf")?.as_deref() == Some(sigs.okf.as_str()),
+    )
+}
+
+fn persist_signatures(store: &Store, sigs: &SyncSignatures) -> Result<(), StoreError> {
+    store.set_meta("sig_git", &sigs.git)?;
+    store.set_meta("sig_code", &sigs.code)?;
+    store.set_meta("sig_schema", &sigs.schema)?;
+    store.set_meta("sig_docs", &sigs.docs)?;
+    store.set_meta("sig_okf", &sigs.okf)?;
+    Ok(())
+}
+
+/// Pre-query lightweight incremental sync hook.
+/// Returns `Ok(true)` if an active writer held the lock past timeout (caller safely reads WAL snapshot).
+pub fn ensure_index_fresh(cfg: &CompiledConfig) -> Result<bool, EngineError> {
+    let idx_path = cfg.index_path();
+    let sigs = compute_signatures(cfg)?;
+
+    if idx_path.is_file() {
+        if let Ok(ro) = Store::open_ro(&idx_path) {
+            if matches!(signatures_match(&ro, &sigs), Ok(true)) {
+                return Ok(false);
+            }
+        }
+    }
+
+    match acquire_sync_lock(
+        &cfg.lock_path(),
+        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
+    )? {
+        LockOutcome::SyncInProgress => Ok(true),
+        LockOutcome::Acquired(_guard) => {
+            let started = Instant::now();
+            let store = Store::open_rw(&idx_path)?;
+            if signatures_match(&store, &sigs)? {
+                return Ok(false);
+            }
+
+            let git_dirty = store.get_meta("sig_git")?.as_deref() != Some(sigs.git.as_str());
+            let code_dirty = store.get_meta("sig_code")?.as_deref() != Some(sigs.code.as_str());
+            let schema_dirty =
+                store.get_meta("sig_schema")?.as_deref() != Some(sigs.schema.as_str());
+            let docs_dirty = store.get_meta("sig_docs")?.as_deref() != Some(sigs.docs.as_str());
+            let pmi_missing = store.get_meta("pmi_built")?.is_none();
+
+            if git_dirty {
+                git_ingest::sync_git_history(cfg, &store)?;
+            }
+            if code_dirty {
+                code_intel::sync_worktree_code(cfg, &store)?;
+            }
+            if git_dirty || code_dirty || schema_dirty {
+                let allow_live = schema_dirty || store.get_meta("db_status")?.is_none();
+                schema_ingest::sync_schemas(cfg, &store, allow_live)?;
+            }
+            if docs_dirty {
+                doc_ingest::sync_docs(cfg, &store)?;
+            }
+            if git_dirty || schema_dirty || pmi_missing {
+                cooccur::rebuild_pmi(cfg, &store)?;
+                store.set_meta("pmi_built", "1")?;
+            }
+
+            persist_signatures(&store, &sigs)?;
+            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            store.touch_sync_timestamp(elapsed_ms)?;
+            Ok(false)
+        }
+    }
+}
+
+pub fn sync_incremental(start_dir: &Path) -> Result<SyncReportDto, EngineError> {
+    let cfg = CompiledConfig::load_from_dir(start_dir)?;
+    let idx_path = cfg.index_path();
+    let project_name = cfg.project_name();
+
+    match acquire_sync_lock(
+        &cfg.lock_path(),
+        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
+    )? {
+        LockOutcome::SyncInProgress => Ok(snapshot_sync_report(&cfg, "incremental")),
+        LockOutcome::Acquired(_guard) => {
+            let started = Instant::now();
+            let sigs = compute_signatures(&cfg)?;
+            let store = Store::open_rw(&idx_path)?;
+
+            let git_stats = git_ingest::sync_git_history(&cfg, &store)?;
+            let code_dirty = store.get_meta("sig_code")?.as_deref() != Some(sigs.code.as_str());
+            let worktree_files_indexed = code_intel::sync_worktree_code(&cfg, &store)?;
+            let schema_stats = schema_ingest::sync_schemas(&cfg, &store, true)?;
+
+            let docs_dirty = store.get_meta("sig_docs")?.as_deref() != Some(sigs.docs.as_str());
+            if docs_dirty {
+                doc_ingest::sync_docs(&cfg, &store)?;
+            }
+
+            let pmi_missing = store.get_meta("pmi_built")?.is_none();
+            let schema_dirty =
+                store.get_meta("sig_schema")?.as_deref() != Some(sigs.schema.as_str());
+            if !git_stats.skipped || schema_dirty || pmi_missing {
+                cooccur::rebuild_pmi(&cfg, &store)?;
+                store.set_meta("pmi_built", "1")?;
+            }
+
+            persist_signatures(&store, &sigs)?;
+            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            store.touch_sync_timestamp(elapsed_ms)?;
+            let final_stats = store.stats()?;
+
+            Ok(SyncReportDto {
+                project_name,
+                mode: "incremental".to_string(),
+                skipped: git_stats.skipped && !code_dirty && !docs_dirty && !schema_dirty,
+                sync_in_progress: false,
+                elapsed_ms,
+                git_new_commits: git_stats.new_commits,
+                git_unreachable_marked: git_stats.unreachable_marked,
+                worktree_files_indexed,
+                db_status: schema_stats.db_status,
+                db_tables: final_stats.db_tables,
+                ddl_events: final_stats.ddl_events,
+                doc_sections: final_stats.doc_sections,
+                pmi_pairs: final_stats.pmi_pairs,
+                warnings: schema_stats.warnings,
+            })
+        }
+    }
+}
+
+pub fn sync_full(start_dir: &Path) -> Result<SyncReportDto, EngineError> {
+    let cfg = CompiledConfig::load_from_dir(start_dir)?;
+    let idx_path = cfg.index_path();
+    let project_name = cfg.project_name();
+
+    match acquire_sync_lock(
+        &cfg.lock_path(),
+        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
+    )? {
+        LockOutcome::SyncInProgress => Ok(snapshot_sync_report(&cfg, "full")),
+        LockOutcome::Acquired(_guard) => {
+            let started = Instant::now();
+
+            // Discard existing SQLite index and WAL/SHM sidecars cleanly under exclusive flock.
+            for sidecar in [
+                idx_path.clone(),
+                Path::new(&format!("{}-wal", idx_path.display())).to_path_buf(),
+                Path::new(&format!("{}-shm", idx_path.display())).to_path_buf(),
+            ] {
+                if sidecar.exists() {
+                    fs::remove_file(&sidecar).map_err(|source| StoreError::Io {
+                        path: sidecar.display().to_string(),
+                        source,
+                    })?;
+                }
+            }
+
+            let sigs = compute_signatures(&cfg)?;
+            let store = Store::open_rw(&idx_path)?;
+
+            let git_stats = git_ingest::sync_git_history(&cfg, &store)?;
+            let worktree_files_indexed = code_intel::sync_worktree_code(&cfg, &store)?;
+            let schema_stats = schema_ingest::sync_schemas(&cfg, &store, true)?;
+            doc_ingest::sync_docs(&cfg, &store)?;
+            cooccur::rebuild_pmi(&cfg, &store)?;
+            store.set_meta("pmi_built", "1")?;
+
+            persist_signatures(&store, &sigs)?;
+            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            store.touch_sync_timestamp(elapsed_ms)?;
+            let final_stats = store.stats()?;
+
+            Ok(SyncReportDto {
+                project_name,
+                mode: "full".to_string(),
+                skipped: false,
+                sync_in_progress: false,
+                elapsed_ms,
+                git_new_commits: git_stats.new_commits,
+                git_unreachable_marked: git_stats.unreachable_marked,
+                worktree_files_indexed,
+                db_status: schema_stats.db_status,
+                db_tables: final_stats.db_tables,
+                ddl_events: final_stats.ddl_events,
+                doc_sections: final_stats.doc_sections,
+                pmi_pairs: final_stats.pmi_pairs,
+                warnings: schema_stats.warnings,
+            })
+        }
+    }
+}
+
+fn snapshot_sync_report(cfg: &CompiledConfig, mode: &str) -> SyncReportDto {
+    let idx_path = cfg.index_path();
+    let stats = if idx_path.is_file() {
+        Store::open_ro(&idx_path)
+            .ok()
+            .and_then(|ro| {
+                if ro.is_initialized().ok()? {
+                    ro.stats().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| StoreStats {
+                db_status: "sync_in_progress_uninitialized".to_string(),
+                ..StoreStats::default()
+            })
+    } else {
+        StoreStats {
+            db_status: "sync_in_progress_uninitialized".to_string(),
+            ..StoreStats::default()
+        }
+    };
+
+    SyncReportDto {
+        project_name: cfg.project_name(),
+        mode: mode.to_string(),
+        skipped: true,
+        sync_in_progress: true,
+        elapsed_ms: 0,
+        git_new_commits: 0,
+        git_unreachable_marked: 0,
+        worktree_files_indexed: 0,
+        db_status: stats.db_status,
+        db_tables: stats.db_tables,
+        ddl_events: stats.ddl_events,
+        doc_sections: stats.doc_sections,
+        pmi_pairs: stats.pmi_pairs,
+        warnings: vec!["another sync process holds the write lock; using WAL snapshot".to_string()],
+    }
 }
 
 pub fn overview(start_dir: &Path) -> Result<OverviewDto, EngineError> {
@@ -127,6 +450,8 @@ pub fn sync_status(start_dir: &Path) -> Result<SyncStatusDto, EngineError> {
         reachable_commits: stats.reachable_commits,
         tickets: stats.tickets,
         cached_blobs: stats.cached_blobs,
+        db_tables: stats.db_tables,
+        ddl_events: stats.ddl_events,
         doc_sections: stats.doc_sections,
         okf_concepts: stats.okf_concepts.max(disk_concepts),
         pmi_pairs: stats.pmi_pairs,

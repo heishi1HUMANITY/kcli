@@ -487,7 +487,10 @@ fn persist_parsed_blob(store: &Store, parsed: &ParsedBlob) -> Result<(), CodeInt
 }
 
 /// Verify and resolve a worktree-relative path without traversing `..` escapes, symlinks, or `[paths].exclude`.
-fn safe_resolve_worktree_path(cfg: &CompiledConfig, rel_path: &str) -> Option<(String, PathBuf)> {
+pub fn safe_resolve_worktree_path(
+    cfg: &CompiledConfig,
+    rel_path: &str,
+) -> Option<(String, PathBuf)> {
     if Path::new(rel_path).is_absolute() || rel_path.starts_with('/') || rel_path.starts_with('\\')
     {
         return None;
@@ -503,6 +506,9 @@ fn safe_resolve_worktree_path(cfg: &CompiledConfig, rel_path: &str) -> Option<(S
     let components: Vec<&str> = norm.split('/').collect();
 
     for (idx, comp) in components.iter().enumerate() {
+        if *comp == ".git" {
+            return None;
+        }
         cur_full.push(comp);
         if !cur_rel.is_empty() {
             cur_rel.push('/');
@@ -791,7 +797,7 @@ pub fn git_resolve_tree_blob_sha(
         return Ok(None);
     }
     let out = Command::new("git")
-        .args(["-C", &repo_root.to_string_lossy()])
+        .args(["-C", &repo_root.to_string_lossy(), "--literal-pathspecs"])
         .args(["ls-tree", "-z", rev, "--", &norm])
         .output()
         .map_err(|e| CodeIntelError::Git(format!("git ls-tree failed: {e}")))?;
