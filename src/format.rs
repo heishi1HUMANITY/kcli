@@ -149,3 +149,67 @@ pub fn render_sync_report(report: &SyncReportDto) -> String {
 pub fn shorten_path(cfg: &CompiledConfig, rel_path: &str) -> String {
     cfg.strip_display_prefix(rel_path)
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KbIssueDto {
+    pub concept_id: String,
+    pub file_path: String,
+    pub layer: u8,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KbCheckReportDto {
+    pub checked_files: usize,
+    pub clean_files: usize,
+    pub issues: Vec<KbIssueDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KbActionReportDto {
+    pub action: String,
+    pub concept_ids: Vec<String>,
+    pub summary: String,
+    pub discovered_count: usize,
+    pub refreshed_count: usize,
+}
+
+pub fn render_kb_check(report: &KbCheckReportDto, quiet_ok: bool) -> String {
+    if report.issues.is_empty() {
+        if quiet_ok {
+            return String::new();
+        }
+        return format!(
+            "OKF check OK: {}/{} files clean",
+            report.clean_files, report.checked_files
+        );
+    }
+
+    let mut out = format!(
+        "OKF check found {} issue(s) ({}/{} files clean):\n",
+        report.issues.len(),
+        report.clean_files,
+        report.checked_files
+    );
+    for issue in &report.issues {
+        out.push_str(&format!(
+            "- [L{} {}] {} ({}): {}\n",
+            issue.layer, issue.code, issue.concept_id, issue.file_path, issue.message
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+pub fn render_kb_action(report: &KbActionReportDto) -> String {
+    if report.concept_ids.is_empty() {
+        report.summary.clone()
+    } else {
+        format!(
+            "{}: {} [{}]",
+            report.action,
+            report.summary,
+            report.concept_ids.join(", ")
+        )
+    }
+}

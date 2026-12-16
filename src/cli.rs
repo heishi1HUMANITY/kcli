@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -324,7 +325,91 @@ fn dispatch(command: Option<Command>, start_dir: &Path) -> Result<String, Engine
         Some(Command::Brief(_)) => Err(engine::not_implemented("kcli brief")),
         Some(Command::Inspect(_)) => Err(engine::not_implemented("kcli inspect")),
         Some(Command::Find(_)) => Err(engine::not_implemented("kcli find")),
-        Some(Command::Kb(_)) => Err(engine::not_implemented("kcli kb")),
+        Some(Command::Kb(kb)) => dispatch_kb(kb, start_dir),
+    }
+}
+
+fn split_csv_opt(raw: Option<String>) -> Option<Vec<String>> {
+    raw.map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    })
+}
+
+fn parse_kb_sources(raw: &[String]) -> Result<Vec<(String, String)>, EngineError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let Some((id, uri)) = entry.split_once('=') else {
+            return Err(EngineError::Runtime(format!(
+                "invalid --source `{entry}`: expected `ID=URI`"
+            )));
+        };
+        let id_t = id.trim();
+        let uri_t = uri.trim();
+        if id_t.is_empty() || uri_t.is_empty() {
+            return Err(EngineError::Runtime(format!(
+                "invalid --source `{entry}`: ID and URI cannot be empty"
+            )));
+        }
+        out.push((id_t.to_string(), uri_t.to_string()));
+    }
+    Ok(out)
+}
+
+fn dispatch_kb(kb: KbArgs, start_dir: &Path) -> Result<String, EngineError> {
+    match kb.subcommand {
+        KbSubcommand::Check(args) => engine::kb_check(
+            start_dir,
+            &args.concepts,
+            args.git_ref.as_deref(),
+            args.quiet_ok,
+        ),
+        KbSubcommand::Write(args) => {
+            let sources = parse_kb_sources(&args.sources)?;
+            let mut body = args.body;
+            if body.is_none() && !std::io::stdin().is_terminal() {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| EngineError::Runtime(format!("failed reading stdin: {e}")))?;
+                if !buf.is_empty() {
+                    body = Some(buf);
+                }
+            }
+            engine::kb_write(
+                start_dir,
+                engine::KbWriteRequest {
+                    concept_id: args.concept_id,
+                    concept_type: args.concept_type,
+                    title: args.title,
+                    desc: args.desc,
+                    tags: split_csv_opt(args.tags),
+                    aliases: split_csv_opt(args.aliases),
+                    sources,
+                    status: args.status,
+                    by: args.by,
+                    body,
+                },
+            )
+        }
+        KbSubcommand::Anchor(args) => engine::kb_anchor(
+            start_dir,
+            &args.concepts,
+            args.discover,
+            args.refresh_hashes,
+        ),
+        KbSubcommand::Alias(args) => {
+            engine::kb_alias(start_dir, &args.concept_id, &args.terms, args.remove)
+        }
+        KbSubcommand::Verify(args) => engine::kb_verify(start_dir, &args.concept_id, &args.by),
+        KbSubcommand::Deprecate(args) => {
+            engine::kb_deprecate(start_dir, &args.concept_id, args.superseded_by.as_deref())
+        }
+        KbSubcommand::Pack(args) => engine::kb_pack(start_dir, &args.out_archive),
+        KbSubcommand::Import(args) => engine::kb_import(start_dir, &args.src, args.check),
     }
 }
 
