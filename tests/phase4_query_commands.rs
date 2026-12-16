@@ -2491,12 +2491,34 @@ int invoke_cpp() {
 "#,
     );
 
-    write_file(root, "src/run.rs", "pub fn run() -> i32 { 0 }\n");
+    write_file(
+        root,
+        "src/run.rs",
+        "pub fn run() -> i32 { 0 }\npub const php_bound_only: i32 = 0;\npub const bar_pat_val: i32 = 0;\n",
+    );
 
     write_file(
         root,
         "src/noise.php",
-        "<?php\nfunction php_local_noise() {\n    $run = 1;\n    return $run;\n}\n",
+        "<?php\nfunction php_local_noise() {\n    $php_bound_only = 1;\n    $run = 2;\n    return $run;\n}\n",
+    );
+
+    write_file(
+        root,
+        "src/pat_extra.rs",
+        "pub struct PatBox { pub bar_pat_val: i32 }\npub fn pat_consume(p: PatBox) {\n    let PatBox { bar_pat_val } = p;\n    let _ = bar_pat_val;\n}\n",
+    );
+
+    write_file(
+        root,
+        "src/short.ts",
+        "export function tsDemo(obj: { ts_short: number }) {\n    const { ts_short } = obj;\n    const o = { ts_short };\n    return o;\n}\n",
+    );
+
+    write_file(
+        root,
+        "src/pkg_ref.go",
+        "package go_pkg_tok\ntype Item struct{}\nfunc UseItem(v go_pkg_tok.Item) go_pkg_tok.Item {\n    return v\n}\n",
     );
 
     write_file(
@@ -2525,13 +2547,24 @@ int invoke_cpp() {
 }
 
 pub struct MyStruct;
+pub struct OtherStruct;
 
 impl MyTrait for MyStruct {
     fn trait_op() {}
 }
 
+impl MyTrait for OtherStruct {
+    fn trait_op() {}
+}
+
 impl MyStruct {
     pub fn inherent_entry() {
+        Self::trait_op();
+    }
+}
+
+impl OtherStruct {
+    pub fn sibling_entry() {
         Self::trait_op();
     }
 }
@@ -2628,42 +2661,81 @@ impl MyStruct {
         "C++ namespace_identifier (`my_ns`) must appear in fast-path blob_refs: {ns_j}"
     );
 
-    // Shorthand pattern destructuring must stay local_decl and NOT falsely appear in callers of `fn bar_field()`,
-    // and PHP `$run = 1` must not appear in `refs` of `fn run()`.
-    let bar_insp = Command::new(kcli_bin())
+    // Shorthand pattern destructuring must stay local_decl (line 3 excluded while line 4 read kept),
+    // and PHP `$php_bound_only = 1` must be excluded from `refs` of `Value` symbol `php_bound_only`.
+    let pat_insp = Command::new(kcli_bin())
         .current_dir(root)
-        .args(["inspect", "src/shorthand.rs::bar_field", "--json"])
+        .args(["inspect", "src/run.rs::bar_pat_val", "--json"])
         .output()
-        .expect("inspect bar_field");
-    assert_eq!(bar_insp.status.code(), Some(0));
-    let bi_j: JsonValue = serde_json::from_slice(&bar_insp.stdout).expect("json");
-    let bi_callers: Vec<&str> = bi_j["items"][0]["callers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
+        .expect("inspect bar_pat_val");
+    assert_eq!(pat_insp.status.code(), Some(0));
+    let pi_j: JsonValue = serde_json::from_slice(&pat_insp.stdout).expect("json");
+    let pi_refs = pi_j["items"][0]["refs"].as_array().unwrap();
     assert!(
-        bi_callers.is_empty(),
-        "shorthand pattern/init must not falsely become caller of fn bar_field: {bi_callers:?}"
+        !pi_refs
+            .iter()
+            .any(|r| r["display_path"] == "src/pat_extra.rs" && r["line_no"] == 3),
+        "Rust `let PatBox {{ bar_pat_val }} = p` (line 3) must be local_decl and excluded from refs: {pi_refs:?}"
+    );
+    assert!(
+        pi_refs
+            .iter()
+            .any(|r| r["display_path"] == "src/pat_extra.rs" && r["line_no"] == 4),
+        "Rust `let _ = bar_pat_val` (line 4) read must remain in refs: {pi_refs:?}"
     );
 
     let php_insp = Command::new(kcli_bin())
         .current_dir(root)
-        .args(["inspect", "src/run.rs::run", "--json"])
+        .args(["inspect", "src/run.rs::php_bound_only", "--json"])
         .output()
-        .expect("inspect run vs php");
+        .expect("inspect php_bound_only vs php");
     assert_eq!(php_insp.status.code(), Some(0));
     let ph_j: JsonValue = serde_json::from_slice(&php_insp.stdout).expect("json");
-    let ph_refs: Vec<&str> = ph_j["items"][0]["refs"]
+    let ph_refs = ph_j["items"][0]["refs"].as_array().unwrap();
+    assert!(
+        ph_refs.iter().any(|r| r["display_path"] == "src/run.rs"),
+        "expected definition ref in src/run.rs to ensure refs ran (non-vacuous): {ph_refs:?}"
+    );
+    assert!(
+        !ph_refs.iter().any(|r| r["display_path"] == "src/noise.php"),
+        "PHP `$php_bound_only = 1` assignment must be tagged local_decl and excluded from symbol refs: {ph_refs:?}"
+    );
+
+    // TS shorthand_property_identifier(_pattern) & Go package_identifier via Fast Path A (`find --in refs`)
+    let ts_refs = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "ts_short", "--json"])
+        .output()
+        .expect("find refs ts_short");
+    assert_eq!(ts_refs.status.code(), Some(0));
+    let ts_j: JsonValue = serde_json::from_slice(&ts_refs.stdout).expect("json");
+    let ts_lines: Vec<i64> = ts_j["sub_queries"][0]["result"]["line_hits"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|r| r["display_path"].as_str())
+        .filter_map(|h| h["line_no"].as_i64())
         .collect();
     assert!(
-        !ph_refs.contains(&"src/noise.php"),
-        "PHP `$run` assignment must be tagged local_decl and excluded from symbol refs: {ph_refs:?}"
+        ts_lines.contains(&2) && ts_lines.contains(&3),
+        "TS shorthand destructuring (line 2) & shorthand literal (line 3) must appear in Fast Path A: {ts_lines:?}"
+    );
+
+    let go_refs = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["find", "--in", "refs", "go_pkg_tok", "--json"])
+        .output()
+        .expect("find refs go_pkg_tok");
+    assert_eq!(go_refs.status.code(), Some(0));
+    let go_j: JsonValue = serde_json::from_slice(&go_refs.stdout).expect("json");
+    let go_lines: Vec<i64> = go_j["sub_queries"][0]["result"]["line_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["line_no"].as_i64())
+        .collect();
+    assert!(
+        go_lines.contains(&1) && go_lines.contains(&3),
+        "Go package declaration (line 1) & qualified type (line 3) must appear in Fast Path A: {go_lines:?}"
     );
 
     // Warning #1: `--exact` must not pull `expire_other` via sub-token `expire` for `"ExpirePoints"`
@@ -2686,7 +2758,8 @@ impl MyStruct {
         "`brief --exact ExpirePoints` must not sub-token match `expire_other`: {be_syms:?}"
     );
 
-    // Warning #3a: Rust `Self::trait_op()` inside `impl MyStruct` resolves caller of `MyStruct.MyTrait.trait_op`
+    // Warning #3a / Re-review Warning #2: `Self::trait_op()` in `impl MyStruct` resolves caller of
+    // `MyStruct.MyTrait.trait_op`, while sibling `OtherStruct::sibling_entry` does NOT cross-match.
     let trait_insp = Command::new(kcli_bin())
         .current_dir(root)
         .args(["inspect", "MyStruct.MyTrait.trait_op", "--json"])
@@ -2703,6 +2776,10 @@ impl MyStruct {
     assert!(
         tr_callers.iter().any(|c| c.contains("inherent_entry")),
         "`Self::trait_op()` in `impl MyStruct` must appear as caller of `MyStruct.MyTrait.trait_op`: {tr_callers:?}"
+    );
+    assert!(
+        !tr_callers.iter().any(|c| c.contains("sibling_entry")),
+        "sibling `OtherStruct::sibling_entry` must NOT falsely match `MyStruct.MyTrait.trait_op`: {tr_callers:?}"
     );
 
     // Nit #1: mixed-case `Pr:19` resolves synthetic `pr:19`

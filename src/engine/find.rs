@@ -1454,9 +1454,10 @@ fn run_refs_axis(
             let mut file_lines_cache: HashMap<String, Vec<String>> = HashMap::new();
             for fh in &fast_hits {
                 if !file_lines_cache.contains_key(&fh.rel_path) {
-                    let abs = cfg.repo_root.join(&fh.rel_path);
-                    let lines_vec = match std::fs::read(&abs) {
-                        Ok(bytes) if !code_intel::is_probably_binary(&bytes) => {
+                    let lines_vec = match code_intel::safe_resolve_worktree_path(cfg, &fh.rel_path)
+                        .and_then(|(_, abs)| std::fs::read(&abs).ok())
+                    {
+                        Some(bytes) if !code_intel::is_probably_binary(&bytes) => {
                             String::from_utf8_lossy(&bytes)
                                 .lines()
                                 .map(|l| l.trim().to_string())
@@ -1546,7 +1547,9 @@ fn run_refs_axis(
             if cfg.is_excluded(&rel_path) {
                 continue;
             }
-            let abs = cfg.repo_root.join(&rel_path);
+            let Some((_, abs)) = code_intel::safe_resolve_worktree_path(cfg, &rel_path) else {
+                continue;
+            };
             let Ok(bytes) = std::fs::read(&abs) else {
                 continue;
             };

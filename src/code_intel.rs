@@ -2851,8 +2851,10 @@ fn is_leaf_ident_kind(kind: &str) -> bool {
             | "type_identifier"
             | "field_identifier"
             | "shorthand_field_identifier"
-            | "shorthand_field_identifier_pattern"
+            | "shorthand_property_identifier"
+            | "shorthand_property_identifier_pattern"
             | "namespace_identifier"
+            | "package_identifier"
             | "property_identifier"
             | "constant"
             | "name"
@@ -3098,7 +3100,10 @@ fn mark_binding_pattern_idents(node: Node<'_>, source: &[u8], local_decls: &mut 
     }
     if matches!(
         kind,
-        "identifier" | "shorthand_field_identifier_pattern" | "field_identifier"
+        "identifier"
+            | "shorthand_field_identifier"
+            | "shorthand_property_identifier_pattern"
+            | "field_identifier"
     ) || (kind == "name" && node.parent().is_some_and(|p| p.kind() == "variable_name"))
     {
         if let Ok(text) = node.utf8_text(source) {
@@ -3277,8 +3282,10 @@ fn collect_ts_refs_walk(
                     ("def".to_string(), String::new())
                 } else if let Some(q) = call_targets.get(&node.id()) {
                     ("call".to_string(), q.clone())
-                } else if kind == "shorthand_field_identifier_pattern"
-                    || local_decls.contains(&node.id())
+                } else if matches!(
+                    kind,
+                    "shorthand_field_identifier" | "shorthand_property_identifier_pattern"
+                ) || local_decls.contains(&node.id())
                 {
                     ("local_decl".to_string(), String::new())
                 } else {
@@ -3833,5 +3840,105 @@ export function runFlow(argVal: number) {
             .refs
             .iter()
             .any(|r| r.target_name == "expirePoints" && r.ref_kind == "call"));
+    }
+
+    #[test]
+    fn issue27_shorthand_namespace_package_and_php_ref_kinds() {
+        let rust_src = r#"struct Boxed { bar_field: i32 }
+fn pat(f: Boxed) -> i32 {
+    let Boxed { bar_field } = f;
+    bar_field
+}
+fn lit(bar_field: i32) -> Boxed {
+    Boxed { bar_field }
+}
+"#;
+        let rust_parsed = parse_source_in_memory("src/shorthand.rs", rust_src.as_bytes());
+        assert!(
+            rust_parsed.refs.iter().any(|r| r.target_name == "bar_field"
+                && r.line_no == 3
+                && r.ref_kind == "local_decl"),
+            "Rust shorthand_field_identifier in field_pattern must be local_decl: {:?}",
+            rust_parsed.refs
+        );
+        assert!(
+            rust_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "bar_field" && r.line_no == 7 && r.ref_kind == "ident"),
+            "Rust shorthand_field_initializer must be ident: {:?}",
+            rust_parsed.refs
+        );
+
+        let ts_src = "export function f(obj: { ts_short: number }) {\n    const { ts_short } = obj;\n    const o = { ts_short };\n    return o;\n}\n";
+        let ts_parsed = parse_source_in_memory("src/short.ts", ts_src.as_bytes());
+        assert!(
+            ts_parsed.refs.iter().any(|r| r.target_name == "ts_short"
+                && r.line_no == 2
+                && r.ref_kind == "local_decl"),
+            "TS shorthand_property_identifier_pattern must be local_decl: {:?}",
+            ts_parsed.refs
+        );
+        assert!(
+            ts_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "ts_short" && r.line_no == 3 && r.ref_kind == "ident"),
+            "TS shorthand_property_identifier must be ident: {:?}",
+            ts_parsed.refs
+        );
+
+        let go_src = "package go_pkg_tok\ntype Item struct{}\nvar g go_pkg_tok.Item\n";
+        let go_parsed = parse_source_in_memory("src/pkg.go", go_src.as_bytes());
+        assert!(
+            go_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "go_pkg_tok" && r.line_no == 1),
+            "Go package_identifier declaration must index in blob_refs: {:?}",
+            go_parsed.refs
+        );
+        assert!(
+            go_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "go_pkg_tok" && r.line_no == 3),
+            "Go qualified package_identifier must index in blob_refs: {:?}",
+            go_parsed.refs
+        );
+
+        let cpp_src = "namespace my_ns {\nint helper() { return 1; }\n}\nint caller() { return my_ns::helper(); }\n";
+        let cpp_parsed = parse_source_in_memory("src/ns.cpp", cpp_src.as_bytes());
+        assert!(
+            cpp_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "my_ns" && r.line_no == 1)
+                && cpp_parsed
+                    .refs
+                    .iter()
+                    .any(|r| r.target_name == "my_ns" && r.line_no == 4),
+            "C++ namespace_identifier must index in blob_refs: {:?}",
+            cpp_parsed.refs
+        );
+
+        let php_src = "<?php\nfunction php_fn() {\n    $run = 1;\n    return $run;\n}\n";
+        let php_parsed = parse_source_in_memory("src/noise.php", php_src.as_bytes());
+        assert!(
+            php_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "run" && r.line_no == 3 && r.ref_kind == "local_decl"),
+            "PHP `$run = 1` assignment must be local_decl: {:?}",
+            php_parsed.refs
+        );
+        assert!(
+            php_parsed
+                .refs
+                .iter()
+                .any(|r| r.target_name == "run" && r.line_no == 4 && r.ref_kind == "ident"),
+            "PHP `return $run` read must remain ident: {:?}",
+            php_parsed.refs
+        );
     }
 }

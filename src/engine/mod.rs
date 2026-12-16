@@ -291,6 +291,8 @@ pub fn sync_incremental(start_dir: &Path) -> Result<SyncReportDto, EngineError> 
 
             let git_stats = git_ingest::sync_git_history(&cfg, &store)?;
             let code_dirty = store.get_meta("sig_code")?.as_deref() != Some(sigs.code.as_str());
+            let worktree_dirty =
+                store.get_meta("sig_worktree")?.as_deref() != Some(sigs.worktree.as_str());
             let worktree_files_indexed =
                 code_intel::sync_worktree_code_entries(&cfg, &store, &entries)?;
             let schema_stats = schema_ingest::sync_schemas(&cfg, &store, true)?;
@@ -322,6 +324,7 @@ pub fn sync_incremental(start_dir: &Path) -> Result<SyncReportDto, EngineError> 
                 mode: "incremental".to_string(),
                 skipped: git_stats.skipped
                     && !code_dirty
+                    && !worktree_dirty
                     && !docs_dirty
                     && !schema_dirty
                     && !okf_dirty,

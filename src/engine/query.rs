@@ -504,10 +504,12 @@ pub fn qualifier_matches_symbol(
             .filter(|s| !s.is_empty())
             .collect();
         if caller_parts.len() >= 2 {
-            let caller_containers = &caller_parts[..caller_parts.len() - 1];
-            return caller_containers
-                .iter()
-                .any(|c| target_containers.contains(c));
+            let caller_c = &caller_parts[..caller_parts.len() - 1];
+            return caller_c == target_containers
+                || (target_containers.len() == caller_c.len() + 1
+                    && target_containers[..caller_c.len()] == *caller_c)
+                || (caller_c.len() == target_containers.len() + 1
+                    && caller_c[..target_containers.len()] == *target_containers);
         }
         return true;
     }
@@ -834,4 +836,55 @@ pub fn rank_suggestions(needle: &str, candidates: &[String], limit: usize) -> Ve
             .then_with(|| a.2.cmp(&b.2))
     });
     scored.into_iter().take(limit).map(|(_, _, c)| c).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qualifier_matches_symbol;
+
+    #[test]
+    fn issue27_self_qualifier_matches_trait_impl_without_sibling_cross_talk() {
+        assert!(qualifier_matches_symbol(
+            "Self",
+            "src/t.rs",
+            "MyStruct.inherent_entry",
+            "src/t.rs",
+            "MyStruct.MyTrait.trait_op",
+        ));
+        assert!(qualifier_matches_symbol(
+            "Self",
+            "src/t.rs",
+            "inner.MyStruct.inherent_entry",
+            "src/t.rs",
+            "inner.MyStruct.MyTrait.trait_op",
+        ));
+        assert!(qualifier_matches_symbol(
+            "Self",
+            "src/t.rs",
+            "MyStruct.MyTrait.trait_op",
+            "src/t.rs",
+            "MyStruct.helper",
+        ));
+        assert!(!qualifier_matches_symbol(
+            "Self",
+            "src/t.rs",
+            "inner.TypeA.f",
+            "src/t.rs",
+            "inner.TypeB.op",
+        ));
+        assert!(!qualifier_matches_symbol(
+            "Self",
+            "src/t.rs",
+            "TypeA.MyTrait.f",
+            "src/t.rs",
+            "TypeB.MyTrait.op",
+        ));
+        assert!(!qualifier_matches_symbol(
+            "Self",
+            "src/t.rs",
+            "OtherStruct.sibling_entry",
+            "src/t.rs",
+            "MyStruct.MyTrait.trait_op",
+        ));
+    }
 }
