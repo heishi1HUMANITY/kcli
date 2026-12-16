@@ -337,7 +337,7 @@ pub fn build_fts_match(clauses: &[AndClause], columns: Option<&[&str]>) -> Optio
             }
         }
         if alt_exprs.is_empty() {
-            return None;
+            continue;
         } else if alt_exprs.len() == 1 {
             parts.push(alt_exprs.into_iter().next().unwrap_or_default());
         } else {

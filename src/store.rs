@@ -276,26 +276,25 @@ impl Store {
     }
 }
 
+fn tokenize_field_for_fts(raw: &str) -> String {
+    let mut tok = tokenizer::tokenize_for_index(raw);
+    let fallback_unigrams = tokenizer::extract_kanji_compound_unigrams(&[raw]);
+    if !fallback_unigrams.is_empty() {
+        if !tok.is_empty() {
+            tok.push(' ');
+        }
+        tok.push_str(&fallback_unigrams);
+    }
+    tok
+}
+
 /// Tokenize and insert a row into `fts_all` using any active `Connection` or `Transaction`.
 pub fn insert_fts_row_on_conn(conn: &Connection, entry: &FtsEntry<'_>) -> Result<(), StoreError> {
-    let title_tok = tokenizer::tokenize_for_index(entry.title);
-    let alias_tok = tokenizer::tokenize_for_index(entry.alias);
-    let summary_tok = tokenizer::tokenize_for_index(entry.summary);
-    let symbol_tok = tokenizer::tokenize_for_index(entry.symbol);
-    let mut body_tok = tokenizer::tokenize_for_index(entry.body);
-    let fallback_unigrams = tokenizer::extract_kanji_compound_unigrams(&[
-        entry.title,
-        entry.alias,
-        entry.summary,
-        entry.symbol,
-        entry.body,
-    ]);
-    if !fallback_unigrams.is_empty() {
-        if !body_tok.is_empty() {
-            body_tok.push(' ');
-        }
-        body_tok.push_str(&fallback_unigrams);
-    }
+    let title_tok = tokenize_field_for_fts(entry.title);
+    let alias_tok = tokenize_field_for_fts(entry.alias);
+    let summary_tok = tokenize_field_for_fts(entry.summary);
+    let symbol_tok = tokenize_field_for_fts(entry.symbol);
+    let body_tok = tokenize_field_for_fts(entry.body);
     conn.execute(
         "INSERT INTO fts_all (entity_kind, entity_id, title_tok, alias_tok, summary_tok, symbol_tok, body_tok)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -662,36 +661,33 @@ pub mod tokenizer {
                     || (parts.len() == 1 && parts[0] != lower)
                     || (parts.is_empty() && !lower.is_empty())
                 {
-                    tokens.push(lower);
+                    tokens.push(lower.clone());
                 }
-            } else if let Some(script) = classify_cjk(ch) {
+                if parts.len() > 1 {
+                    let joined = parts.concat();
+                    if !joined.is_empty() && joined != lower {
+                        tokens.push(joined);
+                    }
+                }
+            } else if classify_cjk(ch).is_some() {
                 let start = i;
-                while i < n && classify_cjk(chars[i]) == Some(script) {
+                while i < n && classify_cjk(chars[i]).is_some() {
                     i += 1;
                 }
                 let run = &chars[start..i];
-                match script {
-                    CjkScript::Kanji | CjkScript::Katakana => {
-                        if run.len() == 1 {
-                            tokens.push(run[0].to_string());
-                        } else {
-                            for w in run.windows(2) {
-                                let mut bg = String::with_capacity(8);
-                                bg.push(w[0]);
-                                bg.push(w[1]);
-                                tokens.push(bg);
-                            }
-                        }
+                if run.len() == 1 {
+                    if matches!(
+                        classify_cjk(run[0]),
+                        Some(CjkScript::Kanji | CjkScript::Katakana)
+                    ) {
+                        tokens.push(run[0].to_string());
                     }
-                    CjkScript::Hiragana => {
-                        if run.len() >= 3 {
-                            for w in run.windows(2) {
-                                let mut bg = String::with_capacity(8);
-                                bg.push(w[0]);
-                                bg.push(w[1]);
-                                tokens.push(bg);
-                            }
-                        }
+                } else {
+                    for w in run.windows(2) {
+                        let mut bg = String::with_capacity(8);
+                        bg.push(w[0]);
+                        bg.push(w[1]);
+                        tokens.push(bg);
                     }
                 }
             } else {
@@ -702,8 +698,8 @@ pub mod tokenizer {
         tokens.join(" ")
     }
 
-    /// Collect deduplicated single-character Kanji/Katakana unigrams from >=2-char runs
-    /// so 1-char queries (e.g. `石`) still hit multi-char compounds (e.g. `有償石`).
+    /// Collect deduplicated single-character Kanji/Katakana unigrams from >=2-char CJK runs
+    /// so 1-char queries (e.g. `石`) still hit multi-char compounds (e.g. `有償石`, `石を`).
     pub fn extract_kanji_compound_unigrams(inputs: &[&str]) -> String {
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
@@ -711,16 +707,18 @@ pub mod tokenizer {
             let chars: Vec<char> = input.chars().collect();
             let mut i = 0;
             while i < chars.len() {
-                if let Some(script @ (CjkScript::Kanji | CjkScript::Katakana)) =
-                    classify_cjk(chars[i])
-                {
+                if classify_cjk(chars[i]).is_some() {
                     let start = i;
-                    while i < chars.len() && classify_cjk(chars[i]) == Some(script) {
+                    while i < chars.len() && classify_cjk(chars[i]).is_some() {
                         i += 1;
                     }
                     if i - start >= 2 {
                         for &c in &chars[start..i] {
-                            if seen.insert(c) {
+                            if matches!(
+                                classify_cjk(c),
+                                Some(CjkScript::Kanji | CjkScript::Katakana)
+                            ) && seen.insert(c)
+                            {
                                 out.push(c.to_string());
                             }
                         }
@@ -758,49 +756,46 @@ pub mod tokenizer {
                 let parts = split_ascii_identifier(&ident);
                 if parts.len() > 1 {
                     let phrase = parts.join(" ");
-                    clauses.push(format!("({} OR {})", fts_quote(&phrase), fts_quote(&lower)));
+                    let joined = parts.concat();
+                    if !joined.is_empty() && joined != lower {
+                        clauses.push(format!(
+                            "({} OR {} OR {})",
+                            fts_quote(&phrase),
+                            fts_quote(&lower),
+                            fts_quote(&joined)
+                        ));
+                    } else {
+                        clauses.push(format!("({} OR {})", fts_quote(&phrase), fts_quote(&lower)));
+                    }
                 } else if let Some(single) = parts.first() {
                     clauses.push(fts_quote(single));
                 } else {
                     clauses.push(fts_quote(&lower));
                 }
-            } else if let Some(script) = classify_cjk(ch) {
+            } else if classify_cjk(ch).is_some() {
                 let start = i;
-                while i < n && classify_cjk(chars[i]) == Some(script) {
+                while i < n && classify_cjk(chars[i]).is_some() {
                     i += 1;
                 }
                 let run = &chars[start..i];
-                match script {
-                    CjkScript::Kanji | CjkScript::Katakana => {
-                        if run.len() == 1 {
-                            clauses.push(fts_quote(&run[0].to_string()));
-                        } else {
-                            let bigrams: Vec<String> = run
-                                .windows(2)
-                                .map(|w| {
-                                    let mut bg = String::new();
-                                    bg.push(w[0]);
-                                    bg.push(w[1]);
-                                    bg
-                                })
-                                .collect();
-                            clauses.push(fts_quote(&bigrams.join(" ")));
-                        }
+                if run.len() == 1 {
+                    if matches!(
+                        classify_cjk(run[0]),
+                        Some(CjkScript::Kanji | CjkScript::Katakana)
+                    ) {
+                        clauses.push(fts_quote(&run[0].to_string()));
                     }
-                    CjkScript::Hiragana => {
-                        if run.len() >= 3 {
-                            let bigrams: Vec<String> = run
-                                .windows(2)
-                                .map(|w| {
-                                    let mut bg = String::new();
-                                    bg.push(w[0]);
-                                    bg.push(w[1]);
-                                    bg
-                                })
-                                .collect();
-                            clauses.push(fts_quote(&bigrams.join(" ")));
-                        }
-                    }
+                } else {
+                    let bigrams: Vec<String> = run
+                        .windows(2)
+                        .map(|w| {
+                            let mut bg = String::new();
+                            bg.push(w[0]);
+                            bg.push(w[1]);
+                            bg
+                        })
+                        .collect();
+                    clauses.push(fts_quote(&bigrams.join(" ")));
                 }
             } else {
                 i += 1;
@@ -812,7 +807,7 @@ pub mod tokenizer {
         } else if clauses.len() == 1 {
             Some(clauses.into_iter().next().unwrap_or_default())
         } else {
-            Some(format!("({})", clauses.join(" ")))
+            Some(format!("({})", clauses.join(" AND ")))
         }
     }
 
