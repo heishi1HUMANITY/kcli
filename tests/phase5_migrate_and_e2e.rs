@@ -1093,6 +1093,50 @@ Calculates via `calc_rate`.
     assert_eq!(ext_rerun.status.code(), Some(0));
     assert!(!root.join("knowledge/features/feature-rate-3.md").exists());
 
+    // A different external `--from` dir containing the same filename `feature_rate.md`
+    // must NOT overwrite feature-rate-2; it allocates feature-rate-3 cleanly.
+    let ext3 = tempfile::tempdir().expect("ext3");
+    write_file(
+        ext3.path(),
+        "feature_rate.md",
+        "# External Rate v3\n- 最終確認日: 2025-12-06\n- 検索語: ext_rate_3\n- 参照ブランチ: release-3\nThird external body.\n",
+    );
+    let ext3_out = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "sync",
+            "--migrate-legacy",
+            "--from",
+            ext3.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("ext3 migrate");
+    assert_eq!(ext3_out.status.code(), Some(0));
+
+    let second_still =
+        fs::read_to_string(root.join("knowledge/features/feature-rate-2.md")).unwrap();
+    assert!(second_still.contains("External Rate v2"));
+    assert!(second_still.contains("x-kcli-migrated-from: ext:"));
+
+    let third_rate = fs::read_to_string(root.join("knowledge/features/feature-rate-3.md")).unwrap();
+    assert!(third_rate.contains("External Rate v3"));
+    assert!(third_rate.contains("x-kcli-migrated-from: ext:"));
+
+    let ext3_rerun = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "sync",
+            "--migrate-legacy",
+            "--from",
+            ext3.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("ext3 rerun");
+    assert_eq!(ext3_rerun.status.code(), Some(0));
+    assert!(!root.join("knowledge/features/feature-rate-4.md").exists());
+
     // 4. Hook jq empty string fallback & `--` option-injection safety + sync --status
     let templates_dir = repo_root().join("templates/harness/hooks");
     let read_hook = templates_dir.join("read-okf-check.sh");

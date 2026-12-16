@@ -751,7 +751,13 @@ fn walk_custom_tree(
         );
     }
     let mut out = Vec::new();
-    let custom_prefix = normalize_rel_path(&custom_root.to_string_lossy());
+    let custom_prefix = format!(
+        "ext:{}",
+        custom_root
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+    );
     let mut it = WalkDir::new(custom_root)
         .follow_links(false)
         .follow_root_links(false)
@@ -791,8 +797,8 @@ fn walk_custom_tree(
             continue;
         }
         if entry.file_type().is_file() {
-            let rel_id = if custom_prefix.is_empty() {
-                disp
+            let rel_id = if disp.is_empty() {
+                custom_prefix.clone()
             } else {
                 format!("{custom_prefix}/{disp}")
             };
@@ -1201,9 +1207,6 @@ fn scan_existing_migrated_concepts(dir: &Path) -> ExistingMigratedIndex {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if stem == "index" || stem == "log" {
-            continue;
-        }
         let slug = stem.to_string();
         index.all_existing_slugs.insert(slug.clone());
         if let Ok(raw) = fs::read_to_string(&path) {
