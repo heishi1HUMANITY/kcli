@@ -16,6 +16,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+      - name: Ensure Rust fmt and clippy components
+        run: |
+          rustc --version
+          cargo --version
+          rustup component add rustfmt clippy
       # Never pass a PR-workspace policy file or ci-policy.json to verify.py --policy.
       # To enforce a Team Policy (schemas/team-policy.schema.json), fetch it from the
       # protected base branch or an external store into $RUNNER_TEMP before running verify.py.

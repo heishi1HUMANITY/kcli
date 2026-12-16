@@ -6,6 +6,7 @@
 *.sqlite-wal
 *.sqlite-shm
 *.lock
+!Cargo.lock
 .kcli/
 
 # Environment & OS files

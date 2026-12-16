@@ -397,12 +397,41 @@ def _copy_repo_for_invariant_test(dest: Path) -> None:
 
 
 class TestSpecInvariantsChecker(unittest.TestCase):
-    def test_real_repo_passes_in_pre_code_phase(self) -> None:
+    def test_real_repo_passes_in_active_phase(self) -> None:
         code, report, _ = _run_invariants_cli(REPO_ROOT)
         self.assertEqual(code, 0, msg=report)
         self.assertEqual(report["status"], "PASS")
-        self.assertEqual(report["rust_phase"], "pre_code")
+        self.assertEqual(report["rust_phase"], "rust_active")
         self.assertEqual(report["failures"], [])
+
+    def test_pre_code_synthetic_fixture_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_repo_for_invariant_test(root)
+            (root / ".agent-harness" / "checks.json").write_text(
+                json.dumps({
+                    "version": 2,
+                    "scope": "kcli-pre-code-guardrails",
+                    "checks": [
+                        {
+                            "id": "spec-invariants",
+                            "argv": ["{python}", "scripts/guardrails/check_spec_invariants.py", "--root", "."],
+                            "kind": "command",
+                        },
+                        {
+                            "id": "guardrail-tests",
+                            "argv": ["{python}", "-m", "unittest", "discover", "-s", "tests/guardrails", "-v"],
+                            "kind": "command",
+                            "require_executed_tests": True,
+                            "skip_policy": "forbid",
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            code, report, _ = _run_invariants_cli(root)
+            self.assertEqual(code, 0, msg=report)
+            self.assertEqual(report["rust_phase"], "pre_code")
 
     def test_stray_file_in_agent_harness_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -426,6 +455,20 @@ class TestSpecInvariantsChecker(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _copy_repo_for_invariant_test(root)
+            (root / ".agent-harness" / "checks.json").write_text(
+                json.dumps({
+                    "version": 2,
+                    "scope": "kcli-pre-code-guardrails",
+                    "checks": [
+                        {
+                            "id": "spec-invariants",
+                            "argv": ["{python}", "scripts/guardrails/check_spec_invariants.py", "--root", "."],
+                            "kind": "command",
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
             (root / "Cargo.toml").write_text(
                 '[package]\nname = "kcli"\nversion = "0.1.0"\nedition = "2021"\n',
                 encoding="utf-8",
