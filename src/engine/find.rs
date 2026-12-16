@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use crate::code_intel::{
-    self, list_files_at_ref, resolve_file_at_ref_ro, validate_git_rev, BlobSymbol, SymbolKind,
+    self, list_git_tree_blobs, read_file_text_at_ref, read_git_blob_bytes_by_sha,
+    resolve_git_blob_by_sha_ro, resolve_parsed_at_ref_ro, validate_git_rev, walk_worktree_entries,
+    BlobSymbol, SymbolKind,
 };
 use crate::config::CompiledConfig;
 use crate::format::{
@@ -510,8 +512,8 @@ fn query_matching_tickets(
                         .flatten()
                     {
                         if !cfg.is_excluded(&fpath) && rel_set.is_match(&fpath) {
-                            if let Ok(Some((_, rel_text))) =
-                                resolve_file_at_ref_ro(cfg, store, &fpath, Some(&sha))
+                            if let Ok(Some(rel_text)) =
+                                read_file_text_at_ref(cfg, store, &fpath, Some(&sha))
                             {
                                 buf.push('\n');
                                 for ch in rel_text.chars().take(2000) {
@@ -982,7 +984,6 @@ fn run_refs_axis(
     seen_ids: &mut HashSet<String>,
     already_shown: &mut Vec<String>,
 ) -> Result<FindRefsDto, EngineError> {
-    let files = list_files_at_ref(cfg, req.git_ref.as_deref())?;
     let force_wb = !req.part;
     let case_sensitive = !req.ignore_case;
 
@@ -995,30 +996,79 @@ fn run_refs_axis(
     }
 
     let mut raw_hits: Vec<RawRefHit> = Vec::new();
-    for rel in files {
-        if cfg.is_excluded(&rel) {
-            continue;
-        }
-        let Ok(Some((parsed, text))) =
-            resolve_file_at_ref_ro(cfg, store, &rel, req.git_ref.as_deref())
-        else {
-            continue;
-        };
-        if code_intel::is_probably_binary(text.as_bytes()) {
-            continue;
-        }
-        let disp = cfg.strip_display_prefix(&rel);
-        for (idx, line) in text.lines().enumerate() {
-            let line_no = idx as i64 + 1;
-            if matches_all_clauses(line, &exp.clauses, case_sensitive, force_wb)
-                && !matches_any_not(line, nots, case_sensitive)
-            {
-                let enc = enclosing_symbol_for_line(&parsed.symbols, line_no);
+    if let Some(ref rev) = req.git_ref {
+        for (rel, blob_sha) in list_git_tree_blobs(cfg, rev)? {
+            if cfg.is_excluded(&rel) {
+                continue;
+            }
+            let Ok(bytes) = read_git_blob_bytes_by_sha(cfg, store, &rel, &blob_sha) else {
+                continue;
+            };
+            if code_intel::is_probably_binary(&bytes) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let mut matched_lines: Vec<(i64, String)> = Vec::new();
+            for (idx, line) in text.lines().enumerate() {
+                if matches_all_clauses(line, &exp.clauses, case_sensitive, force_wb)
+                    && !matches_any_not(line, nots, case_sensitive)
+                {
+                    matched_lines.push((idx as i64 + 1, line.trim().to_string()));
+                }
+            }
+            if matched_lines.is_empty() {
+                continue;
+            }
+            let symbols = resolve_git_blob_by_sha_ro(cfg, store, &rel, &blob_sha)
+                .map(|p| p.symbols)
+                .unwrap_or_default();
+            let disp = cfg.strip_display_prefix(&rel);
+            for (line_no, line_text) in matched_lines {
+                let enc = enclosing_symbol_for_line(&symbols, line_no);
                 raw_hits.push(RawRefHit {
                     display_path: disp.clone(),
                     line_no,
                     enclosing: enc,
-                    line_text: line.trim().to_string(),
+                    line_text,
+                });
+            }
+        }
+    } else {
+        for entry in walk_worktree_entries(cfg)? {
+            if cfg.is_excluded(&entry.rel_path) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&entry.abs_path) else {
+                continue;
+            };
+            if code_intel::is_probably_binary(&bytes) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let mut matched_lines: Vec<(i64, String)> = Vec::new();
+            for (idx, line) in text.lines().enumerate() {
+                if matches_all_clauses(line, &exp.clauses, case_sensitive, force_wb)
+                    && !matches_any_not(line, nots, case_sensitive)
+                {
+                    matched_lines.push((idx as i64 + 1, line.trim().to_string()));
+                }
+            }
+            if matched_lines.is_empty() {
+                continue;
+            }
+            let symbols = resolve_parsed_at_ref_ro(cfg, store, &entry.rel_path, None)
+                .ok()
+                .flatten()
+                .map(|p| p.symbols)
+                .unwrap_or_default();
+            let disp = cfg.strip_display_prefix(&entry.rel_path);
+            for (line_no, line_text) in matched_lines {
+                let enc = enclosing_symbol_for_line(&symbols, line_no);
+                raw_hits.push(RawRefHit {
+                    display_path: disp.clone(),
+                    line_no,
+                    enclosing: enc,
+                    line_text,
                 });
             }
         }
@@ -1128,11 +1178,11 @@ fn run_symbols_axis(
 ) -> Result<FindSymbolsDto, EngineError> {
     let mut syms: Vec<(String, BlobSymbol)> = Vec::new();
     if let Some(ref rev) = req.git_ref {
-        for rel in list_files_at_ref(cfg, Some(rev))? {
+        for (rel, blob_sha) in list_git_tree_blobs(cfg, rev)? {
             if !code_intel::is_source_code_for_diff(cfg, &rel) || cfg.is_excluded(&rel) {
                 continue;
             }
-            if let Ok(Some((parsed, _))) = resolve_file_at_ref_ro(cfg, store, &rel, Some(rev)) {
+            if let Ok(parsed) = resolve_git_blob_by_sha_ro(cfg, store, &rel, &blob_sha) {
                 for s in parsed.symbols {
                     syms.push((rel.clone(), s));
                 }

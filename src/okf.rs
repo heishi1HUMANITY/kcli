@@ -16,7 +16,8 @@ use thiserror::Error;
 use walkdir::WalkDir;
 
 use crate::code_intel::{
-    self, git_rev_exists, list_files_at_ref, resolve_file_at_ref_ro, sha256_16hex, symbols_by_qname,
+    self, git_rev_exists, list_files_at_ref, resolve_parsed_at_ref_ro, sha256_16hex,
+    symbols_by_qname,
 };
 use crate::config::{normalize_rel_path, sanitize_repo_rel_path, CompiledConfig, ConfigError};
 use crate::doc_ingest;
@@ -1615,7 +1616,7 @@ fn resolve_source_uri(
                 if cfg.is_excluded(cand) {
                     continue;
                 }
-                if let Some((parsed, _)) = resolve_file_at_ref_ro(cfg, store, cand, git_ref)? {
+                if let Some(parsed) = resolve_parsed_at_ref_ro(cfg, store, cand, git_ref)? {
                     if let Some(sym_target) = opt_sym {
                         let by_q = symbols_by_qname(&parsed);
                         let matched = by_q.get(sym_target).or_else(|| {
@@ -1843,8 +1844,7 @@ fn find_code_changes_after(
     let rec_prefix = recorded_commit.map(str::trim).unwrap_or("");
 
     // Check if local worktree has uncommitted modification relative to HEAD matching recorded_hash.
-    if let Ok(Some((head_parsed, _))) = resolve_file_at_ref_ro(cfg, store, file_path, Some("HEAD"))
-    {
+    if let Ok(Some(head_parsed)) = resolve_parsed_at_ref_ro(cfg, store, file_path, Some("HEAD")) {
         let head_hash = if let Some(s) = sym {
             symbols_by_qname(&head_parsed)
                 .get(s)
@@ -2110,8 +2110,7 @@ fn diagnose_missing_code(
             if cfg.is_excluded(cand) {
                 continue;
             }
-            if let Ok(Some((parsed, _))) = resolve_file_at_ref_ro(cfg, store, cand, Some(ref_name))
-            {
+            if let Ok(Some(parsed)) = resolve_parsed_at_ref_ro(cfg, store, cand, Some(ref_name)) {
                 let sym_ok = match opt_sym {
                     Some(sym_t) => {
                         symbols_by_qname(&parsed).contains_key(sym_t)

@@ -6,7 +6,7 @@ use regex::Regex;
 use scraper::{ElementRef, Html, Node};
 use thiserror::Error;
 
-use crate::code_intel::{list_files_at_ref, safe_resolve_worktree_path, sha256_16hex};
+use crate::code_intel::{sha256_16hex, walk_worktree_entries, WorktreeEntry};
 use crate::config::{CompiledConfig, CompiledDocConfig, ConfigError};
 use crate::store::{insert_fts_row_on_conn, FtsEntry, Store, StoreError};
 
@@ -51,8 +51,11 @@ pub fn is_ready(_cfg: &CompiledConfig, _store: &Store) -> bool {
     true
 }
 
-/// Hash doc configs and worktree file `(path, mtime_ns, len)` tuples for lightweight change detection.
-pub fn compute_docs_signature(cfg: &CompiledConfig) -> String {
+/// Hash doc configs and pre-walked worktree `(path, mtime_ns, len)` entries for lightweight change detection.
+pub fn compute_docs_signature_from_entries(
+    cfg: &CompiledConfig,
+    worktree_entries: &[WorktreeEntry],
+) -> String {
     if cfg.docs.is_empty() {
         return "none".to_string();
     }
@@ -66,25 +69,25 @@ pub fn compute_docs_signature(cfg: &CompiledConfig) -> String {
         ));
     }
 
-    if let Ok(files) = list_files_at_ref(cfg, None) {
-        for rel in files {
-            if cfg.docs.iter().any(|d| d.glob.is_match(&rel)) {
-                if let Some((_, full)) = safe_resolve_worktree_path(cfg, &rel) {
-                    if let Ok(meta) = fs::symlink_metadata(&full) {
-                        let mtime_ns = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0);
-                        entries.push(format!("file:{rel}:{mtime_ns}:{}", meta.len()));
-                    }
-                }
-            }
+    for entry in worktree_entries {
+        if cfg.docs.iter().any(|d| d.glob.is_match(&entry.rel_path)) {
+            entries.push(format!(
+                "file:{}:{}:{}",
+                entry.rel_path, entry.mtime_ns, entry.byte_size
+            ));
         }
     }
     entries.sort();
     sha256_16hex(entries.join("\n").as_bytes())
+}
+
+/// Hash doc configs and worktree file `(path, mtime_ns, len)` tuples for lightweight change detection.
+pub fn compute_docs_signature(cfg: &CompiledConfig) -> String {
+    if cfg.docs.is_empty() {
+        return "none".to_string();
+    }
+    let worktree_entries = walk_worktree_entries(cfg).unwrap_or_default();
+    compute_docs_signature_from_entries(cfg, &worktree_entries)
 }
 
 /// Parse all matching HTML and Markdown product documents, build section trees (`heading_path`, `norm_sec_hash`),
@@ -99,17 +102,15 @@ pub fn sync_docs(cfg: &CompiledConfig, store: &Store) -> Result<DocSyncStats, Do
         return Ok(stats);
     }
 
-    let files = list_files_at_ref(cfg, None)?;
+    let entries = walk_worktree_entries(cfg)?;
     let mut all_sections = Vec::new();
 
-    for rel in files {
-        let Some(doc_cfg) = cfg.docs.iter().find(|d| d.glob.is_match(&rel)) else {
+    for entry in entries {
+        let Some(doc_cfg) = cfg.docs.iter().find(|d| d.glob.is_match(&entry.rel_path)) else {
             continue;
         };
-        let Some((norm_rel, full_path)) = safe_resolve_worktree_path(cfg, &rel) else {
-            continue;
-        };
-        let Ok(bytes) = fs::read(&full_path) else {
+        let norm_rel = entry.rel_path;
+        let Ok(bytes) = fs::read(&entry.abs_path) else {
             continue;
         };
         if crate::code_intel::is_probably_binary(&bytes) {

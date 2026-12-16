@@ -423,6 +423,7 @@ CREATE TABLE IF NOT EXISTS worktree_stat_cache (
     byte_size INTEGER NOT NULL,
     blob_sha  TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_worktree_blob_sha ON worktree_stat_cache(blob_sha);
 
 CREATE TABLE IF NOT EXISTS blob_symbols (
     blob_sha       TEXT NOT NULL REFERENCES blob_meta(blob_sha) ON DELETE CASCADE,
@@ -448,6 +449,7 @@ CREATE TABLE IF NOT EXISTS blob_refs (
 );
 CREATE INDEX IF NOT EXISTS idx_blob_refs_target ON blob_refs(blob_sha, target_name);
 CREATE INDEX IF NOT EXISTS idx_blob_refs_lower  ON blob_refs(blob_sha, target_lower);
+CREATE INDEX IF NOT EXISTS idx_blob_refs_lower_lookup ON blob_refs(target_lower, blob_sha);
 
 CREATE TABLE IF NOT EXISTS db_tables (
     table_name       TEXT PRIMARY KEY,

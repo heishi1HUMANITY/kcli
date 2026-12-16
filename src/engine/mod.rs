@@ -11,7 +11,7 @@ pub use migrate::sync_migrate_legacy;
 
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -100,7 +100,9 @@ struct SyncSignatures {
     okf: String,
 }
 
-fn compute_signatures(cfg: &CompiledConfig) -> Result<SyncSignatures, EngineError> {
+fn compute_signatures(
+    cfg: &CompiledConfig,
+) -> Result<(SyncSignatures, Vec<code_intel::WorktreeEntry>), EngineError> {
     let refs = git_ingest::current_git_refs(&cfg.repo_root)?;
     let refs_text = refs
         .iter()
@@ -109,37 +111,32 @@ fn compute_signatures(cfg: &CompiledConfig) -> Result<SyncSignatures, EngineErro
         .join("\n");
     let git = code_intel::sha256_16hex(refs_text.as_bytes());
 
+    let worktree_entries = code_intel::walk_worktree_entries(cfg).unwrap_or_default();
     let mut code_entries = Vec::new();
-    if let Ok(files) = code_intel::list_files_at_ref(cfg, None) {
-        for rel in files {
-            if !code_intel::is_source_code_for_diff(cfg, &rel) {
-                continue;
-            }
-            if let Some((_, full)) = code_intel::safe_resolve_worktree_path(cfg, &rel) {
-                if let Ok(meta) = fs::symlink_metadata(&full) {
-                    let mtime_ns = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    code_entries.push(format!("{rel}:{mtime_ns}:{}", meta.len()));
-                }
-            }
+    for entry in &worktree_entries {
+        if !code_intel::is_source_code_for_diff(cfg, &entry.rel_path) {
+            continue;
         }
+        code_entries.push(format!(
+            "{}:{}:{}",
+            entry.rel_path, entry.mtime_ns, entry.byte_size
+        ));
     }
     let code = code_intel::sha256_16hex(code_entries.join("\n").as_bytes());
     let schema = schema_ingest::compute_migrations_signature(cfg);
-    let docs = doc_ingest::compute_docs_signature(cfg);
+    let docs = doc_ingest::compute_docs_signature_from_entries(cfg, &worktree_entries);
     let okf = okf::compute_bundle_signature(cfg);
 
-    Ok(SyncSignatures {
-        git,
-        code,
-        schema,
-        docs,
-        okf,
-    })
+    Ok((
+        SyncSignatures {
+            git,
+            code,
+            schema,
+            docs,
+            okf,
+        },
+        worktree_entries,
+    ))
 }
 
 fn signatures_match(store: &Store, sigs: &SyncSignatures) -> Result<bool, StoreError> {
@@ -168,7 +165,7 @@ fn persist_signatures(store: &Store, sigs: &SyncSignatures) -> Result<(), StoreE
 /// Returns `Ok(true)` if an active writer held the lock past timeout (caller safely reads WAL snapshot).
 pub fn ensure_index_fresh(cfg: &CompiledConfig) -> Result<bool, EngineError> {
     let idx_path = cfg.index_path();
-    let sigs = compute_signatures(cfg)?;
+    let (sigs, entries) = compute_signatures(cfg)?;
 
     if idx_path.is_file() {
         if let Ok(ro) = Store::open_ro(&idx_path) {
@@ -202,7 +199,7 @@ pub fn ensure_index_fresh(cfg: &CompiledConfig) -> Result<bool, EngineError> {
                 git_ingest::sync_git_history(cfg, &store)?;
             }
             if code_dirty {
-                code_intel::sync_worktree_code(cfg, &store)?;
+                code_intel::sync_worktree_code_entries(cfg, &store, &entries)?;
             }
             if git_dirty || code_dirty || schema_dirty {
                 let allow_live = schema_dirty || store.get_meta("db_status")?.is_none();
@@ -232,9 +229,9 @@ pub(crate) fn sync_incremental_locked(
     store: &Store,
 ) -> Result<(), EngineError> {
     let started = Instant::now();
-    let sigs = compute_signatures(cfg)?;
+    let (sigs, entries) = compute_signatures(cfg)?;
     let git_stats = git_ingest::sync_git_history(cfg, store)?;
-    let _worktree_files_indexed = code_intel::sync_worktree_code(cfg, store)?;
+    let _worktree_files_indexed = code_intel::sync_worktree_code_entries(cfg, store, &entries)?;
     let _schema_stats = schema_ingest::sync_schemas(cfg, store, true)?;
 
     let docs_dirty = store.get_meta("sig_docs")?.as_deref() != Some(sigs.docs.as_str());
@@ -271,12 +268,13 @@ pub fn sync_incremental(start_dir: &Path) -> Result<SyncReportDto, EngineError> 
         LockOutcome::SyncInProgress => Ok(snapshot_sync_report(&cfg, "incremental")),
         LockOutcome::Acquired(_guard) => {
             let started = Instant::now();
-            let sigs = compute_signatures(&cfg)?;
+            let (sigs, entries) = compute_signatures(&cfg)?;
             let store = Store::open_rw(&idx_path)?;
 
             let git_stats = git_ingest::sync_git_history(&cfg, &store)?;
             let code_dirty = store.get_meta("sig_code")?.as_deref() != Some(sigs.code.as_str());
-            let worktree_files_indexed = code_intel::sync_worktree_code(&cfg, &store)?;
+            let worktree_files_indexed =
+                code_intel::sync_worktree_code_entries(&cfg, &store, &entries)?;
             let schema_stats = schema_ingest::sync_schemas(&cfg, &store, true)?;
 
             let docs_dirty = store.get_meta("sig_docs")?.as_deref() != Some(sigs.docs.as_str());
@@ -352,11 +350,12 @@ pub fn sync_full(start_dir: &Path) -> Result<SyncReportDto, EngineError> {
                 }
             }
 
-            let sigs = compute_signatures(&cfg)?;
+            let (sigs, entries) = compute_signatures(&cfg)?;
             let store = Store::open_rw(&idx_path)?;
 
             let git_stats = git_ingest::sync_git_history(&cfg, &store)?;
-            let worktree_files_indexed = code_intel::sync_worktree_code(&cfg, &store)?;
+            let worktree_files_indexed =
+                code_intel::sync_worktree_code_entries(&cfg, &store, &entries)?;
             let schema_stats = schema_ingest::sync_schemas(&cfg, &store, true)?;
             doc_ingest::sync_docs(&cfg, &store)?;
             okf::sync_okf(&cfg, &store)?;
@@ -581,8 +580,7 @@ pub(crate) fn load_doc_sections_at_ref(
         let Some(doc_cfg) = cfg.docs.iter().find(|d| d.glob.is_match(&rel)) else {
             continue;
         };
-        let Ok(Some((_, text))) = code_intel::resolve_file_at_ref_ro(cfg, store, &rel, Some(rev))
-        else {
+        let Ok(Some(text)) = code_intel::read_file_text_at_ref(cfg, store, &rel, Some(rev)) else {
             continue;
         };
         if code_intel::is_probably_binary(text.as_bytes()) {

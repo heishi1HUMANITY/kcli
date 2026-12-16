@@ -523,28 +523,14 @@ impl CompiledConfig {
         resolve_rel_or_abs(&self.repo_root, &self.raw.project.okf_bundle)
     }
 
+    pub fn exclude_matcher(&self) -> ExcludeMatcher {
+        ExcludeMatcher {
+            exclude_set: self.exclude_set.clone(),
+        }
+    }
+
     pub fn is_excluded(&self, rel_path: &str) -> bool {
-        let Some(norm) = sanitize_repo_rel_path(rel_path) else {
-            return true;
-        };
-        if norm.is_empty() {
-            return false;
-        }
-        if self.exclude_set.is_match(&norm) {
-            return true;
-        }
-        // Also check directory-subtree probes so `exclude_dir("vendor")` catches `vendor/**`.
-        let probe = format!("{norm}/_kcli_probe");
-        if self.exclude_set.is_match(&probe) {
-            return true;
-        }
-        // Check ancestor directory prefixes against direct file/dir exclusions.
-        for (pos, ch) in norm.char_indices() {
-            if ch == '/' && pos > 0 && self.exclude_set.is_match(&norm[..pos]) {
-                return true;
-            }
-        }
-        false
+        is_excluded_with_set(&self.exclude_set, rel_path)
     }
 
     pub fn is_excluded_dir(&self, rel_dir: &str) -> bool {
@@ -592,6 +578,45 @@ impl CompiledConfig {
         }
         norm
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExcludeMatcher {
+    exclude_set: GlobSet,
+}
+
+impl ExcludeMatcher {
+    pub fn is_excluded(&self, rel_path: &str) -> bool {
+        is_excluded_with_set(&self.exclude_set, rel_path)
+    }
+
+    pub fn is_excluded_dir(&self, rel_dir: &str) -> bool {
+        self.is_excluded(rel_dir)
+    }
+}
+
+fn is_excluded_with_set(exclude_set: &GlobSet, rel_path: &str) -> bool {
+    let Some(norm) = sanitize_repo_rel_path(rel_path) else {
+        return true;
+    };
+    if norm.is_empty() {
+        return false;
+    }
+    if exclude_set.is_match(&norm) {
+        return true;
+    }
+    // Also check directory-subtree probes so `exclude_dir("vendor")` catches `vendor/**`.
+    let probe = format!("{norm}/_kcli_probe");
+    if exclude_set.is_match(&probe) {
+        return true;
+    }
+    // Check ancestor directory prefixes against direct file/dir exclusions.
+    for (pos, ch) in norm.char_indices() {
+        if ch == '/' && pos > 0 && exclude_set.is_match(&norm[..pos]) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn discover_repo_root(start_dir: &Path) -> Result<PathBuf, ConfigError> {
