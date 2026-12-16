@@ -1,7 +1,1681 @@
-use crate::config::CompiledConfig;
-use crate::store::Store;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::UNIX_EPOCH;
 
-/// Placeholder module for Issue #3 (Tree-sitter code intelligence & blob cache).
+use regex::Regex;
+use sha1::{Digest as Sha1Digest, Sha1};
+use sha2::Sha256;
+use thiserror::Error;
+use tree_sitter::{Language, Node, Parser};
+use walkdir::WalkDir;
+
+use crate::config::{normalize_rel_path, CompiledConfig};
+use crate::store::{Store, StoreError};
+
+pub const PARSER_VER: i64 = 1;
+
+#[derive(Debug, Error)]
+pub enum CodeIntelError {
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("git object error: {0}")]
+    Git(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolKind {
+    Container,
+    Callable,
+    Value,
+}
+
+impl SymbolKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SymbolKind::Container => "container",
+            SymbolKind::Callable => "callable",
+            SymbolKind::Value => "value",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "container" => SymbolKind::Container,
+            "callable" => SymbolKind::Callable,
+            _ => SymbolKind::Value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobSymbol {
+    pub symbol_qname: String,
+    pub symbol_name: String,
+    pub kind: SymbolKind,
+    pub start_line: i64,
+    pub doc_start_line: i64,
+    pub end_line: i64,
+    pub signature: String,
+    pub norm_ast_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobRef {
+    pub target_name: String,
+    pub target_lower: String,
+    pub enclosing_qname: String,
+    pub line_no: i64,
+    pub is_definition: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedBlob {
+    pub blob_sha: String,
+    pub lang: String,
+    pub symbols: Vec<BlobSymbol>,
+    pub refs: Vec<BlobRef>,
+}
+
 pub fn is_ready(_cfg: &CompiledConfig, _store: &Store) -> bool {
-    false
+    true
+}
+
+pub fn git_blob_sha(bytes: &[u8]) -> String {
+    let mut hasher = Sha1::new();
+    let header = format!("blob {}\0", bytes.len());
+    hasher.update(header.as_bytes());
+    hasher.update(bytes);
+    hex_encode(&hasher.finalize())
+}
+
+pub fn sha256_16hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    hex_encode(&digest[..8])
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn is_probably_binary(bytes: &[u8]) -> bool {
+    let probe_len = bytes.len().min(8192);
+    bytes[..probe_len].contains(&0)
+}
+
+pub fn detect_language(rel_path: &str) -> &'static str {
+    let lower = rel_path.to_ascii_lowercase();
+    let ext = Path::new(&lower)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    match ext {
+        "rs" => "rust",
+        "go" => "go",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "py" | "pyi" => "python",
+        "cs" => "csharp",
+        "php" | "phtml" => "php",
+        "java" => "java",
+        "rb" | "rake" => "ruby",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        _ => "lexical",
+    }
+}
+
+/// Return true if a path represents source code eligible for AST symbol diffing in Git history.
+/// Excludes `[paths].exclude`, `[history].doc_only_globs`, and known documentation/data/binary formats.
+pub fn is_source_code_for_diff(cfg: &CompiledConfig, rel_path: &str) -> bool {
+    let norm = normalize_rel_path(rel_path);
+    if norm.is_empty() || cfg.is_excluded(&norm) || cfg.is_doc_only(&norm) {
+        return false;
+    }
+    let lower = norm.to_ascii_lowercase();
+    let ext = Path::new(&lower)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    !matches!(
+        ext,
+        "md" | "markdown"
+            | "txt"
+            | "rst"
+            | "adoc"
+            | "json"
+            | "jsonc"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "html"
+            | "htm"
+            | "xml"
+            | "svg"
+            | "csv"
+            | "tsv"
+            | "lock"
+            | "sum"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "pdf"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "eot"
+            | "bin"
+            | "exe"
+            | "so"
+            | "dylib"
+            | "dll"
+            | "gz"
+            | "tar"
+            | "zip"
+    )
+}
+
+fn ts_language_for(lang: &str) -> Option<Language> {
+    match lang {
+        "rust" => Some(tree_sitter_rust::LANGUAGE.into()),
+        "go" => Some(tree_sitter_go::LANGUAGE.into()),
+        "typescript" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        "javascript" => Some(tree_sitter_javascript::LANGUAGE.into()),
+        "python" => Some(tree_sitter_python::LANGUAGE.into()),
+        "csharp" => Some(tree_sitter_c_sharp::LANGUAGE.into()),
+        "php" => Some(tree_sitter_php::LANGUAGE_PHP.into()),
+        "java" => Some(tree_sitter_java::LANGUAGE.into()),
+        "ruby" => Some(tree_sitter_ruby::LANGUAGE.into()),
+        "c" => Some(tree_sitter_c::LANGUAGE.into()),
+        "cpp" => Some(tree_sitter_cpp::LANGUAGE.into()),
+        _ => None,
+    }
+}
+
+/// Parse source bytes into symbols and references without hitting disk or SQLite.
+pub fn parse_source_in_memory(rel_path: &str, bytes: &[u8]) -> ParsedBlob {
+    let blob_sha = git_blob_sha(bytes);
+    if is_probably_binary(bytes) {
+        return ParsedBlob {
+            blob_sha,
+            lang: "binary".to_string(),
+            symbols: Vec::new(),
+            refs: Vec::new(),
+        };
+    }
+
+    let lang = detect_language(rel_path);
+    let text = String::from_utf8_lossy(bytes);
+    let source_bytes = text.as_bytes();
+    let lines: Vec<&str> = text.lines().collect();
+
+    if let Some(ts_lang) = ts_language_for(lang) {
+        let mut parser = Parser::new();
+        if parser.set_language(&ts_lang).is_ok() {
+            if let Some(tree) = parser.parse(source_bytes, None) {
+                let mut symbols = Vec::new();
+                let mut container_stack = Vec::new();
+                extract_ts_symbols(
+                    tree.root_node(),
+                    source_bytes,
+                    &lines,
+                    lang,
+                    &mut container_stack,
+                    &mut symbols,
+                );
+                let refs = extract_ts_refs(tree.root_node(), source_bytes, &symbols);
+                return ParsedBlob {
+                    blob_sha,
+                    lang: lang.to_string(),
+                    symbols,
+                    refs,
+                };
+            }
+        }
+    }
+
+    let (symbols, refs) = parse_lexical_fallback(&text, &lines);
+    ParsedBlob {
+        blob_sha,
+        lang: "lexical".to_string(),
+        symbols,
+        refs,
+    }
+}
+
+/// Count effective code lines, ignoring blank lines, comments, and bracket/punctuation-only lines.
+pub fn count_effective_lines(text: &str) -> usize {
+    effective_normalized_lines(text).len()
+}
+
+pub fn effective_normalized_lines(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_block_comment = false;
+    for raw_line in text.lines() {
+        let mut trimmed = raw_line.trim();
+        if in_block_comment {
+            if let Some(end_idx) = trimmed.find("*/") {
+                in_block_comment = false;
+                trimmed = trimmed[end_idx + 2..].trim();
+            } else {
+                continue;
+            }
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("/*") {
+            if let Some(end_idx) = trimmed[2..].find("*/") {
+                let after = trimmed[2 + end_idx + 2..].trim();
+                if after.is_empty() {
+                    continue;
+                }
+                trimmed = after;
+            } else {
+                in_block_comment = true;
+                continue;
+            }
+        }
+        if trimmed.starts_with("//")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("--")
+            || trimmed.starts_with('*')
+        {
+            continue;
+        }
+        if is_bracket_only_line(trimmed) {
+            continue;
+        }
+        let norm: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !norm.is_empty() {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn is_bracket_only_line(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            matches!(
+                c,
+                '{' | '}' | '(' | ')' | '[' | ']' | ';' | ',' | ' ' | '\t'
+            )
+        })
+}
+
+/// Compute effective added/deleted line counts between two normalized symbol source slices.
+pub fn compute_effective_diff_counts(old_slice: &str, new_slice: &str) -> (i64, i64) {
+    let old_lines = effective_normalized_lines(old_slice);
+    let new_lines = effective_normalized_lines(new_slice);
+    let mut old_counts: HashMap<&str, usize> = HashMap::new();
+    for line in &old_lines {
+        *old_counts.entry(line.as_str()).or_insert(0) += 1;
+    }
+    let mut common = 0usize;
+    for line in &new_lines {
+        if let Some(cnt) = old_counts.get_mut(line.as_str()) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                common += 1;
+            }
+        }
+    }
+    let added = new_lines.len().saturating_sub(common) as i64;
+    let deleted = old_lines.len().saturating_sub(common) as i64;
+    (added, deleted)
+}
+
+/// Load a blob from SQLite `blob_meta` cache by SHA or parse once and cache it.
+pub fn load_or_parse_blob<F>(
+    store: &Store,
+    blob_sha: &str,
+    rel_path: &str,
+    bytes_loader: F,
+) -> Result<ParsedBlob, CodeIntelError>
+where
+    F: FnOnce() -> Result<Vec<u8>, CodeIntelError>,
+{
+    let cached_lang: Option<String> = store
+        .conn()
+        .query_row(
+            "SELECT lang FROM blob_meta WHERE blob_sha = ?1 AND parser_ver = ?2",
+            rusqlite::params![blob_sha, PARSER_VER],
+            |r| r.get(0),
+        )
+        .ok();
+
+    if let Some(lang) = cached_lang {
+        return load_cached_blob_contents(store, blob_sha, lang);
+    }
+
+    let bytes = bytes_loader()?;
+    let mut parsed = parse_source_in_memory(rel_path, &bytes);
+    parsed.blob_sha = blob_sha.to_string();
+    persist_parsed_blob(store, &parsed)?;
+    Ok(parsed)
+}
+
+fn load_cached_blob_contents(
+    store: &Store,
+    blob_sha: &str,
+    lang: String,
+) -> Result<ParsedBlob, CodeIntelError> {
+    let mut sym_stmt = store.conn().prepare(
+        "SELECT symbol_qname, symbol_name, kind, start_line, doc_start_line, end_line, signature, norm_ast_hash
+         FROM blob_symbols
+         WHERE blob_sha = ?1
+         ORDER BY start_line ASC, symbol_qname ASC",
+    )?;
+    let symbols = sym_stmt
+        .query_map([blob_sha], |r| {
+            let kind_str: String = r.get(2)?;
+            Ok(BlobSymbol {
+                symbol_qname: r.get(0)?,
+                symbol_name: r.get(1)?,
+                kind: SymbolKind::from_db(&kind_str),
+                start_line: r.get(3)?,
+                doc_start_line: r.get(4)?,
+                end_line: r.get(5)?,
+                signature: r.get(6)?,
+                norm_ast_hash: r.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut ref_stmt = store.conn().prepare(
+        "SELECT target_name, target_lower, enclosing_qname, line_no, is_definition
+         FROM blob_refs
+         WHERE blob_sha = ?1
+         ORDER BY line_no ASC",
+    )?;
+    let refs = ref_stmt
+        .query_map([blob_sha], |r| {
+            let is_def: i64 = r.get(4)?;
+            Ok(BlobRef {
+                target_name: r.get(0)?,
+                target_lower: r.get(1)?,
+                enclosing_qname: r.get(2)?,
+                line_no: r.get(3)?,
+                is_definition: is_def != 0,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(ParsedBlob {
+        blob_sha: blob_sha.to_string(),
+        lang,
+        symbols,
+        refs,
+    })
+}
+
+fn persist_parsed_blob(store: &Store, parsed: &ParsedBlob) -> Result<(), CodeIntelError> {
+    let conn = store.conn();
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM blob_meta WHERE blob_sha = ?1",
+        [&parsed.blob_sha],
+    )?;
+    tx.execute(
+        "INSERT INTO blob_meta (blob_sha, lang, parser_ver) VALUES (?1, ?2, ?3)",
+        rusqlite::params![parsed.blob_sha, parsed.lang, PARSER_VER],
+    )?;
+    {
+        let mut sym_stmt = tx.prepare(
+            "INSERT OR IGNORE INTO blob_symbols
+             (blob_sha, symbol_qname, symbol_name, kind, start_line, doc_start_line, end_line, signature, norm_ast_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for sym in &parsed.symbols {
+            sym_stmt.execute(rusqlite::params![
+                parsed.blob_sha,
+                sym.symbol_qname,
+                sym.symbol_name,
+                sym.kind.as_str(),
+                sym.start_line,
+                sym.doc_start_line,
+                sym.end_line,
+                sym.signature,
+                sym.norm_ast_hash,
+            ])?;
+        }
+    }
+    {
+        let mut ref_stmt = tx.prepare(
+            "INSERT INTO blob_refs
+             (blob_sha, target_name, target_lower, enclosing_qname, line_no, is_definition)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for r in &parsed.refs {
+            ref_stmt.execute(rusqlite::params![
+                parsed.blob_sha,
+                r.target_name,
+                r.target_lower,
+                r.enclosing_qname,
+                r.line_no,
+                if r.is_definition { 1i64 } else { 0i64 },
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Resolve a worktree file via `worktree_stat_cache` (zero re-parse when mtime & size match)
+/// or parse in-memory when dirty/unmodified-miss, strictly honoring `[paths].exclude`.
+pub fn resolve_worktree_file(
+    cfg: &CompiledConfig,
+    store: &Store,
+    rel_path: &str,
+) -> Result<Option<ParsedBlob>, CodeIntelError> {
+    let norm = normalize_rel_path(rel_path);
+    if norm.is_empty() || cfg.is_excluded(&norm) {
+        return Ok(None);
+    }
+    let full_path = cfg.repo_root.join(&norm);
+    let meta = match fs::symlink_metadata(&full_path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => m,
+        _ => return Ok(None),
+    };
+
+    let byte_size = meta.len() as i64;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+
+    let cached_sha: Option<String> = store
+        .conn()
+        .query_row(
+            "SELECT blob_sha FROM worktree_stat_cache
+             WHERE file_path = ?1 AND mtime_ns = ?2 AND byte_size = ?3",
+            rusqlite::params![norm, mtime_ns, byte_size],
+            |r| r.get(0),
+        )
+        .ok();
+
+    if let Some(sha) = cached_sha {
+        let lang_opt: Option<String> = store
+            .conn()
+            .query_row(
+                "SELECT lang FROM blob_meta WHERE blob_sha = ?1 AND parser_ver = ?2",
+                rusqlite::params![sha, PARSER_VER],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(lang) = lang_opt {
+            return Ok(Some(load_cached_blob_contents(store, &sha, lang)?));
+        }
+    }
+
+    let bytes = fs::read(&full_path).map_err(|source| CodeIntelError::Io {
+        path: full_path.display().to_string(),
+        source,
+    })?;
+    let blob_sha = git_blob_sha(&bytes);
+    let parsed = load_or_parse_blob(store, &blob_sha, &norm, || Ok(bytes))?;
+
+    store.conn().execute(
+        "INSERT INTO worktree_stat_cache (file_path, mtime_ns, byte_size, blob_sha)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(file_path) DO UPDATE SET
+             mtime_ns = excluded.mtime_ns,
+             byte_size = excluded.byte_size,
+             blob_sha = excluded.blob_sha",
+        rusqlite::params![norm, mtime_ns, byte_size, blob_sha],
+    )?;
+
+    Ok(Some(parsed))
+}
+
+/// Resolve a file's parsed symbols/refs and optional source text at HEAD/worktree or a specific `--ref`.
+pub fn resolve_file_at_ref(
+    cfg: &CompiledConfig,
+    store: &Store,
+    rel_path: &str,
+    git_ref: Option<&str>,
+) -> Result<Option<(ParsedBlob, String)>, CodeIntelError> {
+    let norm = normalize_rel_path(rel_path);
+    if norm.is_empty() || cfg.is_excluded(&norm) {
+        return Ok(None);
+    }
+
+    match git_ref {
+        None => {
+            let full_path = cfg.repo_root.join(&norm);
+            let Ok(meta) = fs::symlink_metadata(&full_path) else {
+                return Ok(None);
+            };
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return Ok(None);
+            }
+            let Some(parsed) = resolve_worktree_file(cfg, store, &norm)? else {
+                return Ok(None);
+            };
+            let bytes = fs::read(&full_path).map_err(|source| CodeIntelError::Io {
+                path: full_path.display().to_string(),
+                source,
+            })?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            Ok(Some((parsed, text)))
+        }
+        Some(rev) => {
+            let Some(blob_sha) = git_resolve_tree_blob_sha(&cfg.repo_root, rev, &norm)? else {
+                return Ok(None);
+            };
+            let bytes = git_cat_file_blob(&cfg.repo_root, &blob_sha)?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let parsed = load_or_parse_blob(store, &blob_sha, &norm, || Ok(bytes))?;
+            Ok(Some((parsed, text)))
+        }
+    }
+}
+
+/// Resolve symbols/refs for a file at an arbitrary Git ref without necessarily loading text when cached.
+pub fn resolve_git_blob_cached(
+    cfg: &CompiledConfig,
+    store: &Store,
+    rel_path: &str,
+    git_rev: &str,
+) -> Result<Option<ParsedBlob>, CodeIntelError> {
+    let norm = normalize_rel_path(rel_path);
+    if norm.is_empty() || cfg.is_excluded(&norm) {
+        return Ok(None);
+    }
+    let Some(blob_sha) = git_resolve_tree_blob_sha(&cfg.repo_root, git_rev, &norm)? else {
+        return Ok(None);
+    };
+    let parsed = load_or_parse_blob(store, &blob_sha, &norm, || {
+        git_cat_file_blob(&cfg.repo_root, &blob_sha)
+    })?;
+    Ok(Some(parsed))
+}
+
+pub fn list_files_at_ref(
+    cfg: &CompiledConfig,
+    git_ref: Option<&str>,
+) -> Result<Vec<String>, CodeIntelError> {
+    match git_ref {
+        None => {
+            let mut files = Vec::new();
+            let walker = WalkDir::new(&cfg.repo_root)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|entry| {
+                    if entry.depth() == 0 {
+                        return true;
+                    }
+                    let name = entry.file_name().to_string_lossy();
+                    if name == ".git" {
+                        return false;
+                    }
+                    if let Ok(rel) = entry.path().strip_prefix(&cfg.repo_root) {
+                        let rel_str = normalize_rel_path(&rel.to_string_lossy());
+                        if entry.file_type().is_dir() {
+                            return !cfg.is_excluded_dir(&rel_str);
+                        }
+                        return !cfg.is_excluded(&rel_str);
+                    }
+                    true
+                });
+            for entry in walker.flatten() {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                if let Ok(rel) = entry.path().strip_prefix(&cfg.repo_root) {
+                    let norm = normalize_rel_path(&rel.to_string_lossy());
+                    if !norm.is_empty() && !cfg.is_excluded(&norm) {
+                        files.push(norm);
+                    }
+                }
+            }
+            files.sort();
+            Ok(files)
+        }
+        Some(rev) => {
+            let out = Command::new("git")
+                .args(["-C", &cfg.repo_root.to_string_lossy()])
+                .args(["ls-tree", "-r", "-z", "--name-only", rev])
+                .output()
+                .map_err(|e| CodeIntelError::Git(format!("failed to invoke git ls-tree: {e}")))?;
+            if !out.status.success() {
+                return Err(CodeIntelError::Git(format!(
+                    "git ls-tree {rev} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
+            let mut files = Vec::new();
+            for chunk in out.stdout.split(|&b| b == 0) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let norm = normalize_rel_path(&String::from_utf8_lossy(chunk));
+                if !norm.is_empty() && !cfg.is_excluded(&norm) {
+                    files.push(norm);
+                }
+            }
+            files.sort();
+            Ok(files)
+        }
+    }
+}
+
+pub fn sync_worktree_code(cfg: &CompiledConfig, store: &Store) -> Result<usize, CodeIntelError> {
+    let files = list_files_at_ref(cfg, None)?;
+    let present: BTreeSet<String> = files.iter().cloned().collect();
+    let mut indexed = 0usize;
+    for rel in &files {
+        if resolve_worktree_file(cfg, store, rel)?.is_some() {
+            indexed += 1;
+        }
+    }
+
+    // Prune deleted or newly excluded entries from worktree_stat_cache
+    let existing_paths: Vec<String> = {
+        let mut stmt = store
+            .conn()
+            .prepare("SELECT file_path FROM worktree_stat_cache")?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        rows
+    };
+    for old_path in existing_paths {
+        if !present.contains(&old_path) {
+            store.conn().execute(
+                "DELETE FROM worktree_stat_cache WHERE file_path = ?1",
+                [&old_path],
+            )?;
+        }
+    }
+    Ok(indexed)
+}
+
+pub fn git_resolve_tree_blob_sha(
+    repo_root: &Path,
+    rev: &str,
+    rel_path: &str,
+) -> Result<Option<String>, CodeIntelError> {
+    let spec = format!("{rev}:{rel_path}");
+    let out = Command::new("git")
+        .args(["-C", &repo_root.to_string_lossy()])
+        .args(["rev-parse", "--verify", "--quiet", &spec])
+        .output()
+        .map_err(|e| CodeIntelError::Git(format!("git rev-parse failed: {e}")))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(sha))
+    }
+}
+
+pub fn git_cat_file_blob(repo_root: &Path, blob_sha: &str) -> Result<Vec<u8>, CodeIntelError> {
+    let out = Command::new("git")
+        .args(["-C", &repo_root.to_string_lossy()])
+        .args(["cat-file", "blob", blob_sha])
+        .output()
+        .map_err(|e| CodeIntelError::Git(format!("git cat-file failed: {e}")))?;
+    if !out.status.success() {
+        return Err(CodeIntelError::Git(format!(
+            "git cat-file blob {blob_sha} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(out.stdout)
+}
+
+pub fn slice_lines(text: &str, start_line: i64, end_line: i64) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() || start_line <= 0 || end_line < start_line {
+        return String::new();
+    }
+    let s = (start_line as usize).saturating_sub(1).min(lines.len());
+    let e = (end_line as usize).min(lines.len());
+    if s >= e {
+        String::new()
+    } else {
+        lines[s..e].join("\n")
+    }
+}
+
+fn extract_ts_symbols(
+    node: Node<'_>,
+    source: &[u8],
+    lines: &[&str],
+    lang: &str,
+    container_stack: &mut Vec<String>,
+    out: &mut Vec<BlobSymbol>,
+) {
+    let kind = node.kind();
+
+    // Handle Rust impl blocks by pushing the target type name onto container_stack without emitting an extra Container if unnamed.
+    if lang == "rust" && kind == "impl_item" {
+        if let Some(ty_node) = node.child_by_field_name("type") {
+            if let Some(name) = extract_identifier_text(ty_node, source) {
+                container_stack.push(name);
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    extract_ts_symbols(child, source, lines, lang, container_stack, out);
+                }
+                container_stack.pop();
+                return;
+            }
+        }
+    }
+
+    // Handle Go method_declaration with explicit receiver type (e.g. `func (s *PityService) Expire(...)`)
+    if lang == "go" && kind == "method_declaration" {
+        if let Some(name) = node
+            .child_by_field_name("name")
+            .and_then(|n| extract_identifier_text(n, source))
+        {
+            let recv_name = node
+                .child_by_field_name("receiver")
+                .and_then(|r| extract_go_receiver_type(r, source));
+            let qname = match recv_name {
+                Some(r) => format!("{r}.{name}"),
+                None => name.clone(),
+            };
+            out.push(build_symbol_record(
+                node,
+                source,
+                lines,
+                qname,
+                name,
+                SymbolKind::Callable,
+            ));
+        }
+        return;
+    }
+
+    // Handle Go type_spec: struct/interface -> Container, other type alias/enum -> Value
+    if lang == "go" && kind == "type_spec" {
+        if let Some(name) = node
+            .child_by_field_name("name")
+            .and_then(|n| extract_identifier_text(n, source))
+        {
+            let type_kind = node.child_by_field_name("type").map(|t| t.kind());
+            let sym_kind = if matches!(type_kind, Some("struct_type" | "interface_type")) {
+                SymbolKind::Container
+            } else {
+                SymbolKind::Value
+            };
+            let qname = qualify_name(container_stack, &name);
+            out.push(build_symbol_record(
+                node, source, lines, qname, name, sym_kind,
+            ));
+        }
+        return;
+    }
+
+    // Handle Go const_spec / var_spec (only at top level when container_stack is empty)
+    if lang == "go" && matches!(kind, "const_spec" | "var_spec") && container_stack.is_empty() {
+        if let Some(name) = node
+            .child_by_field_name("name")
+            .and_then(|n| extract_identifier_text(n, source))
+        {
+            out.push(build_symbol_record(
+                node,
+                source,
+                lines,
+                name.clone(),
+                name,
+                SymbolKind::Value,
+            ));
+        }
+        return;
+    }
+
+    // Handle JS/TS `const foo = (...) => {}` / `const FOO = ...`
+    if matches!(lang, "typescript" | "tsx" | "javascript")
+        && matches!(kind, "lexical_declaration" | "variable_declaration")
+        && container_stack.is_empty()
+    {
+        let is_const = node
+            .utf8_text(source)
+            .ok()
+            .is_some_and(|t| t.trim_start().starts_with("const "));
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.kind() == "variable_declarator" {
+                if let Some(name) = child
+                    .child_by_field_name("name")
+                    .and_then(|n| extract_identifier_text(n, source))
+                {
+                    let val_kind = child.child_by_field_name("value").map(|v| v.kind());
+                    if matches!(
+                        val_kind,
+                        Some("arrow_function" | "function_expression" | "function")
+                    ) {
+                        out.push(build_symbol_record(
+                            node,
+                            source,
+                            lines,
+                            name.clone(),
+                            name,
+                            SymbolKind::Callable,
+                        ));
+                    } else if is_const {
+                        out.push(build_symbol_record(
+                            node,
+                            source,
+                            lines,
+                            name.clone(),
+                            name,
+                            SymbolKind::Value,
+                        ));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Python decorated_definition wraps class_definition / function_definition
+    if lang == "python" && kind == "decorated_definition" {
+        if let Some(inner) = node.child_by_field_name("definition") {
+            let inner_kind = inner.kind();
+            if inner_kind == "class_definition" {
+                if let Some(name) = inner
+                    .child_by_field_name("name")
+                    .and_then(|n| extract_identifier_text(n, source))
+                {
+                    let qname = qualify_name(container_stack, &name);
+                    out.push(build_symbol_record(
+                        node,
+                        source,
+                        lines,
+                        qname,
+                        name.clone(),
+                        SymbolKind::Container,
+                    ));
+                    container_stack.push(name);
+                    let mut cursor = inner.walk();
+                    for child in inner.children(&mut cursor) {
+                        extract_ts_symbols(child, source, lines, lang, container_stack, out);
+                    }
+                    container_stack.pop();
+                }
+                return;
+            } else if inner_kind == "function_definition" {
+                if let Some(name) = inner
+                    .child_by_field_name("name")
+                    .and_then(|n| extract_identifier_text(n, source))
+                {
+                    let qname = qualify_name(container_stack, &name);
+                    out.push(build_symbol_record(
+                        node,
+                        source,
+                        lines,
+                        qname,
+                        name,
+                        SymbolKind::Callable,
+                    ));
+                }
+                return;
+            }
+        }
+    }
+
+    // Generic containers across languages
+    if is_container_node(lang, node) {
+        if let Some(name) = extract_container_name(node, source) {
+            let qname = qualify_name(container_stack, &name);
+            out.push(build_symbol_record(
+                node,
+                source,
+                lines,
+                qname,
+                name.clone(),
+                SymbolKind::Container,
+            ));
+            container_stack.push(name);
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                extract_ts_symbols(child, source, lines, lang, container_stack, out);
+            }
+            container_stack.pop();
+            return;
+        }
+    }
+
+    // Generic callables across languages
+    if is_callable_node(lang, kind) {
+        if let Some((qname_override, short_name)) = extract_callable_name(lang, node, source) {
+            let qname = if qname_override.contains('.') || qname_override.contains("::") {
+                qname_override.replace("::", ".")
+            } else {
+                qualify_name(container_stack, &short_name)
+            };
+            out.push(build_symbol_record(
+                node,
+                source,
+                lines,
+                qname,
+                short_name,
+                SymbolKind::Callable,
+            ));
+        }
+        // Also recurse in case of nested functions/classes
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            extract_ts_symbols(child, source, lines, lang, container_stack, out);
+        }
+        return;
+    }
+
+    // Generic value declarations
+    if is_value_node(lang, kind, container_stack.is_empty()) {
+        if let Some(name) = extract_value_name(lang, node, source) {
+            let qname = qualify_name(container_stack, &name);
+            out.push(build_symbol_record(
+                node,
+                source,
+                lines,
+                qname,
+                name,
+                SymbolKind::Value,
+            ));
+            return;
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        extract_ts_symbols(child, source, lines, lang, container_stack, out);
+    }
+}
+
+fn qualify_name(stack: &[String], name: &str) -> String {
+    if stack.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}.{name}", stack.join("."))
+    }
+}
+
+fn is_container_node(lang: &str, node: Node<'_>) -> bool {
+    let kind = node.kind();
+    match lang {
+        "rust" => matches!(
+            kind,
+            "struct_item" | "enum_item" | "trait_item" | "mod_item"
+        ),
+        "go" => false,
+        "typescript" | "tsx" | "javascript" => matches!(
+            kind,
+            "class_declaration"
+                | "abstract_class_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "internal_module"
+        ),
+        "python" => kind == "class_definition",
+        "csharp" => matches!(
+            kind,
+            "class_declaration"
+                | "struct_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "record_declaration"
+        ),
+        "php" => matches!(
+            kind,
+            "class_declaration"
+                | "interface_declaration"
+                | "trait_declaration"
+                | "enum_declaration"
+        ),
+        "java" => matches!(
+            kind,
+            "class_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "record_declaration"
+        ),
+        "ruby" => matches!(kind, "class" | "module"),
+        "c" | "cpp" => {
+            matches!(
+                kind,
+                "struct_specifier" | "class_specifier" | "enum_specifier"
+            ) && node.child_by_field_name("body").is_some()
+        }
+        _ => false,
+    }
+}
+
+fn is_callable_node(lang: &str, kind: &str) -> bool {
+    match lang {
+        "rust" => kind == "function_item",
+        "go" => kind == "function_declaration",
+        "typescript" | "tsx" | "javascript" => matches!(
+            kind,
+            "function_declaration" | "generator_function_declaration" | "method_definition"
+        ),
+        "python" => kind == "function_definition",
+        "csharp" => matches!(kind, "method_declaration" | "constructor_declaration"),
+        "php" => matches!(kind, "function_definition" | "method_declaration"),
+        "java" => matches!(kind, "method_declaration" | "constructor_declaration"),
+        "ruby" => matches!(kind, "method" | "singleton_method"),
+        "c" | "cpp" => kind == "function_definition",
+        _ => false,
+    }
+}
+
+fn is_value_node(lang: &str, kind: &str, at_top_level: bool) -> bool {
+    match lang {
+        "rust" => matches!(kind, "const_item" | "static_item" | "type_item"),
+        "typescript" | "tsx" => kind == "type_alias_declaration" && at_top_level,
+        "python" => kind == "assignment" && at_top_level,
+        "csharp" => matches!(kind, "enum_member_declaration"),
+        "php" => matches!(kind, "const_declaration" | "enum_case"),
+        "java" => matches!(kind, "enum_constant" | "constant_declaration"),
+        "ruby" => kind == "assignment" && at_top_level,
+        "c" | "cpp" => kind == "type_definition" && at_top_level,
+        _ => false,
+    }
+}
+
+fn extract_container_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if let Some(n) = node.child_by_field_name("name") {
+        return extract_identifier_text(n, source);
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if matches!(
+            child.kind(),
+            "identifier" | "type_identifier" | "constant" | "name"
+        ) {
+            return extract_identifier_text(child, source);
+        }
+    }
+    None
+}
+
+fn extract_callable_name(lang: &str, node: Node<'_>, source: &[u8]) -> Option<(String, String)> {
+    if matches!(lang, "c" | "cpp") {
+        if let Some(decl) = node.child_by_field_name("declarator") {
+            let raw = extract_c_declarator_name(decl, source)?;
+            let short = raw.rsplit("::").next().unwrap_or(raw.as_str()).to_string();
+            return Some((raw, short));
+        }
+        return None;
+    }
+    let name_node = node.child_by_field_name("name")?;
+    let name = extract_identifier_text(name_node, source)?;
+    Some((name.clone(), name))
+}
+
+fn extract_c_declarator_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier" | "field_identifier" => {
+            node.utf8_text(source).ok().map(|s| s.trim().to_string())
+        }
+        "qualified_identifier" => node.utf8_text(source).ok().map(|s| {
+            s.split_whitespace()
+                .collect::<Vec<_>>()
+                .join("")
+                .trim()
+                .to_string()
+        }),
+        _ => {
+            if let Some(inner) = node.child_by_field_name("declarator") {
+                return extract_c_declarator_name(inner, source);
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if let Some(found) = extract_c_declarator_name(child, source) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+    }
+}
+
+fn extract_value_name(lang: &str, node: Node<'_>, source: &[u8]) -> Option<String> {
+    if matches!(lang, "python" | "ruby") && node.kind() == "assignment" {
+        let left = node.child_by_field_name("left")?;
+        let name = left.utf8_text(source).ok()?.trim().to_string();
+        if !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Some(name);
+        }
+        return None;
+    }
+    if let Some(n) = node.child_by_field_name("name") {
+        return extract_identifier_text(n, source);
+    }
+    if let Some(n) = node.child_by_field_name("declarator") {
+        return extract_c_declarator_name(n, source);
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if matches!(
+            child.kind(),
+            "identifier" | "type_identifier" | "const_element" | "name" | "variable_declarator"
+        ) {
+            if let Some(found) = extract_identifier_text(child, source) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn extract_identifier_text(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let kind = node.kind();
+    if matches!(
+        kind,
+        "identifier"
+            | "type_identifier"
+            | "property_identifier"
+            | "field_identifier"
+            | "constant"
+            | "name"
+    ) {
+        let s = node.utf8_text(source).ok()?.trim().to_string();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    if let Some(inner) = node.child_by_field_name("name") {
+        return extract_identifier_text(inner, source);
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if matches!(
+            child.kind(),
+            "identifier" | "type_identifier" | "constant" | "name"
+        ) {
+            if let Some(s) = extract_identifier_text(child, source) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn extract_go_receiver_type(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() == "type_identifier" {
+        return node.utf8_text(source).ok().map(|s| s.trim().to_string());
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if let Some(found) = extract_go_receiver_type(child, source) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn build_symbol_record(
+    node: Node<'_>,
+    source: &[u8],
+    lines: &[&str],
+    symbol_qname: String,
+    symbol_name: String,
+    kind: SymbolKind,
+) -> BlobSymbol {
+    let start_line = node.start_position().row as i64 + 1;
+    let end_line = (node.end_position().row as i64 + 1).max(start_line);
+    let doc_start_line = find_doc_start_line(lines, start_line);
+    let signature = extract_signature(node, source);
+    let norm_ast_hash = compute_ts_norm_ast_hash(node, source);
+    BlobSymbol {
+        symbol_qname,
+        symbol_name,
+        kind,
+        start_line,
+        doc_start_line,
+        end_line,
+        signature,
+        norm_ast_hash,
+    }
+}
+
+fn find_doc_start_line(lines: &[&str], start_line: i64) -> i64 {
+    if start_line <= 1 || lines.is_empty() {
+        return start_line;
+    }
+    let mut cur = (start_line as usize).saturating_sub(1); // 0-based index of start_line
+    let mut doc_start = start_line;
+    let mut in_block_comment = false;
+
+    while cur > 0 {
+        let idx = cur - 1;
+        let trimmed = lines[idx].trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if in_block_comment {
+            doc_start = (idx + 1) as i64;
+            if trimmed.starts_with("/*") {
+                in_block_comment = false;
+            }
+            cur -= 1;
+            continue;
+        }
+        if trimmed.ends_with("*/") {
+            doc_start = (idx + 1) as i64;
+            if !trimmed.starts_with("/*") {
+                in_block_comment = true;
+            }
+            cur -= 1;
+            continue;
+        }
+        if trimmed.starts_with("//")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("--")
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("@")
+        {
+            doc_start = (idx + 1) as i64;
+            cur -= 1;
+            continue;
+        }
+        break;
+    }
+    doc_start
+}
+
+fn extract_signature(node: Node<'_>, source: &[u8]) -> String {
+    let Ok(text) = node.utf8_text(source) else {
+        return String::new();
+    };
+    let mut header = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !header.is_empty() {
+            header.push(' ');
+        }
+        if let Some(brace_pos) = t.find('{') {
+            header.push_str(t[..brace_pos].trim());
+            break;
+        }
+        header.push_str(t);
+        if header.len() >= 180 || t.ends_with(':') || t.ends_with(';') {
+            break;
+        }
+    }
+    let collapsed = header.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(200).collect()
+}
+
+fn compute_ts_norm_ast_hash(node: Node<'_>, source: &[u8]) -> String {
+    let mut tokens = Vec::new();
+    collect_non_comment_leaves(node, source, &mut tokens);
+    let normalized = tokens.join(" ");
+    sha256_16hex(normalized.as_bytes())
+}
+
+fn collect_non_comment_leaves(node: Node<'_>, source: &[u8], out: &mut Vec<String>) {
+    let kind = node.kind();
+    if node.is_extra() || kind.contains("comment") {
+        return;
+    }
+    if node.child_count() == 0 {
+        if let Ok(text) = node.utf8_text(source) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_non_comment_leaves(child, source, out);
+    }
+}
+
+fn extract_ts_refs(root: Node<'_>, source: &[u8], symbols: &[BlobSymbol]) -> Vec<BlobRef> {
+    let mut refs = Vec::new();
+    let mut seen: BTreeSet<(String, String, i64, bool)> = BTreeSet::new();
+    let snake_re = Regex::new(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b").expect("valid regex");
+
+    // Sort symbols by span length ascending so innermost enclosing scope wins
+    let mut scopes: Vec<&BlobSymbol> = symbols
+        .iter()
+        .filter(|s| matches!(s.kind, SymbolKind::Callable | SymbolKind::Container))
+        .collect();
+    scopes.sort_by_key(|s| s.end_line - s.start_line);
+
+    let mut def_lines: HashMap<(i64, &str), bool> = HashMap::new();
+    for sym in symbols {
+        def_lines.insert((sym.start_line, sym.symbol_name.as_str()), true);
+    }
+
+    collect_ts_refs_walk(
+        root, source, &scopes, &def_lines, &snake_re, &mut seen, &mut refs,
+    );
+    refs
+}
+
+fn enclosing_for_line(scopes: &[&BlobSymbol], line_no: i64) -> String {
+    for sym in scopes {
+        if line_no >= sym.start_line && line_no <= sym.end_line {
+            return sym.symbol_qname.clone();
+        }
+    }
+    String::new()
+}
+
+fn collect_ts_refs_walk(
+    node: Node<'_>,
+    source: &[u8],
+    scopes: &[&BlobSymbol],
+    def_lines: &HashMap<(i64, &str), bool>,
+    snake_re: &Regex,
+    seen: &mut BTreeSet<(String, String, i64, bool)>,
+    out: &mut Vec<BlobRef>,
+) {
+    let kind = node.kind();
+    if node.is_extra() || kind.contains("comment") {
+        return;
+    }
+    let line_no = node.start_position().row as i64 + 1;
+
+    if matches!(
+        kind,
+        "identifier"
+            | "type_identifier"
+            | "field_identifier"
+            | "property_identifier"
+            | "constant"
+            | "name"
+    ) {
+        if let Ok(text) = node.utf8_text(source) {
+            let ident = text.trim();
+            if is_significant_ident(ident) {
+                let is_def = def_lines.contains_key(&(line_no, ident));
+                let enclosing = enclosing_for_line(scopes, line_no);
+                push_unique_ref(ident, enclosing, line_no, is_def, seen, out);
+            }
+        }
+        return;
+    }
+
+    if matches!(
+        kind,
+        "string_content"
+            | "string_fragment"
+            | "interpreted_string_literal_content"
+            | "string_literal"
+            | "string"
+    ) {
+        if let Ok(text) = node.utf8_text(source) {
+            let enclosing = enclosing_for_line(scopes, line_no);
+            for cap in snake_re.captures_iter(text) {
+                if let Some(m) = cap.get(1) {
+                    let ident = m.as_str();
+                    if is_significant_ident(ident) {
+                        push_unique_ref(ident, enclosing.clone(), line_no, false, seen, out);
+                    }
+                }
+            }
+        }
+        if node.child_count() == 0 {
+            return;
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_ts_refs_walk(child, source, scopes, def_lines, snake_re, seen, out);
+    }
+}
+
+fn push_unique_ref(
+    target_name: &str,
+    enclosing_qname: String,
+    line_no: i64,
+    is_definition: bool,
+    seen: &mut BTreeSet<(String, String, i64, bool)>,
+    out: &mut Vec<BlobRef>,
+) {
+    let key = (
+        target_name.to_string(),
+        enclosing_qname.clone(),
+        line_no,
+        is_definition,
+    );
+    if seen.insert(key) {
+        out.push(BlobRef {
+            target_lower: target_name.to_ascii_lowercase(),
+            target_name: target_name.to_string(),
+            enclosing_qname,
+            line_no,
+            is_definition,
+        });
+    }
+}
+
+fn is_significant_ident(ident: &str) -> bool {
+    if ident.len() < 2 {
+        return false;
+    }
+    !matches!(
+        ident.to_ascii_lowercase().as_str(),
+        "self"
+            | "super"
+            | "crate"
+            | "this"
+            | "true"
+            | "false"
+            | "null"
+            | "nil"
+            | "none"
+            | "some"
+            | "void"
+            | "bool"
+            | "usize"
+            | "isize"
+            | "i32"
+            | "i64"
+            | "u32"
+            | "u64"
+            | "f32"
+            | "f64"
+            | "str"
+            | "string"
+            | "int"
+            | "return"
+            | "else"
+    )
+}
+
+fn parse_lexical_fallback(text: &str, lines: &[&str]) -> (Vec<BlobSymbol>, Vec<BlobRef>) {
+    let container_re = Regex::new(
+        r"^\s*(?:public|private|protected|internal|open|abstract|final|export|pub(?:\([^)]*\))?\s+)*(?:class|struct|interface|enum|object|trait|module)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .expect("valid container regex");
+    let callable_re = Regex::new(
+        r"^\s*(?:public|private|protected|internal|static|async|suspend|override|open|final|export|pub(?:\([^)]*\))?\s+)*(?:fn|func|fun|def|function|sub|procedure)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .expect("valid callable regex");
+    let ident_re = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]{1,})\b").expect("valid ident regex");
+
+    let mut symbols = Vec::new();
+    let mut brace_depth = 0i32;
+    let mut container_stack: Vec<(String, i32)> = Vec::new();
+    let mut pending_blocks: Vec<(usize, i32)> = Vec::new();
+
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let line_no = idx as i64 + 1;
+        let trimmed = raw_line.trim();
+        let is_comment = trimmed.starts_with("//")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("--")
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*');
+
+        if !is_comment {
+            if let Some(cap) = container_re.captures(raw_line) {
+                let name = cap[1].to_string();
+                let doc_start = find_doc_start_line(lines, line_no);
+                let stack_names: Vec<String> =
+                    container_stack.iter().map(|(n, _)| n.clone()).collect();
+                let qname = qualify_name(&stack_names, &name);
+                let sym_idx = symbols.len();
+                symbols.push(BlobSymbol {
+                    symbol_qname: qname,
+                    symbol_name: name.clone(),
+                    kind: SymbolKind::Container,
+                    start_line: line_no,
+                    doc_start_line: doc_start,
+                    end_line: line_no,
+                    signature: trimmed.chars().take(200).collect(),
+                    norm_ast_hash: String::new(),
+                });
+                let open_depth = brace_depth + raw_line.matches('{').count() as i32;
+                if raw_line.contains('{') {
+                    container_stack.push((name, brace_depth + 1));
+                    pending_blocks.push((sym_idx, brace_depth + 1));
+                } else {
+                    let _ = open_depth;
+                }
+            } else if let Some(cap) = callable_re.captures(raw_line) {
+                let name = cap[1].to_string();
+                let doc_start = find_doc_start_line(lines, line_no);
+                let stack_names: Vec<String> =
+                    container_stack.iter().map(|(n, _)| n.clone()).collect();
+                let qname = qualify_name(&stack_names, &name);
+                let sym_idx = symbols.len();
+                symbols.push(BlobSymbol {
+                    symbol_qname: qname,
+                    symbol_name: name,
+                    kind: SymbolKind::Callable,
+                    start_line: line_no,
+                    doc_start_line: doc_start,
+                    end_line: line_no,
+                    signature: trimmed.chars().take(200).collect(),
+                    norm_ast_hash: String::new(),
+                });
+                if raw_line.contains('{') {
+                    pending_blocks.push((sym_idx, brace_depth + 1));
+                }
+            }
+        }
+
+        let opens = raw_line.matches('{').count() as i32;
+        let closes = raw_line.matches('}').count() as i32;
+        brace_depth = (brace_depth + opens - closes).max(0);
+
+        while let Some(&(_, target_depth)) = pending_blocks.last() {
+            if brace_depth < target_depth {
+                let (sym_idx, _) = pending_blocks.pop().unwrap();
+                symbols[sym_idx].end_line = line_no;
+            } else {
+                break;
+            }
+        }
+        while let Some((_, c_depth)) = container_stack.last() {
+            if brace_depth < *c_depth {
+                container_stack.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    let total_lines = lines.len() as i64;
+    for (sym_idx, _) in pending_blocks {
+        symbols[sym_idx].end_line = total_lines.max(symbols[sym_idx].start_line);
+    }
+
+    for sym in &mut symbols {
+        let slice = slice_lines(text, sym.start_line, sym.end_line);
+        let eff = effective_normalized_lines(&slice).join("\n");
+        sym.norm_ast_hash = sha256_16hex(eff.as_bytes());
+    }
+
+    let mut refs = Vec::new();
+    let mut seen: BTreeSet<(String, String, i64, bool)> = BTreeSet::new();
+    let mut scopes: Vec<&BlobSymbol> = symbols
+        .iter()
+        .filter(|s| matches!(s.kind, SymbolKind::Callable | SymbolKind::Container))
+        .collect();
+    scopes.sort_by_key(|s| s.end_line - s.start_line);
+
+    let mut def_lines: HashMap<(i64, &str), bool> = HashMap::new();
+    for sym in &symbols {
+        def_lines.insert((sym.start_line, sym.symbol_name.as_str()), true);
+    }
+
+    for (idx, line) in lines.iter().enumerate() {
+        let line_no = idx as i64 + 1;
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
+            continue;
+        }
+        let enclosing = enclosing_for_line(&scopes, line_no);
+        for cap in ident_re.captures_iter(line) {
+            let ident = &cap[1];
+            if is_significant_ident(ident) {
+                let is_def = def_lines.contains_key(&(line_no, ident));
+                push_unique_ref(
+                    ident,
+                    enclosing.clone(),
+                    line_no,
+                    is_def,
+                    &mut seen,
+                    &mut refs,
+                );
+            }
+        }
+    }
+
+    (symbols, refs)
+}
+
+/// Helper to load a blob's symbol map keyed by `symbol_qname` for commit diffing.
+pub fn symbols_by_qname(parsed: &ParsedBlob) -> BTreeMap<String, BlobSymbol> {
+    let mut map = BTreeMap::new();
+    for sym in &parsed.symbols {
+        map.entry(sym.symbol_qname.clone())
+            .or_insert_with(|| sym.clone());
+    }
+    map
 }
