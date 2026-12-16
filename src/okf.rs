@@ -16,7 +16,7 @@ use thiserror::Error;
 use walkdir::WalkDir;
 
 use crate::code_intel::{
-    self, list_files_at_ref, resolve_file_at_ref, sha256_16hex, symbols_by_qname,
+    self, git_rev_exists, list_files_at_ref, resolve_file_at_ref_ro, sha256_16hex, symbols_by_qname,
 };
 use crate::config::{normalize_rel_path, sanitize_repo_rel_path, CompiledConfig, ConfigError};
 use crate::doc_ingest;
@@ -32,6 +32,9 @@ static MD_LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!?\[[^\]]*\]\(([^)]+)\)").expect("valid md link regex"));
 static MD_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(#{1,6})\s+(.+?)(?:\s+#+\s*|\s*)$").expect("valid heading regex")
+});
+static LOG_DATE_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^##\s+\d{4}-\d{2}-\d{2}\b").expect("valid log date heading regex")
 });
 static BACKTICK_SPAN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"`([^`\n]+)`").expect("valid backtick regex"));
@@ -208,15 +211,221 @@ enum SourceResolve {
     InvalidUri(String),
 }
 
+fn allow_bundle_entry(cfg: &CompiledConfig, entry: &walkdir::DirEntry) -> bool {
+    if entry.file_type().is_symlink() {
+        return false;
+    }
+    if entry.depth() > 0 && entry.file_name().to_string_lossy() == ".git" {
+        return false;
+    }
+    let repo_rel = bundle_file_repo_rel(cfg, entry.path());
+    if let Some(norm) = sanitize_repo_rel_path(&repo_rel) {
+        if !norm.is_empty() {
+            if entry.file_type().is_dir() {
+                if cfg.is_excluded_dir(&norm) {
+                    return false;
+                }
+            } else if cfg.is_excluded(&norm) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+struct AnchoredTargets {
+    code_paths: HashSet<String>,
+    symbols: HashSet<String>,
+    tables: HashSet<String>,
+}
+
+impl AnchoredTargets {
+    fn from_uris(cfg: &CompiledConfig, uris: &[String]) -> Self {
+        let mut out = Self {
+            code_paths: HashSet::new(),
+            symbols: HashSet::new(),
+            tables: HashSet::new(),
+        };
+        for uri in uris {
+            out.insert_uri(cfg, uri);
+        }
+        out
+    }
+
+    fn insert_uri(&mut self, cfg: &CompiledConfig, uri: &str) {
+        let Some((scheme, rest)) = uri.trim().split_once("://") else {
+            return;
+        };
+        match scheme.to_ascii_lowercase().as_str() {
+            "db" => {
+                let tbl = rest.split('#').next().unwrap_or("").trim();
+                if !tbl.is_empty() {
+                    self.tables.insert(tbl.to_ascii_lowercase());
+                }
+            }
+            "code" => {
+                let (raw_path, opt_sym) = match rest.split_once('#') {
+                    Some((p, s)) => (p.trim(), Some(s.trim()).filter(|x| !x.is_empty())),
+                    None => (rest.trim(), None),
+                };
+                if !raw_path.is_empty() {
+                    for cand in build_code_candidate_paths(cfg, raw_path) {
+                        self.code_paths.insert(cand.to_ascii_lowercase());
+                    }
+                    let stripped = cfg.strip_display_prefix(raw_path);
+                    if !stripped.is_empty() {
+                        self.code_paths.insert(stripped.to_ascii_lowercase());
+                    }
+                }
+                if let Some(sym) = opt_sym {
+                    let sym_l = sym.to_ascii_lowercase();
+                    self.symbols.insert(sym_l.clone());
+                    if let Some((_, leaf)) = sym_l.rsplit_once('.') {
+                        if !leaf.is_empty() {
+                            self.symbols.insert(leaf.to_string());
+                        }
+                    }
+                    if let Some((_, leaf)) = sym_l.rsplit_once("::") {
+                        if !leaf.is_empty() {
+                            self.symbols.insert(leaf.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn find_inline_code_span(line: &str, open_byte: usize) -> Option<(usize, usize, usize)> {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    if open_byte >= n || bytes[open_byte] != b'`' {
+        return None;
+    }
+    let mut open_end = open_byte;
+    while open_end < n && bytes[open_end] == b'`' {
+        open_end += 1;
+    }
+    let k = open_end - open_byte;
+    let mut i = open_end;
+    while i < n {
+        if bytes[i] == b'`' {
+            let run_start = i;
+            while i < n && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - run_start == k {
+                return Some((open_end, run_start, i));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn strip_inline_code_spans(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let bytes = line.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            if let Some((_, _, close_end)) = find_inline_code_span(line, i) {
+                for _ in i..close_end {
+                    out.push(' ');
+                }
+                i = close_end;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == b'`' {
+                out.push('`');
+                i += 1;
+            }
+            continue;
+        }
+        let ch = line[i..].chars().next().expect("valid char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn inject_footnote_outside_fences(body: &mut String, tok: &str, footnote_marker: &str) {
+    let had_trailing_nl = body.ends_with('\n');
+    let mut lines: Vec<String> = body.lines().map(ToString::to_string).collect();
+    let mut fence_state: Option<(char, usize)> = None;
+    let mut injected = false;
+
+    for line in lines.iter_mut() {
+        let trimmed = line.trim_start();
+        if let Some((fc, flen)) = fence_state {
+            let run = trimmed.chars().take_while(|&c| c == fc).count();
+            if run >= flen && trimmed.trim_start_matches(fc).trim().is_empty() {
+                fence_state = None;
+            }
+            continue;
+        }
+        let bt = trimmed.chars().take_while(|&c| c == '`').count();
+        if bt >= 3 {
+            fence_state = Some(('`', bt));
+            continue;
+        }
+        let ti = trimmed.chars().take_while(|&c| c == '~').count();
+        if ti >= 3 {
+            fence_state = Some(('~', ti));
+            continue;
+        }
+
+        let mut i = 0usize;
+        while i < line.len() {
+            if line.as_bytes()[i] == b'`' {
+                if let Some((content_start, content_end, close_end)) =
+                    find_inline_code_span(line, i)
+                {
+                    if line[content_start..content_end].trim() == tok {
+                        if !line[close_end..].starts_with(footnote_marker) {
+                            line.insert_str(close_end, footnote_marker);
+                        }
+                        injected = true;
+                        break;
+                    }
+                    i = close_end;
+                    continue;
+                }
+                while i < line.len() && line.as_bytes()[i] == b'`' {
+                    i += 1;
+                }
+                continue;
+            }
+            let ch = line[i..].chars().next().expect("valid char boundary");
+            i += ch.len_utf8();
+        }
+        if injected {
+            break;
+        }
+    }
+
+    if injected {
+        let mut rebuilt = lines.join("\n");
+        if had_trailing_nl {
+            rebuilt.push('\n');
+        }
+        *body = rebuilt;
+    }
+}
+
 /// Count concept Markdown files under the OKF bundle (excluding reserved index.md and log.md).
-pub fn count_bundle_concepts(bundle_dir: &Path) -> usize {
-    if !bundle_dir.is_dir() {
+pub fn count_bundle_concepts(cfg: &CompiledConfig) -> usize {
+    let bundle_dir = cfg.okf_bundle_dir();
+    if !bundle_dir.is_dir() || ensure_no_symlink_components(&bundle_dir, &[]).is_err() {
         return 0;
     }
     let mut count = 0usize;
-    for entry in WalkDir::new(bundle_dir)
+    for entry in WalkDir::new(&bundle_dir)
         .follow_links(false)
         .into_iter()
+        .filter_entry(|e| allow_bundle_entry(cfg, e))
         .flatten()
     {
         if entry.file_type().is_symlink() || !entry.file_type().is_file() {
@@ -226,7 +435,7 @@ pub fn count_bundle_concepts(bundle_dir: &Path) -> usize {
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
-        let rel = path.strip_prefix(bundle_dir).unwrap_or(path);
+        let rel = path.strip_prefix(&bundle_dir).unwrap_or(path);
         if rel.components().count() == 1 {
             if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
                 if name == "index.md" || name == "log.md" {
@@ -243,14 +452,16 @@ pub fn count_bundle_concepts(bundle_dir: &Path) -> usize {
     count
 }
 
-pub fn compute_bundle_signature(bundle_dir: &Path) -> String {
-    if !bundle_dir.is_dir() {
+pub fn compute_bundle_signature(cfg: &CompiledConfig) -> String {
+    let bundle_dir = cfg.okf_bundle_dir();
+    if !bundle_dir.is_dir() || ensure_no_symlink_components(&bundle_dir, &[]).is_err() {
         return "none".to_string();
     }
     let mut entries = Vec::new();
-    for entry in WalkDir::new(bundle_dir)
+    for entry in WalkDir::new(&bundle_dir)
         .follow_links(false)
         .into_iter()
+        .filter_entry(|e| allow_bundle_entry(cfg, e))
         .flatten()
     {
         if entry.file_type().is_symlink() || !entry.file_type().is_file() {
@@ -261,7 +472,7 @@ pub fn compute_bundle_signature(bundle_dir: &Path) -> String {
             continue;
         }
         let rel = path
-            .strip_prefix(bundle_dir)
+            .strip_prefix(&bundle_dir)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
@@ -279,7 +490,7 @@ pub fn compute_bundle_signature(bundle_dir: &Path) -> String {
     if entries.is_empty() {
         "empty".to_string()
     } else {
-        code_intel::sha256_16hex(entries.join("\n").as_bytes())
+        sha256_16hex(entries.join("\n").as_bytes())
     }
 }
 
@@ -434,7 +645,15 @@ fn concept_abs_path(cfg: &CompiledConfig, concept_id: &str) -> Result<PathBuf, O
     let rel_md = format!("{concept_id}.md");
     let parts: Vec<&str> = rel_md.split('/').collect();
     ensure_no_symlink_components(&bundle_dir, &parts)?;
-    Ok(bundle_dir.join(rel_md))
+    let target = bundle_dir.join(&rel_md);
+    let repo_rel = bundle_file_repo_rel(cfg, &target);
+    if cfg.is_excluded(&repo_rel) {
+        return Err(OkfError::InvalidPath {
+            path: concept_id.to_string(),
+            reason: "path matches [paths].exclude".to_string(),
+        });
+    }
+    Ok(target)
 }
 
 fn bundle_file_repo_rel(cfg: &CompiledConfig, abs_path: &Path) -> String {
@@ -681,9 +900,11 @@ fn extract_body_links_and_citations(
             current_heading = title;
         }
 
+        let masked = strip_inline_code_spans(line);
+
         // Skip footnote definition lines (`[^id]: text`) for inline citation line reporting.
         if !FOOTNOTE_DEF_RE.is_match(line) {
-            for cap in FOOTNOTE_REF_RE.captures_iter(line) {
+            for cap in FOOTNOTE_REF_RE.captures_iter(&masked) {
                 let id = cap[1].to_string();
                 citations.entry(id).or_default().push(CitedLocation {
                     line: full_line,
@@ -692,7 +913,7 @@ fn extract_body_links_and_citations(
             }
         }
 
-        for cap in MD_LINK_RE.captures_iter(line) {
+        for cap in MD_LINK_RE.captures_iter(&masked) {
             if cap[0].starts_with('!') {
                 continue;
             }
@@ -938,24 +1159,7 @@ fn scan_bundle_concepts(
     for entry in WalkDir::new(&bundle_dir)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| {
-            if e.file_type().is_symlink() {
-                return false;
-            }
-            let name = e.file_name().to_string_lossy();
-            if name == ".git" {
-                return false;
-            }
-            if let Ok(rel_repo) = e.path().strip_prefix(&cfg.repo_root) {
-                if let Some(norm) = sanitize_repo_rel_path(&rel_repo.to_string_lossy()) {
-                    if e.file_type().is_dir() {
-                        return !cfg.is_excluded_dir(&norm);
-                    }
-                    return !cfg.is_excluded(&norm);
-                }
-            }
-            true
-        })
+        .filter_entry(|e| allow_bundle_entry(cfg, e))
         .flatten()
     {
         if entry.file_type().is_symlink() || !entry.file_type().is_file() {
@@ -1125,8 +1329,14 @@ pub fn sync_index_md(cfg: &CompiledConfig) -> Result<PathBuf, OkfError> {
     let mut fm_map = Mapping::new();
     if index_path.is_file() {
         let existing = fs::read_to_string(&index_path)?;
-        if let FrontmatterSplit::Valid { mapping, .. } = split_frontmatter(&existing) {
-            fm_map = mapping;
+        match split_frontmatter(&existing) {
+            FrontmatterSplit::Valid { mapping, .. } => fm_map = mapping,
+            FrontmatterSplit::InvalidYaml(msg) => {
+                return Err(OkfError::InvalidInput(format!(
+                    "invalid YAML frontmatter in index.md: {msg}"
+                )));
+            }
+            FrontmatterSplit::NoFrontmatter => {}
         }
     }
 
@@ -1220,7 +1430,15 @@ pub fn append_log_md(
         let mut inserted = false;
         for line in existing.lines() {
             if !inserted && in_today && line.trim_start().starts_with("## ") {
+                let mut trailing_blanks = 0usize;
+                while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
+                    out_lines.pop();
+                    trailing_blanks += 1;
+                }
                 out_lines.push(bullet.clone());
+                for _ in 0..trailing_blanks {
+                    out_lines.push(String::new());
+                }
                 inserted = true;
                 in_today = false;
             }
@@ -1230,6 +1448,9 @@ pub fn append_log_md(
             out_lines.push(line.to_string());
         }
         if !inserted {
+            while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
+                out_lines.pop();
+            }
             out_lines.push(bullet);
         }
         let mut s = out_lines.join("\n");
@@ -1356,7 +1577,7 @@ fn resolve_source_uri(
                 if cfg.is_excluded(cand) {
                     continue;
                 }
-                if let Some((parsed, _)) = resolve_file_at_ref(cfg, store, cand, git_ref)? {
+                if let Some((parsed, _)) = resolve_file_at_ref_ro(cfg, store, cand, git_ref)? {
                     if let Some(sym_target) = opt_sym {
                         let by_q = symbols_by_qname(&parsed);
                         let matched = by_q.get(sym_target).or_else(|| {
@@ -1581,7 +1802,8 @@ fn find_code_changes_after(
     let rec_prefix = recorded_commit.map(str::trim).unwrap_or("");
 
     // Check if local worktree has uncommitted modification relative to HEAD matching recorded_hash.
-    if let Ok(Some((head_parsed, _))) = resolve_file_at_ref(cfg, store, file_path, Some("HEAD")) {
+    if let Ok(Some((head_parsed, _))) = resolve_file_at_ref_ro(cfg, store, file_path, Some("HEAD"))
+    {
         let head_hash = if let Some(s) = sym {
             symbols_by_qname(&head_parsed)
                 .get(s)
@@ -1660,7 +1882,10 @@ fn find_code_changes_after(
                         continue;
                     }
                     if let (Some(sdt), Some(cdt)) = (since_dt, parse_timestamp_utc(&adate)) {
-                        if cdt <= sdt {
+                        if !rec_prefix.is_empty() && cdt < sdt {
+                            continue;
+                        }
+                        if rec_prefix.is_empty() && cdt <= sdt {
                             continue;
                         }
                     }
@@ -1827,7 +2052,11 @@ fn diagnose_missing_code(
     let cands = build_code_candidate_paths(cfg, raw_path);
     for ref_name in refs_to_scan.iter().take(50) {
         for cand in &cands {
-            if let Ok(Some((parsed, _))) = resolve_file_at_ref(cfg, store, cand, Some(ref_name)) {
+            if cfg.is_excluded(cand) {
+                continue;
+            }
+            if let Ok(Some((parsed, _))) = resolve_file_at_ref_ro(cfg, store, cand, Some(ref_name))
+            {
                 let sym_ok = match opt_sym {
                     Some(sym_t) => {
                         symbols_by_qname(&parsed).contains_key(sym_t)
@@ -1856,64 +2085,74 @@ fn diagnose_missing_code(
 
     // Way 2: Was symbol (or file, if absent locally) deleted/renamed/modified in reachable history?
     if let Some(sym_t) = opt_sym {
-        if let Ok(row) = store.conn().query_row(
-            "SELECT substr(c.commit_sha, 1, 7), c.ticket_id, cs.change_kind
-             FROM commit_symbols cs
-             JOIN commits c ON c.commit_sha = cs.commit_sha
-             WHERE c.is_reachable = 1 AND cs.file_path = ?1
-               AND (cs.symbol_qname = ?2 OR cs.symbol_name = ?2)
-             ORDER BY CASE WHEN cs.change_kind = 'D' THEN 0 ELSE 1 END, c.author_date DESC
-             LIMIT 1",
-            [raw_path, sym_t],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
-        ) {
-            return (
-                "MISSING-HISTORY".to_string(),
-                format!(
-                    "symbol `{sym_t}` in `{raw_path}` was changed/deleted ({}) in commit {} ({})",
-                    row.2, row.0, row.1
-                ),
-            );
+        for cand in &cands {
+            if cfg.is_excluded(cand) {
+                continue;
+            }
+            if let Ok(row) = store.conn().query_row(
+                "SELECT substr(c.commit_sha, 1, 7), c.ticket_id, cs.change_kind
+                 FROM commit_symbols cs
+                 JOIN commits c ON c.commit_sha = cs.commit_sha
+                 WHERE c.is_reachable = 1 AND cs.file_path = ?1
+                   AND (cs.symbol_qname = ?2 OR cs.symbol_name = ?2)
+                 ORDER BY CASE WHEN cs.change_kind IN ('del', 'rename') THEN 0 ELSE 1 END, c.author_date DESC
+                 LIMIT 1",
+                [cand.as_str(), sym_t],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            ) {
+                return (
+                    "MISSING-HISTORY".to_string(),
+                    format!(
+                        "symbol `{sym_t}` in `{cand}` was changed/deleted ({}) in commit {} ({})",
+                        row.2, row.0, row.1
+                    ),
+                );
+            }
         }
     }
 
     if !file_exists_locally {
-        if let Ok(row) = store.conn().query_row(
-            "SELECT substr(c.commit_sha, 1, 7), c.ticket_id, cf.change_type
-             FROM commit_files cf
-             JOIN commits c ON c.commit_sha = cf.commit_sha
-             WHERE c.is_reachable = 1 AND cf.file_path = ?1
-             ORDER BY CASE WHEN cf.change_type IN ('D', 'R') THEN 0 ELSE 1 END, c.author_date DESC
-             LIMIT 1",
-            [raw_path],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
-        ) {
-            let desc = if row.2 == "D" {
-                "deleted"
-            } else if row.2 == "R" {
-                "renamed"
-            } else {
-                "last touched before removal"
-            };
-            return (
-                "MISSING-HISTORY".to_string(),
-                format!(
-                    "file `{raw_path}` was {desc} in commit {} ({})",
-                    row.0, row.1
-                ),
-            );
+        for cand in &cands {
+            if cfg.is_excluded(cand) {
+                continue;
+            }
+            if let Ok(row) = store.conn().query_row(
+                "SELECT substr(c.commit_sha, 1, 7), c.ticket_id, cf.change_type
+                 FROM commit_files cf
+                 JOIN commits c ON c.commit_sha = cf.commit_sha
+                 WHERE c.is_reachable = 1 AND cf.file_path = ?1
+                 ORDER BY CASE WHEN cf.change_type IN ('D', 'R') THEN 0 ELSE 1 END, c.author_date DESC
+                 LIMIT 1",
+                [cand.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            ) {
+                let desc = if row.2 == "D" {
+                    "deleted"
+                } else if row.2 == "R" {
+                    "renamed"
+                } else {
+                    "last touched before removal"
+                };
+                return (
+                    "MISSING-HISTORY".to_string(),
+                    format!(
+                        "file `{cand}` was {desc} in commit {} ({})",
+                        row.0, row.1
+                    ),
+                );
+            }
         }
     }
 
@@ -2024,30 +2263,13 @@ fn check_layer3_unanchored(
     else {
         return Vec::new();
     };
-    let anchored_uris: Vec<String> = concept
-        .sources
-        .iter()
-        .map(|s| s.resource.to_ascii_lowercase())
-        .collect();
-
-    let mut anchored_tokens: HashSet<String> = HashSet::new();
-    for s in &concept.sources {
-        let rest = s.resource.split_once("://").map(|(_, r)| r).unwrap_or("");
-        if let Some((left, right)) = rest.split_once('#') {
-            anchored_tokens.insert(left.to_ascii_lowercase());
-            anchored_tokens.insert(right.to_ascii_lowercase());
-        } else if !rest.is_empty() {
-            anchored_tokens.insert(rest.to_ascii_lowercase());
-        }
-    }
+    let raw_uris: Vec<String> = concept.sources.iter().map(|s| s.resource.clone()).collect();
+    let anchored = AnchoredTargets::from_uris(cfg, &raw_uris);
 
     let mut issues = Vec::new();
     let tokens = extract_backtick_tokens(&concept.body_text);
     for tok in tokens {
         let lower = tok.to_ascii_lowercase();
-        if anchored_tokens.contains(&lower) || anchored_uris.iter().any(|u| u.contains(&lower)) {
-            continue;
-        }
 
         // Check DB table match
         if let Ok(tbl_name) = store.conn().query_row(
@@ -2055,31 +2277,33 @@ fn check_layer3_unanchored(
             [&lower],
             |r| r.get::<_, String>(0),
         ) {
-            if let Ok(mut stmt) = store.conn().prepare(
-                "SELECT COALESCE(ticket_id, ''), COALESCE(substr(commit_sha, 1, 7), ''), COALESCE(event_date, '')
-                 FROM ddl_events WHERE LOWER(table_name) = LOWER(?1)
-                 ORDER BY COALESCE(event_date, '') DESC LIMIT 5",
-            ) {
-                if let Ok(rows) = stmt.query_map([&tbl_name], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                }) {
-                    for (tid, sha7, edate) in rows.flatten() {
-                        if parse_timestamp_utc(&edate).is_some_and(|dt| dt > gen_dt) {
-                            issues.push(CheckIssue {
-                                concept_id: concept.concept_id.clone(),
-                                file_path: concept.file_path.clone(),
-                                layer: 3,
-                                code: "UNANCHORED".to_string(),
-                                message: format!(
-                                    "[UNANCHORED] table `{tbl_name}` referenced in body changed in {} ({sha7}) after generated_at",
-                                    if tid.is_empty() { "DDL" } else { &tid }
-                                ),
-                            });
-                            break;
+            if !anchored.tables.contains(&lower) {
+                if let Ok(mut stmt) = store.conn().prepare(
+                    "SELECT COALESCE(ticket_id, ''), COALESCE(substr(commit_sha, 1, 7), ''), COALESCE(event_date, '')
+                     FROM ddl_events WHERE LOWER(table_name) = LOWER(?1)
+                     ORDER BY COALESCE(event_date, '') DESC LIMIT 5",
+                ) {
+                    if let Ok(rows) = stmt.query_map([&tbl_name], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    }) {
+                        for (tid, sha7, edate) in rows.flatten() {
+                            if parse_timestamp_utc(&edate).is_some_and(|dt| dt > gen_dt) {
+                                issues.push(CheckIssue {
+                                    concept_id: concept.concept_id.clone(),
+                                    file_path: concept.file_path.clone(),
+                                    layer: 3,
+                                    code: "UNANCHORED".to_string(),
+                                    message: format!(
+                                        "[UNANCHORED] table `{tbl_name}` referenced in body changed in {} ({sha7}) after generated_at",
+                                        if tid.is_empty() { "DDL" } else { &tid }
+                                    ),
+                                });
+                                break;
+                            }
                         }
                     }
                 }
@@ -2088,8 +2312,13 @@ fn check_layer3_unanchored(
         }
 
         // Check worktree code file match
-        let file_match: Option<String> =
-            build_code_candidate_paths(cfg, &tok).into_iter().find(|p| {
+        let cands: Vec<String> = build_code_candidate_paths(cfg, &tok)
+            .into_iter()
+            .filter(|p| !cfg.is_excluded(p))
+            .collect();
+        let file_match: Option<String> = cands
+            .iter()
+            .find(|p| {
                 store
                     .conn()
                     .query_row(
@@ -2099,34 +2328,40 @@ fn check_layer3_unanchored(
                     )
                     .unwrap_or(0)
                     > 0
-            });
+            })
+            .cloned();
         if let Some(fpath) = file_match {
-            if let Ok(mut stmt) = store.conn().prepare(
-                "SELECT c.ticket_id, substr(c.commit_sha, 1, 7), c.author_date
-                 FROM commit_files cf
-                 JOIN commits c ON c.commit_sha = cf.commit_sha
-                 WHERE c.is_reachable = 1 AND cf.file_path = ?1
-                 ORDER BY c.author_date DESC LIMIT 5",
-            ) {
-                if let Ok(rows) = stmt.query_map([&fpath], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                }) {
-                    for (tid, sha7, adate) in rows.flatten() {
-                        if parse_timestamp_utc(&adate).is_some_and(|dt| dt > gen_dt) {
-                            issues.push(CheckIssue {
-                                concept_id: concept.concept_id.clone(),
-                                file_path: concept.file_path.clone(),
-                                layer: 3,
-                                code: "UNANCHORED".to_string(),
-                                message: format!(
-                                    "[UNANCHORED] file `{tok}` changed in {tid} ({sha7}) after generated_at"
-                                ),
-                            });
-                            break;
+            if !cands
+                .iter()
+                .any(|c| anchored.code_paths.contains(&c.to_ascii_lowercase()))
+            {
+                if let Ok(mut stmt) = store.conn().prepare(
+                    "SELECT c.ticket_id, substr(c.commit_sha, 1, 7), c.author_date
+                     FROM commit_files cf
+                     JOIN commits c ON c.commit_sha = cf.commit_sha
+                     WHERE c.is_reachable = 1 AND cf.file_path = ?1
+                     ORDER BY c.author_date DESC LIMIT 5",
+                ) {
+                    if let Ok(rows) = stmt.query_map([&fpath], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    }) {
+                        for (tid, sha7, adate) in rows.flatten() {
+                            if parse_timestamp_utc(&adate).is_some_and(|dt| dt > gen_dt) {
+                                issues.push(CheckIssue {
+                                    concept_id: concept.concept_id.clone(),
+                                    file_path: concept.file_path.clone(),
+                                    layer: 3,
+                                    code: "UNANCHORED".to_string(),
+                                    message: format!(
+                                        "[UNANCHORED] file `{tok}` changed in {tid} ({sha7}) after generated_at"
+                                    ),
+                                });
+                                break;
+                            }
                         }
                     }
                 }
@@ -2135,33 +2370,35 @@ fn check_layer3_unanchored(
         }
 
         // Check symbol match in commit_symbols (unanchored symbol modified since generated_at)
-        if let Ok(mut stmt) = store.conn().prepare(
-            "SELECT c.ticket_id, substr(c.commit_sha, 1, 7), c.author_date, cs.file_path
-             FROM commit_symbols cs
-             JOIN commits c ON c.commit_sha = cs.commit_sha
-             WHERE c.is_reachable = 1 AND (cs.symbol_qname = ?1 OR cs.symbol_name = ?1)
-             ORDER BY c.author_date DESC LIMIT 5",
-        ) {
-            if let Ok(rows) = stmt.query_map([&tok], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            }) {
-                for (tid, sha7, adate, fpath) in rows.flatten() {
-                    if parse_timestamp_utc(&adate).is_some_and(|dt| dt > gen_dt) {
-                        issues.push(CheckIssue {
-                            concept_id: concept.concept_id.clone(),
-                            file_path: concept.file_path.clone(),
-                            layer: 3,
-                            code: "UNANCHORED".to_string(),
-                            message: format!(
-                                "[UNANCHORED] symbol `{tok}` ({fpath}) changed in {tid} ({sha7}) after generated_at"
-                            ),
-                        });
-                        break;
+        if !anchored.symbols.contains(&lower) {
+            if let Ok(mut stmt) = store.conn().prepare(
+                "SELECT c.ticket_id, substr(c.commit_sha, 1, 7), c.author_date, cs.file_path
+                 FROM commit_symbols cs
+                 JOIN commits c ON c.commit_sha = cs.commit_sha
+                 WHERE c.is_reachable = 1 AND (cs.symbol_qname = ?1 OR cs.symbol_name = ?1)
+                 ORDER BY c.author_date DESC LIMIT 5",
+            ) {
+                if let Ok(rows) = stmt.query_map([&tok], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                }) {
+                    for (tid, sha7, adate, fpath) in rows.flatten() {
+                        if parse_timestamp_utc(&adate).is_some_and(|dt| dt > gen_dt) {
+                            issues.push(CheckIssue {
+                                concept_id: concept.concept_id.clone(),
+                                file_path: concept.file_path.clone(),
+                                layer: 3,
+                                code: "UNANCHORED".to_string(),
+                                message: format!(
+                                    "[UNANCHORED] symbol `{tok}` ({fpath}) changed in {tid} ({sha7}) after generated_at"
+                                ),
+                            });
+                            break;
+                        }
                     }
                 }
             }
@@ -2180,6 +2417,10 @@ pub fn check_bundle(
     let bundle_dir = cfg.okf_bundle_dir();
     let mut report = CheckReport::default();
 
+    if bundle_dir.exists() || fs::symlink_metadata(&bundle_dir).is_ok() {
+        ensure_no_symlink_components(&bundle_dir, &[])?;
+    }
+
     let mut check_reserved_index = targets.is_empty();
     let mut check_reserved_log = targets.is_empty();
     let mut concept_targets: Vec<(String, PathBuf)> = Vec::new();
@@ -2189,9 +2430,7 @@ pub fn check_bundle(
             for entry in WalkDir::new(&bundle_dir)
                 .follow_links(false)
                 .into_iter()
-                .filter_entry(|e| {
-                    !e.file_type().is_symlink() && e.file_name().to_string_lossy() != ".git"
-                })
+                .filter_entry(|e| allow_bundle_entry(cfg, e))
                 .flatten()
             {
                 if entry.file_type().is_symlink() || !entry.file_type().is_file() {
@@ -2290,11 +2529,13 @@ pub fn check_bundle(
             let before = report.issues.len();
             match fs::read_to_string(&log_p) {
                 Ok(text) => {
-                    let has_heading = text.lines().any(|l| {
-                        let t = l.trim_start();
-                        t.starts_with("## ") || t.starts_with("# ")
+                    let has_content = text.lines().any(|l| {
+                        let t = l.trim();
+                        !t.is_empty() && !t.starts_with("# ")
                     });
-                    if !text.trim().is_empty() && !has_heading {
+                    let has_date_heading =
+                        text.lines().any(|l| LOG_DATE_HEADING_RE.is_match(l.trim()));
+                    if has_content && !has_date_heading {
                         report.issues.push(CheckIssue {
                             concept_id: "log".to_string(),
                             file_path: file_rel,
@@ -2321,13 +2562,14 @@ pub fn check_bundle(
 
     let now = Utc::now();
     let max_chars = cfg.raw.limits.max_okf_concept_chars;
-    let downstream_branch = cfg
+    let downstream_active = cfg
         .raw
         .history
         .downstream_branch
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .filter(|ds| git_rev_exists(&cfg.repo_root, ds));
 
     for (cid, abs_path) in concept_targets {
         let file_rel = bundle_file_repo_rel(cfg, &abs_path);
@@ -2384,6 +2626,14 @@ pub fn check_bundle(
                         message: format!("concept `stale_after` ({sa}) has expired"),
                     });
                 }
+            } else {
+                report.issues.push(CheckIssue {
+                    concept_id: parsed.concept_id.clone(),
+                    file_path: parsed.file_path.clone(),
+                    layer: 4,
+                    code: "INVALID-OKF".to_string(),
+                    message: format!("unparseable `stale_after` timestamp: {sa}"),
+                });
             }
         }
         if parsed.char_count > max_chars {
@@ -2478,7 +2728,7 @@ pub fn check_bundle(
                             });
                         } else if git_ref.is_none() && src.resource.starts_with("code://") {
                             // Worktree matches recorded hash cleanly -> inspect downstream_branch if configured.
-                            if let Some(ds_branch) = downstream_branch {
+                            if let Some(ds_branch) = downstream_active {
                                 match resolve_source_uri(
                                     cfg,
                                     store,
@@ -2736,15 +2986,18 @@ pub fn write_concept(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("kcli/1.0");
-    let mut gen_map = Mapping::new();
+    let mut gen_map = match mapping.get(yaml_key("generated")) {
+        Some(YamlValue::Mapping(m)) => m.clone(),
+        _ => Mapping::new(),
+    };
     gen_map.insert(yaml_key("by"), yaml_key(actor));
     gen_map.insert(yaml_key("at"), yaml_key(&now_rfc));
     mapping.insert(yaml_key("generated"), YamlValue::Mapping(gen_map));
 
     let mut refreshed_count = 0usize;
     if !req.sources.is_empty() {
-        let mut src_seq = match mapping.remove(yaml_key("sources")) {
-            Some(YamlValue::Sequence(s)) => s,
+        let mut src_seq = match mapping.get(yaml_key("sources")) {
+            Some(YamlValue::Sequence(s)) => s.clone(),
             _ => Vec::new(),
         };
         for (src_id, src_uri) in &req.sources {
@@ -2845,8 +3098,8 @@ pub fn anchor_concepts(
             continue;
         };
 
-        let mut src_seq = match mapping.remove(yaml_key("sources")) {
-            Some(YamlValue::Sequence(s)) => s,
+        let mut src_seq = match mapping.get(yaml_key("sources")) {
+            Some(YamlValue::Sequence(s)) => s.clone(),
             _ => Vec::new(),
         };
 
@@ -2890,45 +3143,54 @@ pub fn anchor_concepts(
                 .filter_map(|m| yaml_get_str(m, "id"))
                 .map(ToString::to_string)
                 .collect();
-            let mut existing_uris: HashSet<String> = src_seq
+            let raw_uris: Vec<String> = src_seq
                 .iter()
                 .filter_map(|v| v.as_mapping())
                 .filter_map(|m| yaml_get_str(m, "resource"))
-                .map(|s| s.to_ascii_lowercase())
+                .map(ToString::to_string)
                 .collect();
+            let mut existing_uris: HashSet<String> =
+                raw_uris.iter().map(|u| u.to_ascii_lowercase()).collect();
+            let mut anchored = AnchoredTargets::from_uris(cfg, &raw_uris);
 
             let worktree_files = list_files_at_ref(cfg, None).unwrap_or_default();
 
             for tok in tokens {
                 let lower = tok.to_ascii_lowercase();
-                if existing_uris.iter().any(|u| u.contains(&lower)) {
-                    continue;
-                }
 
-                // 1) Try DB table
-                let mut discovered_uri: Option<String> = store
-                    .conn()
-                    .query_row(
-                        "SELECT table_name FROM db_tables WHERE LOWER(table_name) = ?1",
-                        [&lower],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .ok()
-                    .map(|tbl| format!("db://{tbl}"));
+                // 1) Try DB table (exact table match, not URI substring)
+                let mut discovered_uri: Option<String> = if !anchored.tables.contains(&lower) {
+                    store
+                        .conn()
+                        .query_row(
+                            "SELECT table_name FROM db_tables WHERE LOWER(table_name) = ?1",
+                            [&lower],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok()
+                        .map(|tbl| format!("db://{tbl}"))
+                } else {
+                    None
+                };
 
-                // 2) Try exact or suffix worktree file path
+                // 2) Try exact or strip-prefixed worktree file path
                 if discovered_uri.is_none() {
                     let cands = build_code_candidate_paths(cfg, &tok);
-                    for f in &worktree_files {
-                        if cands.contains(f) {
-                            discovered_uri = Some(format!("code://{f}"));
-                            break;
+                    if !cands
+                        .iter()
+                        .any(|c| anchored.code_paths.contains(&c.to_ascii_lowercase()))
+                    {
+                        for f in &worktree_files {
+                            if cands.contains(f) {
+                                discovered_uri = Some(format!("code://{f}"));
+                                break;
+                            }
                         }
                     }
                 }
 
                 // 3) Try unique indexed symbol name/qname
-                if discovered_uri.is_none() {
+                if discovered_uri.is_none() && !anchored.symbols.contains(&lower) {
                     if let Ok(mut stmt) = store.conn().prepare(
                         "SELECT DISTINCT w.file_path, bs.symbol_qname
                          FROM worktree_stat_cache w
@@ -2951,6 +3213,7 @@ pub fn anchor_concepts(
                     if !existing_uris.insert(uri.to_ascii_lowercase()) {
                         continue;
                     }
+                    anchored.insert_uri(cfg, &uri);
                     let (hash, commit_short) = match resolve_source_uri(cfg, store, &uri, None)? {
                         SourceResolve::Resolved {
                             hash, commit_short, ..
@@ -2971,14 +3234,10 @@ pub fn anchor_concepts(
 
                     upsert_source_entry(&mut src_seq, &final_id, &uri, hash, commit_short);
 
-                    // Inject footnote marker `[^id]` after the first matching inline backtick span if uncited.
+                    // Inject footnote marker `[^id]` after the first matching inline backtick span OUTSIDE code fences.
                     let footnote_marker = format!("[^{final_id}]");
                     if !body.contains(&footnote_marker) {
-                        let needle = format!("`{tok}`");
-                        let replacement = format!("`{tok}`{footnote_marker}");
-                        if let Some(pos) = body.find(&needle) {
-                            body.replace_range(pos..pos + needle.len(), &replacement);
-                        }
+                        inject_footnote_outside_fences(&mut body, &tok, &footnote_marker);
                     }
                     total_discovered += 1;
                     changed = true;
@@ -2986,7 +3245,9 @@ pub fn anchor_concepts(
             }
         }
 
-        if !src_seq.is_empty() {
+        if let Some(YamlValue::Sequence(existing)) = mapping.get_mut(yaml_key("sources")) {
+            *existing = src_seq;
+        } else if !src_seq.is_empty() {
             mapping.insert(yaml_key("sources"), YamlValue::Sequence(src_seq));
         }
         if changed {
@@ -3103,15 +3364,17 @@ pub fn verify_concept(
     };
 
     let now_rfc = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let mut ver_seq = match mapping.remove(yaml_key("verified")) {
-        Some(YamlValue::Sequence(s)) => s,
-        _ => Vec::new(),
-    };
     let mut event_map = Mapping::new();
     event_map.insert(yaml_key("by"), yaml_key(actor));
     event_map.insert(yaml_key("at"), yaml_key(&now_rfc));
-    ver_seq.push(YamlValue::Mapping(event_map));
-    mapping.insert(yaml_key("verified"), YamlValue::Sequence(ver_seq));
+    if let Some(YamlValue::Sequence(ver_seq)) = mapping.get_mut(yaml_key("verified")) {
+        ver_seq.push(YamlValue::Mapping(event_map));
+    } else {
+        mapping.insert(
+            yaml_key("verified"),
+            YamlValue::Sequence(vec![YamlValue::Mapping(event_map)]),
+        );
+    }
 
     let mut refreshed = 0usize;
     if let Some(YamlValue::Sequence(ref mut src_seq)) = mapping.get_mut(yaml_key("sources")) {
@@ -3207,11 +3470,13 @@ pub fn pack_bundle(cfg: &CompiledConfig, out_archive: &Path) -> Result<MutationO
         }
     }
 
+    ensure_no_symlink_components(&bundle_dir, &[])?;
+
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for entry in WalkDir::new(&bundle_dir)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !e.file_type().is_symlink() && e.file_name().to_string_lossy() != ".git")
+        .filter_entry(|e| allow_bundle_entry(cfg, e))
         .flatten()
     {
         if entry.file_type().is_symlink() || !entry.file_type().is_file() {
@@ -3347,8 +3612,15 @@ pub fn import_bundle(cfg: &CompiledConfig, src: &Path) -> Result<MutationOutcome
 
     pending_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut imported_cids = Vec::new();
-    for (rel_md, bytes) in pending_files {
+    let bundle_rel = sanitize_repo_rel_path(&cfg.raw.project.okf_bundle).unwrap_or_default();
+    let mut validated: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
+    for (raw_rel_md, bytes) in pending_files {
+        let rel_md = if !bundle_rel.is_empty() && raw_rel_md.starts_with(&format!("{bundle_rel}/"))
+        {
+            raw_rel_md[bundle_rel.len() + 1..].to_string()
+        } else {
+            raw_rel_md
+        };
         // Do not blindly clobber host bundle's index.md/log.md during import; sync_index_md regenerates index.md cleanly.
         if rel_md == "index.md" || rel_md == "log.md" {
             continue;
@@ -3356,6 +3628,11 @@ pub fn import_bundle(cfg: &CompiledConfig, src: &Path) -> Result<MutationOutcome
         let cid = rel_md.strip_suffix(".md").unwrap_or(&rel_md).to_string();
         let norm_cid = normalize_concept_arg(cfg, &cid, false)?;
         let dst_path = concept_abs_path(cfg, &norm_cid)?;
+        validated.push((norm_cid, dst_path, bytes));
+    }
+
+    let mut imported_cids = Vec::new();
+    for (norm_cid, dst_path, bytes) in validated {
         atomic_write_file(&dst_path, &bytes)?;
         if let Ok(text) = std::str::from_utf8(&bytes) {
             if matches!(

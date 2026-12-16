@@ -1106,3 +1106,522 @@ migrations_dir = "db/migrations"
     assert_eq!(slip_import.status.code(), Some(2));
     assert!(!root.join("escape.md").exists());
 }
+
+#[test]
+fn test_audit_regressions_ro_exclusions_anchors_and_history() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "audit-reg-1"
+okf_bundle = "knowledge"
+
+[paths]
+exclude = ["knowledge/secrets/**"]
+strip_prefixes = ["src/"]
+
+[history]
+ticket_patterns = ['AUD-\d+']
+downstream_branch = "origin/nonexistent-downstream"
+"#,
+    );
+
+    write_file(
+        root,
+        "src/bonus.rs",
+        r#"
+pub fn calc_bonus(x: i32) -> i32 {
+    x + 10
+}
+
+pub fn calc_bonus_v2(x: i32) -> i32 {
+    x + 20
+}
+
+pub fn legacy_fee(x: i32) -> i32 {
+    x + 1
+}
+"#,
+    );
+    write_file(root, "knowledge/secrets/s.md", "secret token do not read\n");
+
+    git(root, &["add", "."]);
+    git_with_date(
+        root,
+        &["commit", "-m", "AUD-101 initial commit with bonus and fee"],
+        "2026-01-01T10:00:00Z",
+    );
+
+    // Create a commit only reachable from a tag (`unindexed_tag`) on an alternate branch
+    // before deleting the branch, so `unindexed_tag`'s blob is never indexed in `blob_meta`.
+    git(root, &["checkout", "-b", "temp-tag-branch"]);
+    write_file(
+        root,
+        "src/tagged.rs",
+        r#"
+pub fn tagged_only(v: i32) -> i32 {
+    v * 99
+}
+"#,
+    );
+    git(root, &["add", "src/tagged.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "AUD-102 tagged snapshot"],
+        "2026-01-02T10:00:00Z",
+    );
+    git(root, &["tag", "unindexed_tag"]);
+    git(root, &["checkout", "main"]);
+    git(root, &["branch", "-D", "temp-tag-branch"]);
+
+    // Modify bonus & remove legacy_fee on main so `calc_bonus_v2` has a commit after concept generated_at,
+    // and `legacy_fee` has commit_symbols change_kind = 'del'.
+    write_file(
+        root,
+        "src/bonus.rs",
+        r#"
+pub fn calc_bonus(x: i32) -> i32 {
+    x + 10
+}
+
+pub fn calc_bonus_v2(x: i32) -> i32 {
+    x + 21
+}
+"#,
+    );
+    git(root, &["add", "src/bonus.rs"]);
+    git_with_date(
+        root,
+        &["commit", "-m", "AUD-103 update v2 and delete legacy_fee"],
+        "2026-01-05T10:00:00Z",
+    );
+
+    // Sync index (only indexes main, NOT `unindexed_tag`).
+    let sync = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync"])
+        .output()
+        .expect("sync");
+    assert_eq!(sync.status.code(), Some(0));
+
+    // 1. Write a concept anchored to `calc_bonus` generated BEFORE 2026-01-05, mentioning `calc_bonus_v2`
+    // and verify `calc_bonus_v2` is NOT suppressed by `calc_bonus` substring match.
+    write_file(
+        root,
+        "knowledge/features/bonus.md",
+        r#"---
+type: Feature
+title: Bonus Feature
+description: Covers bonus rules
+status: stable
+generated:
+  by: manual
+  at: 2026-01-03T00:00:00Z
+  custom_meta: keep-me
+sources:
+  - id: bonus-v1
+    resource: code://bonus.rs#calc_bonus
+    x-kcli-hash: "placeholder"
+---
+Uses `calc_bonus`[^bonus-v1] and also calls `calc_bonus_v2`.
+"#,
+    );
+    let anchor_res = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "anchor", "features/bonus", "--refresh-hashes"])
+        .output()
+        .expect("anchor refresh");
+    assert_eq!(anchor_res.status.code(), Some(0));
+
+    // Check Layer 3 detects UNANCHORED `calc_bonus_v2` without substring suppression
+    // and does NOT emit false positive for unfetched `downstream_branch`.
+    let chk_bonus = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check", "features/bonus"])
+        .output()
+        .expect("check bonus");
+    assert_eq!(chk_bonus.status.code(), Some(1));
+    let chk_out = String::from_utf8_lossy(&chk_bonus.stdout);
+    assert!(
+        chk_out.contains("UNANCHORED") && chk_out.contains("calc_bonus_v2"),
+        "expected Layer 3 UNANCHORED for calc_bonus_v2 without calc_bonus substring suppression, got:\n{chk_out}"
+    );
+    assert!(
+        !chk_out.contains("UPSTREAM-CHANGED"),
+        "unfetched downstream_branch must not trigger UPSTREAM-CHANGED, got:\n{chk_out}"
+    );
+
+    // Check `kb anchor --discover` also discovers `calc_bonus_v2` (not suppressed by `calc_bonus`).
+    let disc = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "anchor", "features/bonus", "--discover"])
+        .output()
+        .expect("discover");
+    assert_eq!(disc.status.code(), Some(0));
+    let bonus_after = fs::read_to_string(root.join("knowledge/features/bonus.md")).unwrap();
+    assert!(
+        bonus_after.contains("calc_bonus_v2"),
+        "expected discover to anchor calc_bonus_v2, got:\n{bonus_after}"
+    );
+
+    // Check `[paths].exclude`: `secrets/s.md` ignored by `kb check`, `kb pack`, `overview`, and rejected on `kb write`.
+    let ov = Command::new(kcli_bin())
+        .current_dir(root)
+        .output()
+        .expect("overview");
+    assert_eq!(ov.status.code(), Some(0));
+    let ov_s = String::from_utf8_lossy(&ov.stdout);
+    assert!(
+        ov_s.contains("OKF concepts: 1"),
+        "excluded knowledge/secrets/s.md must not be counted in overview, got:\n{ov_s}"
+    );
+
+    let chk_all = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check"])
+        .output()
+        .expect("check all");
+    assert_eq!(
+        chk_all.status.code(),
+        Some(0),
+        "excluded knowledge/secrets/s.md must be ignored in kb check: stdout={}, stderr={}",
+        String::from_utf8_lossy(&chk_all.stdout),
+        String::from_utf8_lossy(&chk_all.stderr)
+    );
+
+    let pack_tmp = tempfile::tempdir().expect("pack tmp");
+    let pack_tgz = pack_tmp.path().join("bundle.tar.gz");
+    let pack = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "pack", pack_tgz.to_str().unwrap()])
+        .output()
+        .expect("pack");
+    assert_eq!(pack.status.code(), Some(0));
+    let pack_out = String::from_utf8_lossy(&pack.stdout);
+    assert!(
+        !pack_out.contains("secrets/s.md"),
+        "excluded secrets/s.md must not be packed: {pack_out}"
+    );
+
+    let write_excl = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "kb",
+            "write",
+            "secrets/s",
+            "--type",
+            "Feature",
+            "--body",
+            "x",
+        ])
+        .output()
+        .expect("write excluded");
+    assert_eq!(write_excl.status.code(), Some(2));
+    assert_eq!(
+        fs::read_to_string(root.join("knowledge/secrets/s.md")).unwrap(),
+        "secret token do not read\n"
+    );
+
+    // 2. Test `--ref unindexed_tag` on CLI RO store (previously crashed with SQLITE_READONLY).
+    let cfg = CompiledConfig::load_for_repo_root(root).unwrap();
+    let ro = Store::open_ro(&cfg.index_path()).unwrap();
+    let tag_parsed =
+        kcli::code_intel::resolve_file_at_ref_ro(&cfg, &ro, "src/tagged.rs", Some("unindexed_tag"))
+            .unwrap()
+            .expect("tagged blob resolves RO");
+    let tagged_hash = tag_parsed.0.symbols[0].norm_ast_hash.clone();
+    write_file(
+        root,
+        "knowledge/features/tagged.md",
+        &format!(
+            "---\ntype: Feature\ntitle: Tagged\nstatus: stable\nsources:\n  - id: tg\n    resource: code://tagged.rs#tagged_only\n    x-kcli-hash: \"{tagged_hash}\"\n---\nTagged `tagged_only`[^tg].\n"
+        ),
+    );
+    let chk_tag = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check", "features/tagged", "--ref", "unindexed_tag"])
+        .output()
+        .expect("check --ref unindexed_tag");
+    assert_eq!(
+        chk_tag.status.code(),
+        Some(0),
+        "kb check --ref unindexed_tag must succeed cleanly on RO store: stdout={}, stderr={}",
+        String::from_utf8_lossy(&chk_tag.stdout),
+        String::from_utf8_lossy(&chk_tag.stderr)
+    );
+
+    // 3. Test dash-prefixed `--ref` rejection (`--ref=--all`).
+    let bad_ref = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check", "--ref=--all"])
+        .output()
+        .expect("bad ref");
+    assert_eq!(bad_ref.status.code(), Some(2));
+
+    // 4. Test non-code file anchor `code://kcli.toml` modified in worktree checked on RO store.
+    let w_toml = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "kb",
+            "write",
+            "features/cfgdoc",
+            "--type",
+            "Feature",
+            "--source",
+            "cfg=code://kcli.toml",
+            "--body",
+            "Tracks `kcli.toml`[^cfg].",
+        ])
+        .output()
+        .expect("write cfgdoc");
+    assert_eq!(w_toml.status.code(), Some(0));
+    let mut kcli_toml_text = fs::read_to_string(root.join("kcli.toml")).unwrap();
+    kcli_toml_text.push_str("\n# modified after anchor\n");
+    fs::write(root.join("kcli.toml"), kcli_toml_text).unwrap();
+    let chk_toml = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check", "features/cfgdoc"])
+        .output()
+        .expect("check cfgdoc");
+    assert_eq!(
+        chk_toml.status.code(),
+        Some(1),
+        "modified code://kcli.toml should exit 1 STALE (never SQLITE_READONLY exit 2): stdout={}, stderr={}",
+        String::from_utf8_lossy(&chk_toml.stdout),
+        String::from_utf8_lossy(&chk_toml.stderr)
+    );
+    assert!(String::from_utf8_lossy(&chk_toml.stdout).contains("STALE"));
+
+    // 5. Test `strip_prefixes = ["src/"]` + deleted symbol reports `MISSING-HISTORY`.
+    write_file(
+        root,
+        "knowledge/features/deleted_sym.md",
+        "---\ntype: Feature\ntitle: Deleted Sym\nstatus: stable\nsources:\n  - id: del\n    resource: code://bonus.rs#legacy_fee\n    x-kcli-hash: \"deadbeefdeadbeef\"\n---\nCalls `legacy_fee`[^del].\n",
+    );
+    let chk_del = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check", "features/deleted_sym"])
+        .output()
+        .expect("check deleted sym");
+    assert_eq!(chk_del.status.code(), Some(1));
+    let del_out = String::from_utf8_lossy(&chk_del.stdout);
+    assert!(
+        del_out.contains("MISSING-HISTORY") && del_out.contains("AUD-103"),
+        "expected MISSING-HISTORY via strip_prefixes + del change_kind, got:\n{del_out}"
+    );
+}
+
+#[test]
+fn test_audit_regressions_metadata_fences_import_and_validation() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "kcli.toml",
+        r#"
+[project]
+name = "audit-reg-2"
+okf_bundle = "knowledge"
+"#,
+    );
+    write_file(
+        root,
+        "src/core.rs",
+        r#"
+pub fn compute_x(a: i32) -> i32 {
+    a + 7
+}
+"#,
+    );
+    git(root, &["add", "."]);
+    git_with_date(root, &["commit", "-m", "initial"], "2026-02-01T10:00:00Z");
+
+    let sync = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["sync"])
+        .output()
+        .expect("sync");
+    assert_eq!(sync.status.code(), Some(0));
+
+    // 1. Preserve `generated:` unknown nested key & `sources:` key position on `kb write`.
+    write_file(
+        root,
+        "knowledge/features/preserve.md",
+        r#"---
+type: Feature
+title: Preserve Layout
+status: stable
+generated:
+  by: earlier-tool
+  at: 2026-02-01T00:00:00Z
+  custom_meta: keep-nested
+sources:
+  - id: existing
+    resource: code://src/core.rs#compute_x
+custom_tail: keep-order
+---
+```rust
+let example = `compute_x`;
+```
+
+Real call site is `compute_x`.
+"#,
+    );
+    let wr = Command::new(kcli_bin())
+        .current_dir(root)
+        .args([
+            "kb",
+            "write",
+            "features/preserve",
+            "--desc",
+            "Updated",
+            "--source",
+            "cx=code://src/core.rs#compute_x",
+        ])
+        .output()
+        .expect("kb write preserve");
+    assert_eq!(wr.status.code(), Some(0));
+    let pres_txt = fs::read_to_string(root.join("knowledge/features/preserve.md")).unwrap();
+    assert!(
+        pres_txt.contains("custom_meta: keep-nested"),
+        "generated.custom_meta must be preserved:\n{pres_txt}"
+    );
+    let pos_sources = pres_txt.find("sources:").expect("sources present");
+    let pos_tail = pres_txt.find("custom_tail:").expect("custom_tail present");
+    assert!(
+        pos_sources < pos_tail,
+        "sources: key position must remain before custom_tail:\n{pres_txt}"
+    );
+
+    // 2. Fence-safe `--discover` must NOT inject footnotes inside fenced blocks.
+    write_file(
+        root,
+        "knowledge/features/fence_disc.md",
+        r#"---
+type: Feature
+title: Fence Discover
+status: stable
+---
+```rust
+`compute_x`
+```
+
+Real prose mentions `compute_x` here.
+"#,
+    );
+    let disc = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "anchor", "features/fence_disc", "--discover"])
+        .output()
+        .expect("discover fence");
+    assert_eq!(disc.status.code(), Some(0));
+    let fence_after = fs::read_to_string(root.join("knowledge/features/fence_disc.md")).unwrap();
+    assert!(
+        fence_after.contains("```rust\n`compute_x`\n```"),
+        "fenced block must remain untouched:\n{fence_after}"
+    );
+    assert!(
+        fence_after.contains("Real prose mentions `compute_x`[^"),
+        "footnote must be placed on prose line outside fence:\n{fence_after}"
+    );
+
+    // 3. Invalid `stale_after` and invalid `log.md` missing date headings.
+    write_file(
+        root,
+        "knowledge/features/bad_date.md",
+        "---\ntype: Feature\ntitle: Bad Date\nstale_after: not-a-timestamp\n---\nBody\n",
+    );
+    write_file(
+        root,
+        "knowledge/log.md",
+        "# Knowledge Log\n- missing date heading bullet\n",
+    );
+    let chk_bad = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "check"])
+        .output()
+        .expect("check invalid stale_after and log.md");
+    assert_eq!(chk_bad.status.code(), Some(1));
+    let bad_out = String::from_utf8_lossy(&chk_bad.stdout);
+    assert!(
+        bad_out.contains("unparseable `stale_after`") && bad_out.contains("date headings"),
+        "expected INVALID-OKF for bad stale_after and missing log date heading:\n{bad_out}"
+    );
+
+    // Fix bad_date & log.md, create an intentionally stale host concept to test empty-concept import --check.
+    fs::remove_file(root.join("knowledge/features/bad_date.md")).unwrap();
+    fs::remove_file(root.join("knowledge/log.md")).unwrap();
+    write_file(
+        root,
+        "knowledge/features/unrelated_stale.md",
+        "---\ntype: Feature\ntitle: Unrelated Stale\nstatus: stable\nsources:\n  - id: old\n    resource: code://src/core.rs#compute_x\n    x-kcli-hash: \"0000000000000000\"\n---\nBody `compute_x`[^old]\n",
+    );
+
+    // 4. `kb import --check` with 0 concepts (only `knowledge/index.md`) skips host check & strips prefix.
+    let tmp = tempfile::tempdir().expect("tmp");
+    let empty_tgz = tmp.path().join("only_idx.tar.gz");
+    {
+        let f = fs::File::create(&empty_tgz).unwrap();
+        let enc = GzEncoder::new(f, Compression::default());
+        let mut builder = Builder::new(enc);
+        let payload = b"---\nokf_version: \"0.3\"\n---\n# Index\n";
+        let mut hdr = Header::new_gnu();
+        hdr.set_entry_type(EntryType::Regular);
+        hdr.set_size(payload.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        builder
+            .append_data(&mut hdr, "knowledge/index.md", &payload[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    let imp_empty = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "import", "--check", empty_tgz.to_str().unwrap()])
+        .output()
+        .expect("import empty archive --check");
+    assert_eq!(
+        imp_empty.status.code(),
+        Some(0),
+        "0-concept archive with --check must exit 0 cleanly: stdout={}, stderr={}",
+        String::from_utf8_lossy(&imp_empty.stdout),
+        String::from_utf8_lossy(&imp_empty.stderr)
+    );
+    assert!(
+        !root.join("knowledge/knowledge").exists(),
+        "must not create nested knowledge/knowledge directory"
+    );
+
+    // 5. Prefixed `knowledge/features/prefixed.md` imports cleanly to `knowledge/features/prefixed.md`.
+    let pref_tgz = tmp.path().join("prefixed.tar.gz");
+    {
+        let f = fs::File::create(&pref_tgz).unwrap();
+        let enc = GzEncoder::new(f, Compression::default());
+        let mut builder = Builder::new(enc);
+        let payload = b"---\ntype: Feature\ntitle: Prefixed\nstatus: stable\n---\nClean body\n";
+        let mut hdr = Header::new_gnu();
+        hdr.set_entry_type(EntryType::Regular);
+        hdr.set_size(payload.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        builder
+            .append_data(&mut hdr, "knowledge/features/prefixed.md", &payload[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    let imp_pref = Command::new(kcli_bin())
+        .current_dir(root)
+        .args(["kb", "import", "--check", pref_tgz.to_str().unwrap()])
+        .output()
+        .expect("import prefixed archive --check");
+    assert_eq!(imp_pref.status.code(), Some(0));
+    assert!(root.join("knowledge/features/prefixed.md").is_file());
+    assert!(!root
+        .join("knowledge/knowledge/features/prefixed.md")
+        .exists());
+}

@@ -380,6 +380,35 @@ where
     Ok(parsed)
 }
 
+/// Read-only blob lookup/parser: returns `blob_meta` cache on hit or parses in memory on miss without SQLite writes.
+pub fn load_or_parse_blob_ro<F>(
+    store: &Store,
+    blob_sha: &str,
+    rel_path: &str,
+    bytes_loader: F,
+) -> Result<ParsedBlob, CodeIntelError>
+where
+    F: FnOnce() -> Result<Vec<u8>, CodeIntelError>,
+{
+    let cached_lang: Option<String> = store
+        .conn()
+        .query_row(
+            "SELECT lang FROM blob_meta WHERE blob_sha = ?1 AND parser_ver = ?2",
+            rusqlite::params![blob_sha, PARSER_VER],
+            |r| r.get(0),
+        )
+        .ok();
+
+    if let Some(lang) = cached_lang {
+        return load_cached_blob_contents(store, blob_sha, lang);
+    }
+
+    let bytes = bytes_loader()?;
+    let mut parsed = parse_source_in_memory(rel_path, &bytes);
+    parsed.blob_sha = blob_sha.to_string();
+    Ok(parsed)
+}
+
 fn load_cached_blob_contents(
     store: &Store,
     blob_sha: &str,
@@ -607,6 +636,61 @@ pub fn resolve_worktree_file(
     Ok(Some(parsed))
 }
 
+/// Read-only worktree file parser: reads `worktree_stat_cache`/`blob_meta` on hit, parses in memory on miss without SQLite writes.
+pub fn resolve_worktree_file_ro(
+    cfg: &CompiledConfig,
+    store: &Store,
+    rel_path: &str,
+) -> Result<Option<ParsedBlob>, CodeIntelError> {
+    let Some((norm, full_path)) = safe_resolve_worktree_path(cfg, rel_path) else {
+        return Ok(None);
+    };
+    let meta = match fs::symlink_metadata(&full_path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => m,
+        _ => return Ok(None),
+    };
+
+    let byte_size = meta.len() as i64;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+
+    let cached_sha: Option<String> = store
+        .conn()
+        .query_row(
+            "SELECT blob_sha FROM worktree_stat_cache
+             WHERE file_path = ?1 AND mtime_ns = ?2 AND byte_size = ?3",
+            rusqlite::params![norm, mtime_ns, byte_size],
+            |r| r.get(0),
+        )
+        .ok();
+
+    if let Some(sha) = cached_sha {
+        let lang_opt: Option<String> = store
+            .conn()
+            .query_row(
+                "SELECT lang FROM blob_meta WHERE blob_sha = ?1 AND parser_ver = ?2",
+                rusqlite::params![sha, PARSER_VER],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(lang) = lang_opt {
+            return Ok(Some(load_cached_blob_contents(store, &sha, lang)?));
+        }
+    }
+
+    let bytes = fs::read(&full_path).map_err(|source| CodeIntelError::Io {
+        path: full_path.display().to_string(),
+        source,
+    })?;
+    let blob_sha = git_blob_sha(&bytes);
+    let parsed = load_or_parse_blob_ro(store, &blob_sha, &norm, || Ok(bytes))?;
+    Ok(Some(parsed))
+}
+
 /// Resolve a file's parsed symbols/refs and optional source text at worktree or a specific `--ref`.
 pub fn resolve_file_at_ref(
     cfg: &CompiledConfig,
@@ -642,6 +726,48 @@ pub fn resolve_file_at_ref(
             let bytes = git_cat_file_blob(&cfg.repo_root, &blob_sha)?;
             let text = String::from_utf8_lossy(&bytes).into_owned();
             let parsed = load_or_parse_blob(store, &blob_sha, &norm, || Ok(bytes))?;
+            Ok(Some((parsed, text)))
+        }
+    }
+}
+
+/// Non-mutating variant of `resolve_file_at_ref` safe for read-only (`Store::open_ro`) connections.
+pub fn resolve_file_at_ref_ro(
+    cfg: &CompiledConfig,
+    store: &Store,
+    rel_path: &str,
+    git_ref: Option<&str>,
+) -> Result<Option<(ParsedBlob, String)>, CodeIntelError> {
+    match git_ref {
+        None => {
+            let Some((_, full_path)) = safe_resolve_worktree_path(cfg, rel_path) else {
+                return Ok(None);
+            };
+            let Some(parsed) = resolve_worktree_file_ro(cfg, store, rel_path)? else {
+                return Ok(None);
+            };
+            let bytes = fs::read(&full_path).map_err(|source| CodeIntelError::Io {
+                path: full_path.display().to_string(),
+                source,
+            })?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            Ok(Some((parsed, text)))
+        }
+        Some(rev) => {
+            let clean_rev = validate_git_rev(rev)?;
+            let Some(norm) = sanitize_repo_rel_path(rel_path) else {
+                return Ok(None);
+            };
+            if norm.is_empty() || cfg.is_excluded(&norm) {
+                return Ok(None);
+            }
+            let Some(blob_sha) = git_resolve_tree_blob_sha(&cfg.repo_root, &clean_rev, &norm)?
+            else {
+                return Ok(None);
+            };
+            let bytes = git_cat_file_blob(&cfg.repo_root, &blob_sha)?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let parsed = load_or_parse_blob_ro(store, &blob_sha, &norm, || Ok(bytes))?;
             Ok(Some((parsed, text)))
         }
     }
@@ -715,14 +841,15 @@ pub fn list_files_at_ref(
             Ok(files)
         }
         Some(rev) => {
+            let clean_rev = validate_git_rev(rev)?;
             let out = Command::new("git")
                 .args(["-C", &cfg.repo_root.to_string_lossy()])
-                .args(["ls-tree", "-r", "-z", rev])
+                .args(["ls-tree", "-r", "-z", &clean_rev])
                 .output()
                 .map_err(|e| CodeIntelError::Git(format!("failed to invoke git ls-tree: {e}")))?;
             if !out.status.success() {
                 return Err(CodeIntelError::Git(format!(
-                    "git ls-tree {rev} failed: {}",
+                    "git ls-tree {clean_rev} failed: {}",
                     String::from_utf8_lossy(&out.stderr)
                 )));
             }
@@ -785,11 +912,37 @@ pub fn sync_worktree_code(cfg: &CompiledConfig, store: &Store) -> Result<usize, 
     Ok(indexed)
 }
 
+pub fn validate_git_rev(rev: &str) -> Result<String, CodeIntelError> {
+    let trimmed = rev.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+    {
+        return Err(CodeIntelError::Git(format!("invalid git revision `{rev}`")));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn git_rev_exists(repo_root: &Path, rev: &str) -> bool {
+    let Ok(clean_rev) = validate_git_rev(rev) else {
+        return false;
+    };
+    let target = format!("{clean_rev}^{{commit}}");
+    Command::new("git")
+        .args(["-C", &repo_root.to_string_lossy()])
+        .args(["rev-parse", "--verify", "--quiet", &target])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 pub fn git_resolve_tree_blob_sha(
     repo_root: &Path,
     rev: &str,
     rel_path: &str,
 ) -> Result<Option<String>, CodeIntelError> {
+    let clean_rev = validate_git_rev(rev)?;
     let Some(norm) = sanitize_repo_rel_path(rel_path) else {
         return Ok(None);
     };
@@ -798,7 +951,7 @@ pub fn git_resolve_tree_blob_sha(
     }
     let out = Command::new("git")
         .args(["-C", &repo_root.to_string_lossy(), "--literal-pathspecs"])
-        .args(["ls-tree", "-z", rev, "--", &norm])
+        .args(["ls-tree", "-z", &clean_rev, "--", &norm])
         .output()
         .map_err(|e| CodeIntelError::Git(format!("git ls-tree failed: {e}")))?;
     if !out.status.success() {

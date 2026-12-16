@@ -114,7 +114,7 @@ fn compute_signatures(cfg: &CompiledConfig) -> Result<SyncSignatures, EngineErro
     let code = code_intel::sha256_16hex(code_entries.join("\n").as_bytes());
     let schema = schema_ingest::compute_migrations_signature(cfg);
     let docs = doc_ingest::compute_docs_signature(cfg);
-    let okf = okf::compute_bundle_signature(&cfg.okf_bundle_dir());
+    let okf = okf::compute_bundle_signature(cfg);
 
     Ok(SyncSignatures {
         git,
@@ -400,8 +400,7 @@ pub fn overview(start_dir: &Path) -> Result<OverviewDto, EngineError> {
 
     let cfg = CompiledConfig::load_for_repo_root(&repo_root)?;
     let idx_path = cfg.index_path();
-    let bundle_dir = cfg.okf_bundle_dir();
-    let disk_concepts = okf::count_bundle_concepts(&bundle_dir);
+    let disk_concepts = okf::count_bundle_concepts(&cfg);
 
     let sync_in_progress = probe_sync_in_progress(&cfg.lock_path());
 
@@ -432,7 +431,7 @@ pub fn sync_status(start_dir: &Path) -> Result<SyncStatusDto, EngineError> {
     let cfg = CompiledConfig::load_from_dir(start_dir)?;
     let idx_path = cfg.index_path();
     let bundle_dir = cfg.okf_bundle_dir();
-    let disk_concepts = okf::count_bundle_concepts(&bundle_dir);
+    let disk_concepts = okf::count_bundle_concepts(&cfg);
 
     let (sync_in_progress, stats) = match acquire_sync_lock(
         &cfg.lock_path(),
@@ -508,7 +507,7 @@ fn open_ro_for_kb(cfg: &CompiledConfig) -> Result<Store, EngineError> {
 
 fn sync_okf_after_mutation(cfg: &CompiledConfig, store: &Store) -> Result<(), EngineError> {
     okf::sync_okf(cfg, store)?;
-    let okf_sig = okf::compute_bundle_signature(&cfg.okf_bundle_dir());
+    let okf_sig = okf::compute_bundle_signature(cfg);
     store.set_meta("sig_okf", &okf_sig)?;
     Ok(())
 }
@@ -701,13 +700,14 @@ pub fn kb_import(start_dir: &Path, src: &Path, check: bool) -> Result<String, En
         return Ok(action_line);
     }
 
+    if outcome.concept_ids.is_empty() {
+        return Ok(format!(
+            "{action_line}\nOKF check OK: 0/0 imported concepts to check"
+        ));
+    }
+
     let ro_store = open_ro_for_kb(&cfg)?;
-    let targets = if outcome.concept_ids.is_empty() {
-        Vec::new()
-    } else {
-        outcome.concept_ids
-    };
-    let report = okf::check_bundle(&cfg, &ro_store, &targets, None)?;
+    let report = okf::check_bundle(&cfg, &ro_store, &outcome.concept_ids, None)?;
     let dto = to_check_dto(report);
     let check_text = render_kb_check(&dto, false);
     let combined = format!("{action_line}\n{check_text}");
