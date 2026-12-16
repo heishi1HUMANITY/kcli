@@ -8,7 +8,10 @@ use crate::code_intel;
 use crate::config::{discover_repo_root, CompiledConfig, ConfigError};
 use crate::cooccur;
 use crate::doc_ingest;
-use crate::format::{OverviewDto, SyncReportDto, SyncStatusDto};
+use crate::format::{
+    render_kb_action, render_kb_check, KbActionReportDto, KbCheckReportDto, KbIssueDto,
+    OverviewDto, SyncReportDto, SyncStatusDto,
+};
 use crate::git_ingest;
 use crate::okf;
 use crate::schema_ingest;
@@ -62,6 +65,16 @@ impl From<cooccur::CooccurError> for EngineError {
     }
 }
 
+impl From<okf::OkfError> for EngineError {
+    fn from(e: okf::OkfError) -> Self {
+        match e {
+            okf::OkfError::Config(c) => Self::Config(c),
+            okf::OkfError::Store(s) => Self::Store(s),
+            other => Self::Runtime(other.to_string()),
+        }
+    }
+}
+
 struct SyncSignatures {
     git: String,
     code: String,
@@ -101,7 +114,7 @@ fn compute_signatures(cfg: &CompiledConfig) -> Result<SyncSignatures, EngineErro
     let code = code_intel::sha256_16hex(code_entries.join("\n").as_bytes());
     let schema = schema_ingest::compute_migrations_signature(cfg);
     let docs = doc_ingest::compute_docs_signature(cfg);
-    let okf = okf::compute_bundle_signature(&cfg.okf_bundle_dir());
+    let okf = okf::compute_bundle_signature(cfg);
 
     Ok(SyncSignatures {
         git,
@@ -165,6 +178,7 @@ pub fn ensure_index_fresh(cfg: &CompiledConfig) -> Result<bool, EngineError> {
             let schema_dirty =
                 store.get_meta("sig_schema")?.as_deref() != Some(sigs.schema.as_str());
             let docs_dirty = store.get_meta("sig_docs")?.as_deref() != Some(sigs.docs.as_str());
+            let okf_dirty = store.get_meta("sig_okf")?.as_deref() != Some(sigs.okf.as_str());
             let pmi_missing = store.get_meta("pmi_built")?.is_none();
 
             if git_dirty {
@@ -179,6 +193,9 @@ pub fn ensure_index_fresh(cfg: &CompiledConfig) -> Result<bool, EngineError> {
             }
             if docs_dirty {
                 doc_ingest::sync_docs(cfg, &store)?;
+            }
+            if okf_dirty {
+                okf::sync_okf(cfg, &store)?;
             }
             if git_dirty || schema_dirty || pmi_missing {
                 cooccur::rebuild_pmi(cfg, &store)?;
@@ -217,6 +234,10 @@ pub fn sync_incremental(start_dir: &Path) -> Result<SyncReportDto, EngineError> 
             if docs_dirty {
                 doc_ingest::sync_docs(&cfg, &store)?;
             }
+            let okf_dirty = store.get_meta("sig_okf")?.as_deref() != Some(sigs.okf.as_str());
+            if okf_dirty {
+                okf::sync_okf(&cfg, &store)?;
+            }
 
             let pmi_missing = store.get_meta("pmi_built")?.is_none();
             let schema_dirty =
@@ -234,7 +255,11 @@ pub fn sync_incremental(start_dir: &Path) -> Result<SyncReportDto, EngineError> 
             Ok(SyncReportDto {
                 project_name,
                 mode: "incremental".to_string(),
-                skipped: git_stats.skipped && !code_dirty && !docs_dirty && !schema_dirty,
+                skipped: git_stats.skipped
+                    && !code_dirty
+                    && !docs_dirty
+                    && !schema_dirty
+                    && !okf_dirty,
                 sync_in_progress: false,
                 elapsed_ms,
                 git_new_commits: git_stats.new_commits,
@@ -285,6 +310,7 @@ pub fn sync_full(start_dir: &Path) -> Result<SyncReportDto, EngineError> {
             let worktree_files_indexed = code_intel::sync_worktree_code(&cfg, &store)?;
             let schema_stats = schema_ingest::sync_schemas(&cfg, &store, true)?;
             doc_ingest::sync_docs(&cfg, &store)?;
+            okf::sync_okf(&cfg, &store)?;
             cooccur::rebuild_pmi(&cfg, &store)?;
             store.set_meta("pmi_built", "1")?;
 
@@ -374,8 +400,7 @@ pub fn overview(start_dir: &Path) -> Result<OverviewDto, EngineError> {
 
     let cfg = CompiledConfig::load_for_repo_root(&repo_root)?;
     let idx_path = cfg.index_path();
-    let bundle_dir = cfg.okf_bundle_dir();
-    let disk_concepts = okf::count_bundle_concepts(&bundle_dir);
+    let disk_concepts = okf::count_bundle_concepts(&cfg);
 
     let sync_in_progress = probe_sync_in_progress(&cfg.lock_path());
 
@@ -406,7 +431,7 @@ pub fn sync_status(start_dir: &Path) -> Result<SyncStatusDto, EngineError> {
     let cfg = CompiledConfig::load_from_dir(start_dir)?;
     let idx_path = cfg.index_path();
     let bundle_dir = cfg.okf_bundle_dir();
-    let disk_concepts = okf::count_bundle_concepts(&bundle_dir);
+    let disk_concepts = okf::count_bundle_concepts(&cfg);
 
     let (sync_in_progress, stats) = match acquire_sync_lock(
         &cfg.lock_path(),
@@ -466,4 +491,229 @@ pub fn not_implemented(feature: &str) -> EngineError {
     EngineError::Runtime(format!(
         "{feature} is not implemented yet in this phase (see docs/SPEC.md roadmap)"
     ))
+}
+
+fn open_ro_for_kb(cfg: &CompiledConfig) -> Result<Store, EngineError> {
+    let _ = ensure_index_fresh(cfg)?;
+    let idx_path = cfg.index_path();
+    if idx_path.is_file() {
+        let store = Store::open_ro(&idx_path)?;
+        if store.is_initialized()? {
+            return Ok(store);
+        }
+    }
+    Ok(Store::open_in_memory()?)
+}
+
+fn sync_okf_after_mutation(cfg: &CompiledConfig, store: &Store) -> Result<(), EngineError> {
+    okf::sync_okf(cfg, store)?;
+    let okf_sig = okf::compute_bundle_signature(cfg);
+    store.set_meta("sig_okf", &okf_sig)?;
+    Ok(())
+}
+
+fn to_check_dto(report: okf::CheckReport) -> KbCheckReportDto {
+    KbCheckReportDto {
+        checked_files: report.checked_files,
+        clean_files: report.clean_files,
+        issues: report
+            .issues
+            .into_iter()
+            .map(|i| KbIssueDto {
+                concept_id: i.concept_id,
+                file_path: i.file_path,
+                layer: i.layer,
+                code: i.code,
+                message: i.message,
+            })
+            .collect(),
+    }
+}
+
+fn to_action_dto(out: okf::MutationOutcome) -> KbActionReportDto {
+    KbActionReportDto {
+        action: out.action,
+        concept_ids: out.concept_ids,
+        summary: out.summary,
+        discovered_count: out.discovered_count,
+        refreshed_count: out.refreshed_count,
+    }
+}
+
+pub fn kb_check(
+    start_dir: &Path,
+    targets: &[String],
+    git_ref: Option<&str>,
+    quiet_ok: bool,
+) -> Result<String, EngineError> {
+    let cfg = CompiledConfig::load_from_dir(start_dir)?;
+    let store = open_ro_for_kb(&cfg)?;
+    let report = okf::check_bundle(&cfg, &store, targets, git_ref)?;
+    let dto = to_check_dto(report);
+    let rendered = render_kb_check(&dto, quiet_ok);
+    if dto.issues.is_empty() {
+        Ok(rendered)
+    } else {
+        Err(EngineError::CheckFailed(rendered))
+    }
+}
+
+pub use crate::okf::WriteRequest as KbWriteRequest;
+
+pub fn kb_write(start_dir: &Path, req: KbWriteRequest) -> Result<String, EngineError> {
+    let cfg = CompiledConfig::load_from_dir(start_dir)?;
+    let _ = ensure_index_fresh(&cfg)?;
+    let outcome = match acquire_sync_lock(
+        &cfg.lock_path(),
+        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
+    )? {
+        LockOutcome::Acquired(_guard) => {
+            let store = Store::open_rw(&cfg.index_path())?;
+            let out = okf::write_concept(&cfg, &store, req)?;
+            sync_okf_after_mutation(&cfg, &store)?;
+            out
+        }
+        LockOutcome::SyncInProgress => {
+            let store = open_ro_for_kb(&cfg)?;
+            okf::write_concept(&cfg, &store, req)?
+        }
+    };
+    Ok(render_kb_action(&to_action_dto(outcome)))
+}
+
+pub fn kb_anchor(
+    start_dir: &Path,
+    targets: &[String],
+    discover: bool,
+    refresh_hashes: bool,
+) -> Result<String, EngineError> {
+    let cfg = CompiledConfig::load_from_dir(start_dir)?;
+    let _ = ensure_index_fresh(&cfg)?;
+    let outcome = match acquire_sync_lock(
+        &cfg.lock_path(),
+        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
+    )? {
+        LockOutcome::Acquired(_guard) => {
+            let store = Store::open_rw(&cfg.index_path())?;
+            let out = okf::anchor_concepts(&cfg, &store, targets, discover, refresh_hashes)?;
+            sync_okf_after_mutation(&cfg, &store)?;
+            out
+        }
+        LockOutcome::SyncInProgress => {
+            let store = open_ro_for_kb(&cfg)?;
+            okf::anchor_concepts(&cfg, &store, targets, discover, refresh_hashes)?
+        }
+    };
+    Ok(render_kb_action(&to_action_dto(outcome)))
+}
+
+pub fn kb_alias(
+    start_dir: &Path,
+    concept_id: &str,
+    terms: &[String],
+    remove: bool,
+) -> Result<String, EngineError> {
+    let cfg = CompiledConfig::load_from_dir(start_dir)?;
+    let _ = ensure_index_fresh(&cfg)?;
+    let outcome = match acquire_sync_lock(
+        &cfg.lock_path(),
+        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
+    )? {
+        LockOutcome::Acquired(_guard) => {
+            let store = Store::open_rw(&cfg.index_path())?;
+            let out = okf::update_aliases(&cfg, concept_id, terms, remove)?;
+            sync_okf_after_mutation(&cfg, &store)?;
+            out
+        }
+        LockOutcome::SyncInProgress => okf::update_aliases(&cfg, concept_id, terms, remove)?,
+    };
+    Ok(render_kb_action(&to_action_dto(outcome)))
+}
+
+pub fn kb_verify(start_dir: &Path, concept_id: &str, by: &str) -> Result<String, EngineError> {
+    let cfg = CompiledConfig::load_from_dir(start_dir)?;
+    let _ = ensure_index_fresh(&cfg)?;
+    let outcome = match acquire_sync_lock(
+        &cfg.lock_path(),
+        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
+    )? {
+        LockOutcome::Acquired(_guard) => {
+            let store = Store::open_rw(&cfg.index_path())?;
+            let out = okf::verify_concept(&cfg, &store, concept_id, by)?;
+            sync_okf_after_mutation(&cfg, &store)?;
+            out
+        }
+        LockOutcome::SyncInProgress => {
+            let store = open_ro_for_kb(&cfg)?;
+            okf::verify_concept(&cfg, &store, concept_id, by)?
+        }
+    };
+    Ok(render_kb_action(&to_action_dto(outcome)))
+}
+
+pub fn kb_deprecate(
+    start_dir: &Path,
+    concept_id: &str,
+    superseded_by: Option<&str>,
+) -> Result<String, EngineError> {
+    let cfg = CompiledConfig::load_from_dir(start_dir)?;
+    let _ = ensure_index_fresh(&cfg)?;
+    let outcome = match acquire_sync_lock(
+        &cfg.lock_path(),
+        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
+    )? {
+        LockOutcome::Acquired(_guard) => {
+            let store = Store::open_rw(&cfg.index_path())?;
+            let out = okf::deprecate_concept(&cfg, concept_id, superseded_by)?;
+            sync_okf_after_mutation(&cfg, &store)?;
+            out
+        }
+        LockOutcome::SyncInProgress => okf::deprecate_concept(&cfg, concept_id, superseded_by)?,
+    };
+    Ok(render_kb_action(&to_action_dto(outcome)))
+}
+
+pub fn kb_pack(start_dir: &Path, out_archive: &Path) -> Result<String, EngineError> {
+    let cfg = CompiledConfig::load_from_dir(start_dir)?;
+    let outcome = okf::pack_bundle(&cfg, out_archive)?;
+    Ok(render_kb_action(&to_action_dto(outcome)))
+}
+
+pub fn kb_import(start_dir: &Path, src: &Path, check: bool) -> Result<String, EngineError> {
+    let cfg = CompiledConfig::load_from_dir(start_dir)?;
+    let _ = ensure_index_fresh(&cfg)?;
+    let outcome = match acquire_sync_lock(
+        &cfg.lock_path(),
+        Duration::from_millis(DEFAULT_LOCK_WAIT_MS),
+    )? {
+        LockOutcome::Acquired(_guard) => {
+            let store = Store::open_rw(&cfg.index_path())?;
+            let out = okf::import_bundle(&cfg, src)?;
+            sync_okf_after_mutation(&cfg, &store)?;
+            out
+        }
+        LockOutcome::SyncInProgress => okf::import_bundle(&cfg, src)?,
+    };
+
+    let action_line = render_kb_action(&to_action_dto(outcome.clone()));
+    if !check {
+        return Ok(action_line);
+    }
+
+    if outcome.concept_ids.is_empty() {
+        return Ok(format!(
+            "{action_line}\nOKF check OK: 0/0 imported concepts to check"
+        ));
+    }
+
+    let ro_store = open_ro_for_kb(&cfg)?;
+    let report = okf::check_bundle(&cfg, &ro_store, &outcome.concept_ids, None)?;
+    let dto = to_check_dto(report);
+    let check_text = render_kb_check(&dto, false);
+    let combined = format!("{action_line}\n{check_text}");
+    if dto.issues.is_empty() {
+        Ok(combined)
+    } else {
+        Err(EngineError::CheckFailed(combined))
+    }
 }
